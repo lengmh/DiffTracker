@@ -2,7 +2,8 @@
 // contributions. This does not change the five release-acceptance phases.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 import {createServer} from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,6 +20,45 @@ const executable=await downloadAndUnzipVSCode('stable');
 async function freePort(){
     const server=createServer();await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
     const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port;
+}
+// VS Code's bootstrap resolves the actual display language from the
+// installed language-pack registration in this isolated user-data directory.
+// Some CLI-only installations register the extension in extensions.json but
+// defer languagepacks.json population. If necessary prepare that cache from
+// the actual official pack metadata (never synthesize a translation). The
+// workbench still resolves NLS itself and the Host asserts env.language.
+function prepareNativeLanguagePack(userData,extensions){
+    const dirs=readdirSync(extensions,{withFileTypes:true}).filter(entry=>entry.isDirectory()&&
+        entry.name.toLowerCase().startsWith('ms-ceintl.vscode-language-pack-zh-hans-'));
+    assert.equal(dirs.length,1,'one installed official Simplified Chinese pack');
+    const directory=path.join(extensions,dirs[0].name);
+    const manifest=JSON.parse(readFileSync(path.join(directory,'package.json'),'utf8'));
+    assert.equal(manifest.publisher.toLowerCase(),'ms-ceintl');
+    assert.equal(manifest.name,'vscode-language-pack-zh-hans');
+    const locale=manifest.contributes.localizations.find(item=>item.languageId==='zh-cn');
+    assert.ok(locale,'official pack has its own zh-cn locale contribution');
+    const translations=Object.fromEntries(locale.translations.map(translation=>{
+        const target=path.resolve(directory,translation.path);
+        assert.ok(target.startsWith(directory+path.sep)&&existsSync(target),'real pack translation file');
+        return [translation.id,target];
+    }));
+    assert.ok(translations.vscode,'official pack contains VS Code workbench translations');
+    const file=path.join(userData,'languagepacks.json');
+    const installed=existsSync(file)?JSON.parse(readFileSync(file,'utf8')):{};
+    if(installed['zh-cn']?.translations?.vscode===translations.vscode&&installed['zh-cn'].hash){
+        console.log('Native locale fixture uses language-pack registration created by VS Code');
+        return;
+    }
+    const id=manifest.publisher+'.'+manifest.name;
+    const uuid=manifest.__metadata?.id;
+    installed['zh-cn']={
+        hash:createHash('md5').update(uuid||id).update(manifest.version).digest('hex'),
+        label:locale.localizedLanguageName??locale.languageName,
+        extensions:[{extensionIdentifier:{id,...(uuid?{uuid}:{})},version:manifest.version}],
+        translations
+    };
+    writeFileSync(file,JSON.stringify(installed));
+    console.log('Native locale fixture registered CLI-installed official pack metadata in disposable profile',manifest.version);
 }
 try{
     for(const locale of ['en','zh-cn']){
@@ -41,7 +81,10 @@ try{
         }
         const installed=execFileSync(cli,[...args,'--list-extensions','--show-versions'],{encoding:'utf8',timeout:45_000});
         assert.ok(installed.split(/\r?\n/).includes(`${ID}@${version}`),installed);
-        if(locale==='zh-cn'){assert.match(installed,/^ms-ceintl\.vscode-language-pack-zh-hans@.+$/im);}
+        if(locale==='zh-cn'){
+            assert.match(installed,/^ms-ceintl\.vscode-language-pack-zh-hans@.+$/im);
+            prepareNativeLanguagePack(userData,extensions);
+        }
         const port=await freePort();
         verify();
         await runTests({

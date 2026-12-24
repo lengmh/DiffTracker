@@ -505,11 +505,20 @@ export async function runNativeUiDriver(portText, operation, argument) {
             return {operation,locale,mode,title:before.nativeHeading,toolbar:before.nativeToolbar,tooltip,menu};
         }
         if (operation === 'click-monitoring-notice') {
-            const before = await until('one rendered monitoring notification button', async () => {
+            const before = await until('one stable rendered monitoring notification button', async () => {
                 const state = await inspect('monitoring-notice');
-                return state.monitoringMatches === 1 && state.monitoringPoint ? state : undefined;
+                if (state.monitoringMatches !== 1 || !state.monitoringPoint) { return undefined; }
+                await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',...state.monitoringPoint});
+                // A new toast may animate into place or expand on pointer
+                // hover. Use a real hit-tested point after rendered frames.
+                await cdp.send('Runtime.evaluate',{expression:'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))',
+                    awaitPromise:true,returnByValue:true});
+                const settled=await inspect('monitoring-notice');
+                return settled.monitoringMatches===1&&settled.monitoringPoint&&
+                    settled.monitoringPoint.x===state.monitoringPoint.x&&settled.monitoringPoint.y===state.monitoringPoint.y?settled:undefined;
             });
-            await click(before.monitoringPoint);
+            await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',...before.monitoringPoint,button:'left',buttons:1,clickCount:1});
+            await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',...before.monitoringPoint,button:'left',buttons:0,clickCount:1});
             return { operation, clicked: true, title: argument };
         }
         if (operation === 'click-native-action') {

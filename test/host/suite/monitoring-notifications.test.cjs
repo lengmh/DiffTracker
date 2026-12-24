@@ -45,7 +45,9 @@ module.exports = async function monitoringNotificationsCheckpoint() {
         // refuse it, then the actual notification's Manage button opens the
         // existing scope editor without applying or changing the baseline.
         await config.update('watchExclude',[{scope:'all',pattern:'../outside'}],vscode.ConfigurationTarget.Workspace);
-        await until('invalid requested scope',async()=>!(await scope()).requested.ok);
+        await until('settled invalid requested scope',async()=>{
+            const current=await scope();return !current.requested.ok&&!current.lifecycle.scopeActionPending&&!current.lifecycle.settingsWritePending;
+        });
         assert.equal(await vscode.commands.executeCommand('diffTracker.startRecording'),false);
         await click('Manage Monitoring Scope');
         const manager=await until('Manage panel opened by notification',()=>WatchExcludePanel.currentPanel);
@@ -56,7 +58,8 @@ module.exports = async function monitoringNotificationsCheckpoint() {
         manager.dispose();
         await config.update('watchExclude',previous,vscode.ConfigurationTarget.Workspace);
         await until('restored effective request',async()=>{
-            const status=await scope();return status.requested.ok&&status.requested.scope.scopeRevision===status.effective.scopeRevision;
+            const status=await scope();return status.requested.ok&&status.requested.scope.scopeRevision===status.effective.scopeRevision&&
+                !status.lifecycle.scopeActionPending&&!status.lifecycle.settingsWritePending;
         });
         assert.equal(await vscode.commands.executeCommand('diffTracker.startRecording'),true);
         await until('ready',async()=>(await state()).baselineState==='ready');
@@ -70,6 +73,13 @@ module.exports = async function monitoringNotificationsCheckpoint() {
             return s.reviewTokens.some(token=>token.filePath===uri.fsPath)?s:undefined;
         });
         const beforeImage=await vscode.commands.executeCommand('diffTracker._testOriginalContent',uri.fsPath);
+        // Let the real save and watcher handoff finish without manufacturing
+        // test-only coverage evidence. The fixture owns only this one file.
+        await until('observed file remains settled',async()=>{
+            const current=await state();
+            return current.coverageGaps.length===0&&current.subtreeCoverageGaps.length===0&&
+                current.trackedChanges.some(change=>change.filePath===uri.fsPath&&change.currentContent==='local change\n');
+        });
         for(const [intent,label] of [['check','Check Observation Coverage'],['rebuild','Rebuild Observation Coverage']]){
             // The real previous command must have settled and the new
             // recovery action must be available before presenting its notice.
@@ -89,7 +99,9 @@ module.exports = async function monitoringNotificationsCheckpoint() {
             tracker.notifyMonitoringIssue('Observation coverage needs '+intent+' (isolated Host fixture).',intent);
             await click(label);
             const promise=await until('actual '+intent+' command',()=>calls[intent][0]&&{promise:calls[intent][0]});
-            assert.equal((await promise.promise).status,'rechecked',intent);
+            const outcome=await promise.promise;
+            console.log('HOST ISSUE-113 clicked '+intent+' result',JSON.stringify(outcome));
+            assert.equal(outcome.status,'rechecked',intent+' '+JSON.stringify(outcome));
             assert.equal(calls[intent].length,1);
             assert.equal(await vscode.commands.executeCommand('diffTracker._testOriginalContent',uri.fsPath),beforeImage);
             assert.deepEqual((await state()).reviewTokens.filter(token=>token.filePath===uri.fsPath),

@@ -196,7 +196,7 @@ test('production start blocks invalid monitoring scope configuration',async()=>{
     const source=ts.createSourceFile('extension.ts',fs.readFileSync(new URL('../src/extension.ts',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true);
     const declarations=[];const visit=node=>{if(ts.isVariableDeclaration(node)&&node.name.getText(source)==='startRecordingFlow')declarations.push(`const ${node.getText(source)};`);ts.forEachChild(node,visit);};visit(source);
     assert.equal(declarations.length,1);
-    const calls=[];
+    const calls=[],notices=[];
     const sandbox={
         ...englishL10n,
         recordingRequest:0,
@@ -211,6 +211,7 @@ test('production start blocks invalid monitoring scope configuration',async()=>{
             consented:false
         })},
         diffTracker:{
+            notifyMonitoringIssue:(reason,intent)=>notices.push({reason,intent}),
             getMonitoringLifecycleStatus:()=>({disposed:false,recoveryBlocked:false}),isRecoveryBlocked:()=>false,getIsRecording:()=>false,getBaselineState:()=> 'idle',getTrackedChanges:()=>[],
             startRecording:()=>{calls.push('start');return true;},setBaselineGitContexts:()=>calls.push('capture')
         },
@@ -220,13 +221,15 @@ test('production start blocks invalid monitoring scope configuration',async()=>{
     vm.runInContext(ts.transpileModule(`let recordingRequest=0;${declarations.join('\n')}globalThis.startRecordingFlow=startRecordingFlow;`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,sandbox);
     assert.equal(await sandbox.startRecordingFlow(),false);
     assert.deepEqual(calls,[]);
+    assert.equal(notices.length,1,'blocked Start must still publish a monitoring reason');
+    assert.match(notices[0].reason,/scope/i);
 });
 
 test('production start revalidates scope after rebuild confirmation',async()=>{
     const source=ts.createSourceFile('extension.ts',fs.readFileSync(new URL('../src/extension.ts',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true);
     const declarations=[];const visit=node=>{if(ts.isVariableDeclaration(node)&&node.name.getText(source)==='startRecordingFlow')declarations.push(`const ${node.getText(source)};`);ts.forEachChild(node,visit);};visit(source);
     assert.equal(declarations.length,1);
-    const calls=[];
+    const calls=[],notices=[];
     let status={
         requested:{ok:true,scope:{scopeRevision:'scope-a'}},
         effective:{kind:'configured',scopeRevision:'scope-a'},
@@ -241,6 +244,7 @@ test('production start revalidates scope after rebuild confirmation',async()=>{
         gitContextMonitor:{whenReady:async()=>true,isReady:()=>true,getSnapshots:()=>[]},
         monitoringScopeController:{getStatus:()=>status},
         diffTracker:{
+            notifyMonitoringIssue:(reason,intent)=>notices.push({reason,intent}),
             getMonitoringLifecycleStatus:()=>({disposed:false,recoveryBlocked:false}),isRecoveryBlocked:()=>false,getIsRecording:()=>false,getBaselineState:()=> 'building',getTrackedChanges:()=>[],
             startRecording:()=>{calls.push('start');return true;},setBaselineGitContexts:()=>calls.push('capture')
         },
@@ -262,13 +266,15 @@ test('production start revalidates scope after rebuild confirmation',async()=>{
     vm.runInContext(ts.transpileModule(`let recordingRequest=0;${declarations.join('\n')}globalThis.startRecordingFlow=startRecordingFlow;`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,sandbox);
     assert.equal(await sandbox.startRecordingFlow(),false);
     assert.deepEqual(calls,[]);
+    assert.equal(notices.length,1,'blocked Start must still publish a monitoring reason');
+    assert.match(notices[0].reason,/scope/i);
 });
 
 test('production start blocks reset Workspace scope when configured effective differs',async()=>{
     const source=ts.createSourceFile('extension.ts',fs.readFileSync(new URL('../src/extension.ts',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true);
     const declarations=[];const visit=node=>{if(ts.isVariableDeclaration(node)&&node.name.getText(source)==='startRecordingFlow')declarations.push(`const ${node.getText(source)};`);ts.forEachChild(node,visit);};visit(source);
     assert.equal(declarations.length,1);
-    const calls=[];
+    const calls=[],notices=[];
     const sandbox={
         ...englishL10n,
         restoreOutcome:'restored',
@@ -282,6 +288,7 @@ test('production start blocks reset Workspace scope when configured effective di
             consented:false
         })},
         diffTracker:{
+            notifyMonitoringIssue:(reason,intent)=>notices.push({reason,intent}),
             getMonitoringLifecycleStatus:()=>({disposed:false,recoveryBlocked:false}),isRecoveryBlocked:()=>false,getIsRecording:()=>false,getBaselineState:()=> 'idle',getTrackedChanges:()=>[],
             startRecording:()=>{calls.push('start');return true;},setBaselineGitContexts:()=>calls.push('capture')
         },
@@ -291,13 +298,15 @@ test('production start blocks reset Workspace scope when configured effective di
     vm.runInContext(ts.transpileModule(`let recordingRequest=0;${declarations.join('\n')}globalThis.startRecordingFlow=startRecordingFlow;`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,sandbox);
     assert.equal(await sandbox.startRecordingFlow(),false);
     assert.deepEqual(calls,[]);
+    assert.equal(notices.length,1,'blocked Start must still publish a monitoring reason');
+    assert.match(notices[0].reason,/scope/i);
 });
 
 test('production start blocks an unapplied configured scope revision',async()=>{
     const source=ts.createSourceFile('extension.ts',fs.readFileSync(new URL('../src/extension.ts',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true);
     const declarations=[];const visit=node=>{if(ts.isVariableDeclaration(node)&&node.name.getText(source)==='startRecordingFlow')declarations.push(`const ${node.getText(source)};`);ts.forEachChild(node,visit);};visit(source);
     assert.equal(declarations.length,1);
-    const calls=[];
+    const calls=[],notices=[];
     const sandbox={
         ...englishL10n,
         restoreOutcome:'restored',
@@ -311,6 +320,7 @@ test('production start blocks an unapplied configured scope revision',async()=>{
             consented:true
         })},
         diffTracker:{
+            notifyMonitoringIssue:(reason,intent)=>notices.push({reason,intent}),
             getMonitoringLifecycleStatus:()=>({disposed:false,recoveryBlocked:false}),isRecoveryBlocked:()=>false,getIsRecording:()=>false,getBaselineState:()=> 'idle',getTrackedChanges:()=>[],
             startRecording:()=>{calls.push('start');return true;},setBaselineGitContexts:()=>calls.push('capture')
         },
@@ -320,6 +330,8 @@ test('production start blocks an unapplied configured scope revision',async()=>{
     vm.runInContext(ts.transpileModule(`let recordingRequest=0;${declarations.join('\n')}globalThis.startRecordingFlow=startRecordingFlow;`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,sandbox);
     assert.equal(await sandbox.startRecordingFlow(),false);
     assert.deepEqual(calls,[]);
+    assert.equal(notices.length,1,'blocked Start must still publish a monitoring reason');
+    assert.match(notices[0].reason,/scope/i);
 });
 
 for(const scenario of ['fresh','stopped','restored']) test(`production activation coordinates late Git readiness (${scenario})`,async()=>{
@@ -364,7 +376,13 @@ for(const scenario of ['delayed','immediate','unavailable','recovered','incomple
             constructor(){}
             reconcileRequestedScope(){}
         },
+        MonitoringNotifications:class {
+            constructor(tracker,controller){assert.ok(tracker&&controller);}
+            warn(){}
+            dispose(){}
+        },
         DiffTracker:class {
+            setMonitoringNoticeHandler(handler){assert.equal(typeof handler,'function');}
             setGitContextProvider(provider){assert.equal(provider(),undefined);this.provider=provider;}
             setGitContextPending(value){pending=value;calls.push(value?'pause':'release');}
             async restorePersistedState(){assert.equal(pending,true);return restored;}
@@ -413,10 +431,13 @@ for (const outcome of ['absent', 'blocked', 'restored', 'recovered', 'incomplete
         const policy=activation.body.statements.find(node=>ts.isIfStatement(node)&&node.getText(source).includes('updateVisibleDecorations();')&&node.getText(source).includes('autoStartRecording'));
         assert.ok(policy);
         let starts=0;
+        const notices=[];
         const sandbox={ ...englishL10n, restoreOutcome:outcome,updateVisibleDecorations(){},startRecordingFlow(){starts++;},
-            diffTracker:{getPersistenceIssue:()=>undefined},vscode:{workspace:{getConfiguration:()=>({get:()=>enabled})},window:{showWarningMessage(){}}}};
+            diffTracker:{getPersistenceIssue:()=>undefined,notifyMonitoringIssue:reason=>notices.push(reason)},vscode:{workspace:{getConfiguration:()=>({get:()=>enabled})},window:{showWarningMessage(){}}}};
         vm.runInNewContext(ts.transpileModule(policy.getText(source),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,sandbox);
         assert.equal(starts,outcome==='absent'&&enabled?1:0);
+        assert.equal(notices.length,['recovered','incomplete'].includes(outcome)?1:0);
+        if(notices.length){assert.match(notices[0],/review session|paused mode/);}
     });
 }
 test('recording automation settings are opt-in in the manifest',()=>{
