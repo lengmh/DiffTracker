@@ -6715,6 +6715,46 @@ for (const [version, builtin] of [['1.80.2', false], ['1.143.0', false], ['1.144
         }
     });
 }
+test('ISSUE-120 generated PDF and gzip empty/prefix stages do not create text baselines by default',async()=>{
+    mixedResourceFixture=false;
+    vscodeExcludes={onlyRecordReviewableText:true};
+    const previousExtensions=vscode.extensions;
+    vscode.extensions={all:[]};
+    try{
+        const pdf=Buffer.concat([Buffer.from('%PDF-1.7\n'),Buffer.from([0,255,1,2])]);
+        const gz=require('node:zlib').gzipSync('SyncTeX Version:1\n');
+        for(const [name,prefix,final] of [
+            ['report.pdf','',pdf],['report.pdf','%PDF-1.7\n',pdf],
+            ['REPORT.SYNCTEX.GZ','',gz],['archive.gz','',gz]
+        ]){
+            const p=file(name);fs.writeFileSync(p,prefix);
+            await tracker.onExternalFileCreated(Uri.file(p));
+            assert.equal(pending(p),undefined,`${name}: known container placeholder is not a new editable text file`);
+            assert.equal(tracker.getOriginalContent(p),undefined);
+            fs.writeFileSync(p,final);await scan(p);
+            assert.equal(pending(p),undefined,`${name}: completed binary output remains excluded`);
+            assert.equal(tracker.getOriginalContent(p),undefined);
+        }
+        for(const name of ['empty.tex','text.gz.txt','LICENSE']){
+            const p=file(name);fs.writeFileSync(p,'');
+            await tracker.onExternalFileCreated(Uri.file(p));
+            assert.equal(pending(p)?.reviewKind,'text',`${name}: new empty genuine text remains reviewable`);
+        }
+        // Explicit allow-list or ordinary editor association still works for
+        // an actually safe textual file; it must not authorize gzip bytes.
+        vscodeExcludes.reviewableTextExtensions=['.gz'];
+        const safe=file('safe.gz');fs.writeFileSync(safe,'intentional text');
+        await tracker.onExternalFileCreated(Uri.file(safe));
+        assert.equal(pending(safe)?.reviewKind,'text');
+        const binary=file('binary.gz');fs.writeFileSync(binary,gz);
+        await tracker.onExternalFileCreated(Uri.file(binary));
+        assert.equal(pending(binary),undefined);
+        vscodeExcludes.editorAssociations={'*.pdf':'default'};
+        const plain=file('intentional.pdf');fs.writeFileSync(plain,'explicit text');
+        await tracker.onExternalFileCreated(Uri.file(plain));
+        assert.equal(pending(plain)?.reviewKind,'text');
+    }finally{vscode.extensions=previousExtensions;}
+});
 test('ISSUE-102 a user opt-out and a saved mixed session retain their old pending reviews after upgrade', async () => {
     mixedResourceFixture = false;
     vscodeExcludes = { onlyRecordReviewableText: false, editorAssociations: { '*.data': 'special' } };

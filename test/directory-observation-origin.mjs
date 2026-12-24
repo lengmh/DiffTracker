@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 
 function deferred() { let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve}; }
 async function bounded(promise) {
@@ -11,6 +12,107 @@ async function bounded(promise) {
 
 export function registerDirectoryObservationOrigin(h,fixture) {
     const {test,Uri,vscode,DiffTracker,setTracker}=h;
+    for (const mode of ['rules','wholeWorkspace'])
+    test(`ISSUE-120 ${mode} directory-only discovery filters stable non-text without erasing genuine Unknown`,()=>fixture(async({tracker:initialTracker,dir,scope})=>{
+        let tracker=initialTracker;
+        h.setVsCodeExcludes({onlyRecordReviewableText:true});
+        const destination=path.join(dir,'generated-output');
+        const known=path.join(destination,'known.tex');
+        const pdf=path.join(destination,'report.pdf'),gzip=path.join(destination,'report.synctex.gz');
+        const disguised=path.join(destination,'binary.txt'),text=path.join(destination,'unproven.tex');
+        const historical=path.join(destination,'historical.pdf');
+        fs.mkdirSync(destination);
+        fs.writeFileSync(known,'recorded text');
+        h.setListedFiles([Uri.file(known)]);
+        assert.equal((await tracker.applyConfiguredMonitoringScope(scope)).status,'applied');
+        tracker.stopRecording();
+        assert.equal(tracker.startRecording(),true);
+        await h.waitUntil(()=>tracker.getBaselineState()==='ready');
+        assert.equal(tracker.getOriginalContent(known),'recorded text');
+        assert.equal(await tracker.flushPendingPersistence(),true);
+        const pdfBytes=Buffer.concat([Buffer.from('%PDF-1.7\n'),Buffer.from([0,255,1,2])]);
+        const gzBytes=gzipSync('SyncTeX Version:1\nInput:1:source.tex\n');
+        fs.writeFileSync(pdf,pdfBytes);
+        fs.writeFileSync(gzip,gzBytes);
+        fs.writeFileSync(disguised,Buffer.from([65,0,66]));
+        fs.writeFileSync(text,'before-image is not known');
+        fs.writeFileSync(historical,pdfBytes);
+        tracker.recordUnresolvedBaseline(historical,'Historical unknown before-image');
+        fs.writeFileSync(known,'updated known text');
+        h.setListedFiles([known,pdf,gzip,disguised,text,historical].map(Uri.file));
+        // No exact child-created evidence is delivered. This is the production
+        // directory observation route confirmed in the Windows report.
+        await tracker.onExternalFileChanged(Uri.file(destination));
+        assert.equal(tracker.getTrackedChange(known)?.currentContent,'updated known text');
+        assert.equal(tracker.getOriginalContent(known),'recorded text');
+        assert.equal(tracker.getTrackedChange(text)?.reviewKind,'unknown');
+        assert.equal(tracker.getOriginalContent(text),undefined);
+        assert.equal(tracker.getTrackedChange(historical)?.reviewKind,'unknown','historical evidence must survive');
+        for (const f of [pdf,gzip,disguised]) {
+            assert.equal(tracker.getTrackedChange(f),undefined,`${path.basename(f)}: new stable unsupported resource must not enter review`);
+            assert.equal(tracker.getOriginalContent(f),undefined);
+            assert.equal(tracker.getReviewToken(f),undefined);
+        }
+        assert.deepEqual(tracker.getCoverageGaps(),[]);
+        assert.equal(await tracker.flushPendingPersistence(),true);
+        const storage=tracker.storageUri;
+        await tracker.dispose();tracker=new DiffTracker(storage);setTracker(tracker);
+        assert.equal(await tracker.restorePersistedState(),'restored');
+        for (const f of [pdf,gzip,disguised]) {
+            assert.equal(tracker.getTrackedChange(f),undefined,`${path.basename(f)}: restored stable unsupported resource must stay suppressed`);
+            assert.equal(tracker.getOriginalContent(f),undefined);
+        }
+        assert.equal(tracker.getTrackedChange(text)?.reviewKind,'unknown');
+        assert.equal(tracker.getTrackedChange(historical)?.reviewKind,'unknown');
+        // Opening a clean, unrecorded resource in a forced text editor cannot
+        // reintroduce a ghost Unknown before its eligibility is checked.
+        const opened=h.document(pdf);
+        assert.equal(opened.isDirty,false);
+        const reopenedRead=h.pause(pdf,'read');
+        tracker.ensureSnapshotForDocument(opened,true);
+        try{await bounded(reopenedRead.entered);}
+        finally{reopenedRead.release();}
+        await bounded(h.waitUntil(()=>!tracker.pendingSnapshotReads.has(pdf)));
+        assert.equal(tracker.getTrackedChange(pdf),undefined,'stable PDF remains outside text review on document observation');
+        assert.equal(tracker.getOriginalContent(pdf),undefined);
+        // A formerly suppressed path becoming reviewable cannot acquire an
+        // invented empty before-image, even with a later create notification.
+        h.setVsCodeExcludes({onlyRecordReviewableText:true,reviewableTextExtensions:['.gz']});
+        fs.writeFileSync(gzip,'now valid text');
+        await tracker.onExternalFileCreatedEvent(Uri.file(gzip));
+        assert.equal(tracker.getTrackedChange(gzip)?.reviewKind,'unknown');
+        assert.equal(tracker.getOriginalContent(gzip),undefined);
+        assert.equal(tracker.getReviewToken(gzip),undefined);
+        assert.deepEqual(fs.readFileSync(pdf),pdfBytes);
+    },mode));
+
+    test('ISSUE-120 stale directory binary observation cannot suppress same-size replacement text',()=>fixture(async({tracker,dir,scope})=>{
+        h.setVsCodeExcludes({onlyRecordReviewableText:true});
+        const root=path.join(dir,'generated');
+        const known=path.join(root,'known.tex'),target=path.join(root,'unknown.data');
+        fs.mkdirSync(root);fs.writeFileSync(known,'baseline');
+        h.setListedFiles([Uri.file(known)]);
+        assert.equal((await tracker.applyConfiguredMonitoringScope(scope)).status,'applied');
+        tracker.stopRecording();assert.equal(tracker.startRecording(),true);
+        await h.waitUntil(()=>tracker.getBaselineState()==='ready');
+        assert.equal(tracker.getOriginalContent(known),'baseline');
+        const time=new Date('2026-01-01T12:00:00Z');
+        fs.writeFileSync(target,Buffer.from([65,0,66,67]));fs.utimesSync(target,time,time);
+        h.setListedFiles([known,target].map(Uri.file));
+        const gate=h.pause(target,'read');
+        const change=tracker.onExternalFileChanged(Uri.file(root));
+        try {
+            await bounded(gate.entered);
+            // Same path, length and mtime do not establish the same identity.
+            fs.renameSync(target,h.file('retired-binary'));
+            fs.writeFileSync(target,'text');fs.utimesSync(target,time,time);
+        }finally{gate.release();await change;}
+        assert.equal(fs.readFileSync(target,'utf8'),'text');
+        assert.equal(tracker.getOriginalContent(target),undefined);
+        assert.equal(tracker.getReviewToken(target),undefined);
+        assert.ok(tracker.getTrackedChange(target)?.reviewKind==='unknown' || tracker.getCoverageGaps().length>0,
+            'the old binary read must not silently suppress the later unproven text');
+    }));
     for (const variant of ['exact-first','coarse-only','coarse-then-exact','replaced','dirty','reload','historical','edited','replaced-during-write','known-replaced']) test(`COPY-LATE ${variant}`,()=>fixture(async({tracker:initialTracker,dir,scope})=>{
         let tracker=initialTracker;
         const destination=path.join(dir,'established');
