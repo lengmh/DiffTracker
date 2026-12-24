@@ -622,10 +622,10 @@ export function isHardUnmonitorableRelativePath(
         .replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/$/, '').split('/').filter(Boolean);
     return parts.some((part, index) => {
         const folded = asciiCaseFold(part);
-        const reserved = folded === '.git' ||
+        const reserved = folded === '.git' || folded === '.difftracker' ||
             (folded.startsWith('.difftracker-restore-') && (index < parts.length - 1 || leafIsDirectory));
         if (!reserved) { return false; }
-        if (part === '.git' || part.startsWith('.difftracker-restore-')) { return true; }
+        if (part === '.git' || part === '.difftracker' || part.startsWith('.difftracker-restore-')) { return true; }
         if (!rootPath || !resolved) {
             return typeof identity === 'boolean' ? !identity : true;
         }
@@ -639,7 +639,8 @@ export function isHardUnmonitorableRelativePath(
         if (index >= resolved.verifiedPrefixLength && !targetPrefixLookupVerified) { return true; }
         const prefix = parts.slice(0, index);
         const targetPrefix = [...prefix, part].join('/');
-        const reservedSpelling = folded === '.git' ? '.git' : '.difftracker-restore-' + part.slice('.difftracker-restore-'.length);
+        const reservedSpelling = folded === '.git' || folded === '.difftracker'
+            ? folded : '.difftracker-restore-' + part.slice('.difftracker-restore-'.length);
         const canonicalPrefix = [...prefix, reservedSpelling].join('/');
         const canonical = resolveRelativePathIdentity(
             rootPath,

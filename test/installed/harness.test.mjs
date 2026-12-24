@@ -95,7 +95,8 @@ test('only genuine released V3 fixture creation uses the historical VS Code Host
     assert.match(runner, /assert\.equal\(existsSync\(path\.join\(path\.dirname\(evidence\.statePath\), 'session-state\.unsaved'\)\), false\)/);
 });
 test('installed job resolves its temporary path after runner assignment', () => {
-    const workflow = readFileSync(new URL('../../.github/workflows/verification.yml', import.meta.url), 'utf8');
+    const workflow = readFileSync(new URL('../../.github/workflows/verification.yml', import.meta.url), 'utf8')
+        .replace(/\r\n/g, '\n');
     const installed = workflow.split('  installed-extension-host:\n')[1].split('\n  downgrade-compatibility:')[0];
     const jobSettings = installed.split('    steps:')[0];
     // GitHub does not provide runner at jobs.<job_id>.env. It is available
@@ -125,7 +126,8 @@ test('release gates the one final VSIX before upload and validates producer evid
 });
 
 test('PR verification exercises the external final VSIX path without dispatching Release', () => {
-    const workflow = readFileSync(new URL('../../.github/workflows/verification.yml', import.meta.url), 'utf8');
+    const workflow = readFileSync(new URL('../../.github/workflows/verification.yml', import.meta.url), 'utf8')
+        .replace(/\r\n/g, '\n');
     const installed = workflow.split('  installed-extension-host:\n')[1].split('\n  downgrade-compatibility:')[0];
     assert.match(installed, /npm run package -- --out "\$FINAL_VSIX"/);
     assert.match(installed, /artifacts\.mjs --final/);

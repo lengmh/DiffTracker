@@ -10,7 +10,7 @@ const ACTION = 'Open Native Review Snapshot';
 const TIMEOUT = 20_000;
 const OPERATIONS = new Set([
     'quick-diff-state', 'click-quick-diff', 'multi-diff-state', 'focus-multi-diff', 'pick-native-file',
-    'click-native-action', 'undo-in-editor'
+    'click-native-action', 'undo-in-editor', 'submit-comment'
 ]);
 const NATIVE_ACTIONS = new Set([
     'Keep Selected Whole Block', 'Revert Selected Whole Block', 'Keep Reviewed File', 'Revert Reviewed File'
@@ -205,6 +205,14 @@ function inspectWorkbench(request) {
             .filter(element => visible(element) && enabled(element) && actionMatches(element));
         if (matches.length === 1) { result.contextActionPoint = point(matches[0]); }
     }
+    if (request.kind === 'comment') {
+        const editors = all('.review-comment .edit-textarea .monaco-editor').filter(visible);
+        result.commentEditors = editors.map(editor => ({
+            text: text(editor),
+            point: point(editor.querySelector('.view-lines') || editor),
+            ancestry: ancestry(editor)
+        }));
+    }
     if (request.kind === 'provider' || request.kind === 'provider-element' || request.kind === 'action') {
         if (widgets.length !== 1) { return request.kind === 'provider-element' ? undefined : result; }
         const widget = widgets[0];
@@ -390,7 +398,8 @@ export async function runNativeUiDriver(portText, operation, argument) {
             return matches[0];
         });
         cdp = await connect(validateWebSocketUrl(target.webSocketDebuggerUrl, port), deadline);
-        if (operation === 'focus-multi-diff' || operation === 'click-native-action' || operation === 'click-quick-diff') {
+        if (operation === 'focus-multi-diff' || operation === 'click-native-action' ||
+            operation === 'click-quick-diff' || operation === 'submit-comment') {
             await cdp.send('Runtime.evaluate', { expression: `(${installInputProbe.toString()})()`, returnByValue: true });
         }
         const inspect = async kind => {
@@ -425,6 +434,28 @@ export async function runNativeUiDriver(portText, operation, argument) {
                     key: 'z', code: 'KeyZ', windowsVirtualKeyCode: 90 });
             }
             return { operation };
+        }
+        if (operation === 'submit-comment') {
+            if (!argument || argument.length > 16000) {
+                throw new Error('submit-comment requires 1 to 16,000 characters of test text');
+            }
+            const before = await until('the visible inline comment editor', async () => {
+                const state = await inspect('comment');
+                return state.commentEditors?.length === 1 && state.commentEditors[0].point ? state : undefined;
+            });
+            await click(before.commentEditors[0].point);
+            const focused = await inspect('comment');
+            if (!focused.activeElement?.inEditor ||
+                !focused.activeElement.ancestry?.some(value => value.includes('edit-textarea'))) {
+                throw new Error('The comment text editor did not retain focus before Ctrl+Enter');
+            }
+            await cdp.send('Input.insertText', { text: argument });
+            for (const type of ['keyDown', 'keyUp']) {
+                await cdp.send('Input.dispatchKeyEvent', { type, modifiers: 2,
+                    key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+            }
+            const after = await inspect('comment');
+            return { operation, before, focused, after };
         }
         if (operation === 'click-native-action') {
             const focused = await inspect('state');

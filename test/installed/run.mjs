@@ -9,12 +9,12 @@ import { downloadAndUnzipVSCode, resolveCliArgsFromVSCodeExecutablePath, runTest
 import { ROOT, ID, CANDIDATE_VERSION, RELEASE, hash, verifyVsix } from './artifacts.mjs';
 import { parseFinalArtifactArgs, verifyFinalArtifact, verifyFinalEvidence } from './final-artifact.mjs';
 
-assert.equal(process.platform, 'linux', 'this bounded checkpoint intentionally targets Ubuntu Stable only');
 assert.ok(process.argv[2], 'usage: node test/installed/run.mjs <artifact-directory>');
-const artifactRoot = path.resolve(process.argv[2]);
 const finalMode = process.argv[3] === '--final';
 assert.ok(finalMode || process.argv.length === 3, 'unknown or incomplete installed acceptance mode');
 const expected = finalMode ? parseFinalArtifactArgs(process.argv.slice(4)) : undefined;
+assert.equal(process.platform, 'linux', 'this bounded checkpoint intentionally targets Ubuntu Stable only');
+const artifactRoot = path.resolve(process.argv[2]);
 const artifact = finalMode ? verifyFinalArtifact(expected) : undefined;
 const candidate = finalMode ? expected.file : path.join(artifactRoot, `DO-NOT-PUBLISH-code-diff-tracker-${CANDIDATE_VERSION}-internal.vsix`);
 const candidateSha256 = finalMode ? expected.sha256 : JSON.parse(readFileSync(path.join(artifactRoot, 'DO-NOT-PUBLISH-evidence.json'))).candidateSha256;

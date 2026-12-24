@@ -107,13 +107,14 @@ When stopped, opening Side-by-Side Diff uses a read-only Review Snapshot. Alread
 
 ## Local review comments
 
-1. In a trusted local workspace, select text in a file such as a `.tex` chapter. Right-click **Add Review Comment** or press **Alt+C**. Type below the selection and press **Enter** for a new line. Click **Add Comment** or press **Ctrl+Enter** (**⌘+Enter** on macOS) to save. Click **Cancel** to discard the draft. Adding a comment leaves the source untouched and works with recording stopped.
+1. In a trusted local workspace, select text in a file such as a `.tex` chapter. Right-click **Add Review Comment** or press **Alt+C**. Type below the selection and press **Enter** for a new line. Click **Add Comment** to save. Click **Cancel** to discard the draft. Adding a comment leaves the source untouched and works with recording stopped.
 2. Open **Code Diff Tracker → Comments**. Select a comment to highlight the passage and read the thread. Use the filter to see **Open**, **Discuss**, **Review**, **Reopened** or **Resolved** comments.
 3. Save the files. To review subsequent edits, check that recording is running and covers those files before giving an agent the task. **Copy Agent Instructions** copies the folder path and IDs of all Open and Reopened threads across files, regardless of the filter. Paste the instructions into an agent that can access that folder. The extension does not call an AI service.
 4. Agent replies appear automatically. Use **Refresh Comments** if needed. **Discuss** means the agent has a question. **Review** means its response is ready. Right-click a comment and choose **Review File Changes** for the file's recorded diff. Reply inline or in the tree to reopen the conversation. **Resolve Comment** and **Reopen Comment** are independent of Keep and Revert.
 5. To permanently remove a thread, right-click it in **Comments** and choose **Delete Comment**, or click the trash icon in its inline header. Confirming deletes the comment and all replies. This cannot be undone. Source files and recorded changes are unaffected. Use **Resolve Comment** to keep the history.
+6. Click the trash icon in the **Comments** view title or run **Code Diff Tracker: Delete All Comments…**. Check the project paths and counts before confirming. This permanently deletes saved discussions and replies across the workspace, including resolved, unlocated and filtered threads. Threads created or updated during confirmation are preserved.
 
-Hover over your own comment or reply and click the pencil to edit it inline. To edit the first message, you can also right-click the thread in **Comments** and choose **Edit Comment**. Click **Save** or press **Ctrl+Enter** to apply the edit, or **Cancel** to restore the original. Finish the current edit before editing another message or replying inline in the same thread. Editing preserves thread status and replies. Agent messages are read-only.
+Hover over your own comment or reply and click the pencil to edit it inline. To edit the first message, you can also right-click the thread in **Comments** and choose **Edit Comment**. Click **Save** to apply the edit, or **Cancel** to restore the original. Finish the current edit before editing another message or replying inline in the same thread. Editing preserves thread status and replies. Agent messages are read-only.
 
 If the selected passage disappears while you edit a comment, the editor stays open with a **Needs location** label. You can still save or cancel the edit. Reattach the thread before starting another edit.
 
@@ -123,9 +124,19 @@ The extension looks for the selected text and uses surrounding text to distingui
 
 When the source file was deleted, you can still open its saved conversation. **Review File Changes** opens the deletion when the tracker has retained a reviewable before-image. Reattachment requires an existing source file.
 
+### Checking comments on each user request
+
+Saving the first comment creates `.difftracker/comments/` at the project root and adds `.difftracker/` to the project's `.gitignore` if needed. Opening a workspace or cancelling a draft leaves these files untouched. DiffTracker excludes its internal directory from recording. Git ignore rules do not affect files already tracked by Git.
+
+**Enable Agent Integration** appends instructions to `AGENTS.md` and writes the reply protocol in `.difftracker/README.md`. Existing content is preserved and repeated clicks do not duplicate the instructions. In a multi-root workspace, pick a project.
+
+Comments in `.vscode/.difftracker/` and VS Code workspace storage remain readable and editable. Run **Enable Agent Integration** again to import them into the project root and update the instruction paths. The originals remain as `.bak` files in their previous location.
+
+Agents that follow `AGENTS.md` check comments on each user request. In the Agent chat, say **Reply to my comments**. The Agent puts questions, proposals and results into the matching comments, keeping comment details out of the chat. After reviewing the comments, say **I have reviewed the comments, execute them**. The Agent rereads the latest comments, applies the agreed changes and reports the result in the comments. Continue the discussion in comments when anything remains unclear. The Agent needs direct read and write access to Git-ignored files. The extension never wakes an idle agent or calls an AI service. To stop automatic checks, remove the block between `<!-- difftracker:begin -->` and `<!-- difftracker:end -->` including the markers from `AGENTS.md` and start a new session.
+
 ### Local files and agent replies
 
-Comments live in the `review-comments` folder in VS Code's per-workspace extension storage, outside the source tree. Each thread JSON contains the absolute workspace root, relative file path, selected text (up to 32,000 UTF-16 units), 64 units of context on either side, one-based line and column, document hash and conversation. Treat this directory as private. A local agent needs read and write access there. Clearing pending changes or resolving comments retains the history.
+Keep `.difftracker/comments/` private. Each thread JSON contains the absolute workspace root, relative file path, selected text (up to 32,000 UTF-16 units), 64 units of context on either side, one-based line and column, document hash and conversation. Clearing pending changes or resolving comments retains the history.
 
 Read each listed thread JSON and verify `anchor.originalText` in the current file. For each pending thread, create the file named by its `replyFile` beside it. Use UTF-8 JSON such as `{"status":"review","body":"Clarified the objective."}` or `{"status":"discuss","body":"Which dataset should I cite?"}`. Do not edit the thread file. Only the current revision's reply is imported. Older reply files remain on disk and are ignored. Messages are limited to 16,000 UTF-16 units and each JSON file to 256 KiB.
 

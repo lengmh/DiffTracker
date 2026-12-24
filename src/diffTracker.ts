@@ -8591,6 +8591,7 @@ export class DiffTracker {
     private getDefaultExcludePatterns(): string[] {
         return [
             '**/.git/**',
+            '**/.difftracker/**',
             '**/node_modules/**',
             '**/out/**',
             '**/dist/**',
@@ -8665,7 +8666,7 @@ export class DiffTracker {
             add(await vscode.workspace.findFiles(
                 new vscode.RelativePattern(patternBase, '**/*'),
                 new vscode.RelativePattern(patternBase,
-                    '**/{node_modules,.git,out,dist,build,coverage,tmp,.difftracker-restore-*}/**')
+                    '**/{node_modules,.git,out,dist,build,coverage,tmp,.difftracker,.difftracker-restore-*}/**')
             ));
         }
 
@@ -8693,7 +8694,7 @@ export class DiffTracker {
                     if (!stat.isDirectory()) { continue; }
                     add(await vscode.workspace.findFiles(
                         new vscode.RelativePattern(scanRoot, '**/*'),
-                        new vscode.RelativePattern(scanRoot, '**/{.git,.difftracker-restore-*}/**')
+                        new vscode.RelativePattern(scanRoot, '**/{.git,.difftracker,.difftracker-restore-*}/**')
                     ));
                 }
             }

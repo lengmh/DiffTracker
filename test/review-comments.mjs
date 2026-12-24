@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs, { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { commentsDirectory, enableAgentIntegration } from '../out/agentIntegration.js';
 import { captureAnchor, locateAnchor, ReviewCommentStore, sourcePath } from '../out/reviewCommentStore.js';
 
 const text = '\\section{背景}\r\n新的🔎研究目标\r\n下一行';
@@ -21,6 +23,147 @@ async function fixture(t) {
     return { root, directory, store, write, create };
 }
 
+test('project storage is lazy, ignored by Git and independent of agent integration', async t => {
+    const { root } = await fixture(t);
+    const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' });
+    git('init', '-q');
+    const store = ReviewCommentStore.forProject(root);
+    assert.deepEqual(await store.load(), { records: [], errors: [] });
+    assert.deepEqual(await readdir(root), ['.git']);
+    const ignore = path.join(root, '.gitignore');
+    await writeFile(ignore, '# my rules\r\n*.tmp\r\n!.difftracker/');
+    const a = await store.create(root, 'chapter.tex', anchor, 'please edit');
+    await store.create(root, 'two.tex', anchor, 'second');
+    assert.equal(store.directory, path.join(root, '.difftracker', 'comments'));
+    assert.equal(await readFile(ignore, 'utf8'), '# my rules\r\n*.tmp\r\n!.difftracker/\r\n.difftracker/\r\n');
+    assert.equal(git('check-ignore', `.difftracker/comments/${a.id}.json`).trim(), `.difftracker/comments/${a.id}.json`);
+    assert.deepEqual(await readdir(path.join(root, '.difftracker')), ['comments']);
+    await assert.rejects(fs.stat(path.join(root, '.vscode')), { code: 'ENOENT' });
+    await assert.rejects(fs.stat(path.join(root, 'AGENTS.md')), { code: 'ENOENT' });
+    await writeFile(path.join(store.directory, a.replyFile), JSON.stringify({ status: 'review', body: 'done' }));
+    const result = await ReviewCommentStore.forProject(root).load();
+    assert.equal(result.records.find(r => r.id === a.id).status, 'review');
+});
+
+test('opt-in appends once, preserves existing instructions, line endings and equivalent ignore rules', async t => {
+    const { root } = await fixture(t);
+    const ignore = path.join(root, '.gitignore');
+    const agents = path.join(root, 'AGENTS.md');
+    const protocol = path.join(root, '.difftracker', 'README.md');
+    await mkdir(path.dirname(protocol), { recursive: true });
+    await writeFile(ignore, '/.difftracker/\n*.log\n');
+    await writeFile(agents, '\uFEFF# 项目规则\r\n有问题随时问我不要自己猜');
+    await writeFile(protocol, 'Keep this');
+    await Promise.all([enableAgentIntegration(root), enableAgentIntegration(root)]);
+    const rules = await readFile(agents, 'utf8');
+    const readme = await readFile(protocol, 'utf8');
+    assert.ok(rules.startsWith('\uFEFF# 项目规则\r\n有问题随时问我不要自己猜\r\n\r\n'));
+    assert.doesNotMatch(rules, /(?<!\r)\n/);
+    assert.match(rules, /`\.difftracker\/README\.md`/);
+    assert.match(readme, /`\.difftracker\/comments\/`/);
+    assert.doesNotMatch(rules, /each user request/);
+    assert.doesNotMatch(rules, /回复我的批注/);
+    assert.doesNotMatch(rules, /我已经审阅完批注你来执行/);
+    assert.equal(rules.split('<!-- difftracker:begin -->').length, 2);
+    assert.match(readme, /^Keep this\n\n/);
+    assert.match(readme, /replyFile/);
+    assert.equal(readme.split('<!-- difftracker:begin -->').length, 2);
+    assert.match(readme, /"status":"discuss"/);
+    assert.match(readme, /"status":"review"/);
+    assert.match(readme, /do not edit source files/);
+    await enableAgentIntegration(root);
+    assert.equal(await readFile(ignore, 'utf8'), '/.difftracker/\n*.log\n');
+    await assert.rejects(fs.stat(path.join(root, '.vscode')), { code: 'ENOENT' });
+    assert.equal(await readFile(agents, 'utf8'), rules);
+    assert.equal(await readFile(protocol, 'utf8'), readme);
+});
+
+test('re-enabling updates only managed paths and retains the old ignore rule for backups', async t => {
+    const { root } = await fixture(t);
+    const agents = path.join(root, 'AGENTS.md');
+    const ignore = path.join(root, '.gitignore');
+    const before = '\uFEFFKeep `.vscode/.difftracker/comments/`\r\n<!-- difftracker:begin -->\r\n';
+    const after = '\r\n<!-- difftracker:end -->\r\nKeep my instructions\r\n';
+    await writeFile(agents, before + 'Read `.vscode/.difftracker/README.md` and `.vscode/.difftracker/comments/`' + after);
+    await writeFile(ignore, '.vscode/.difftracker/\n');
+    await enableAgentIntegration(root);
+    await enableAgentIntegration(root);
+    assert.equal(await readFile(agents, 'utf8'), before + 'Read `.difftracker/README.md` and `.difftracker/comments/`' + after);
+    assert.equal(await readFile(ignore, 'utf8'), '.vscode/.difftracker/\n.difftracker/\n');
+});
+
+test('a project refuses redirected storage, linked settings, unsaved edits and broken markers', async t => {
+    const { root } = await fixture(t);
+    const other = path.join(root, 'unrelated');
+    const dir = path.join(root, '.difftracker');
+    await mkdir(other);
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    const settings = path.join(root, '.vscode');
+    await fs.symlink(other, settings, linkType);
+    await assert.rejects(ReviewCommentStore.previousProject(root).load(), /without links/);
+    await fs.unlink(settings);
+    await fs.symlink(other, dir, linkType);
+    const store = ReviewCommentStore.forProject(root);
+    await assert.rejects(store.load(), /without links/);
+    await assert.rejects(store.create(root, 'file', anchor, 'hello'), /without links/);
+    await fs.unlink(dir);
+    await mkdir(dir);
+    await fs.symlink(other, commentsDirectory(root), linkType);
+    await assert.rejects(enableAgentIntegration(root), /without links/);
+    await fs.unlink(commentsDirectory(root));
+    assert.deepEqual(await readdir(other), []);
+    const agents = path.join(root, 'AGENTS.md');
+    const ignore = path.join(root, '.gitignore');
+    await writeFile(agents, 'my instructions');
+    await fs.link(agents, ignore);
+    await assert.rejects(enableAgentIntegration(root), /without links/);
+    await fs.unlink(ignore);
+    await assert.rejects(enableAgentIntegration(root, file => file === agents), /Save your changes/);
+    assert.equal(await readFile(agents, 'utf8'), 'my instructions');
+    await writeFile(agents, 'my rules\n<!-- difftracker:begin -->\n');
+    await assert.rejects(enableAgentIntegration(root), /Incomplete/);
+    assert.equal(await readFile(agents, 'utf8'), 'my rules\n<!-- difftracker:begin -->\n');
+});
+
+test('legacy import keeps a backup and rejects stale, pending or cross-project records', async t => {
+    const { root, store, create, write, directory } = await fixture(t);
+    const local = ReviewCommentStore.forProject(root);
+    const other = ReviewCommentStore.forProject(path.join(root, 'elsewhere'));
+    const a = await create();
+    await assert.rejects(other.importLegacy(store, a), /workspace folder/);
+    await write(a.replyFile, { status: 'discuss', body: 'what?' });
+    await assert.rejects(local.importLegacy(store, a), /pending/);
+    const imported = (await store.load()).records[0];
+    assert.equal(imported.status, 'discuss');
+    const latest = (await store.load()).records[0];
+    await assert.rejects(local.importLegacy(store, a), /changed/);
+    await local.importLegacy(store, latest);
+    assert.deepEqual((await local.load()).records, [latest]);
+    assert.deepEqual((await store.load()).records, []);
+    const backup = (await readdir(directory)).find(name => name.endsWith('.bak'));
+    assert.deepEqual(JSON.parse(await readFile(path.join(directory, backup), 'utf8')), latest);
+    await local.delete(latest);
+    assert.deepEqual((await store.load()).records, []);
+    assert.deepEqual((await local.load()).records, []);
+});
+
+test('project stores isolate threads and reject a redirect inside the revision lock', async t => {
+    const { root, create } = await fixture(t);
+    const a = await create();
+    const local = ReviewCommentStore.forProject(root);
+    const other = path.join(root, 'other');
+    await mkdir(other);
+    await enableAgentIntegration(root);
+    const file = path.join(local.directory, `${a.id}.json`);
+    await writeFile(file, JSON.stringify({ ...a, root: other }));
+    assert.deepEqual(await local.load(), { records: [], errors: [`${a.id}.json`] });
+    await assert.rejects(local.create(other, 'file', anchor, 'text'), /workspace folder/);
+    await writeFile(file, JSON.stringify(a));
+    const locks = path.join(local.directory, `.${a.id}.1.locks`);
+    await fs.symlink(other, locks, process.platform === 'win32' ? 'junction' : 'dir');
+    await assert.rejects(local.reply(a, 'pending'), /without links/);
+    assert.deepEqual(await readdir(other), []);
+});
 test('one-based UTF-16 coordinates, CRLF, Unicode and moved or missing quotes', () => {
     assert.equal(anchor.startLine, 2);
     assert.equal(anchor.startColumn, 5);

@@ -338,6 +338,10 @@
         "title": "%command.comments.create%"
       },
       {
+        "command": "diffTracker.comments.submitDraft",
+        "title": "%command.comments.submitDraft%"
+      },
+      {
         "command": "diffTracker.comments.cancelDraft",
         "title": "%command.comments.cancelDraft%"
       },
@@ -353,6 +357,12 @@
       {
         "command": "diffTracker.comments.cancelEdit",
         "title": "%command.comments.cancelEdit%"
+      },
+      {
+        "command": "diffTracker.comments.enableAgentIntegration",
+        "title": "%command.comments.enableAgentIntegration%",
+        "category": "Code Diff Tracker",
+        "icon": "$(plug)"
       },
       {
         "command": "diffTracker.comments.copyInstructions",
@@ -385,6 +395,12 @@
       {
         "command": "diffTracker.comments.delete",
         "title": "%command.comments.delete%",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "diffTracker.comments.deleteAll",
+        "title": "%command.comments.deleteAll%",
+        "category": "Code Diff Tracker",
         "icon": "$(trash)"
       },
       {
@@ -748,6 +764,11 @@
       ],
       "comments/commentThread/context": [
         {
+          "command": "diffTracker.comments.submitDraft",
+          "when": "commentThread == diffTrackerDraft && !commentIsEmpty",
+          "group": "navigation"
+        },
+        {
           "command": "diffTracker.comments.submit",
           "when": "commentThread == diffTrackerActive && !commentIsEmpty",
           "group": "navigation"
@@ -961,6 +982,11 @@
       ],
       "view/title": [
         {
+          "command": "diffTracker.comments.enableAgentIntegration",
+          "when": "view == diffTracker.commentsView && isWorkspaceTrusted",
+          "group": "navigation@0"
+        },
+        {
           "command": "diffTracker.comments.copyInstructions",
           "when": "view == diffTracker.commentsView",
           "group": "navigation@1"
@@ -974,6 +1000,11 @@
           "command": "diffTracker.comments.refresh",
           "when": "view == diffTracker.commentsView",
           "group": "navigation@3"
+        },
+        {
+          "command": "diffTracker.comments.deleteAll",
+          "when": "view == diffTracker.commentsView && isWorkspaceTrusted",
+          "group": "navigation@4"
         },
         {
           "command": "diffTracker.startRecording",
@@ -1064,6 +1095,7 @@
       ],
       "commandPalette": [
         { "command": "diffTracker.comments.create", "when": "false" },
+        { "command": "diffTracker.comments.submitDraft", "when": "false" },
         { "command": "diffTracker.comments.cancelDraft", "when": "false" },
         { "command": "diffTracker.comments.edit", "when": "false" },
         { "command": "diffTracker.comments.saveEdit", "when": "false" },
@@ -1078,7 +1110,9 @@
         { "command": "diffTracker.comments.add", "when": "editorHasSelection && resourceScheme == file && workspaceFolderCount > 0 && isWorkspaceTrusted" },
         { "command": "diffTracker.comments.filter", "when": "workspaceFolderCount > 0 && isWorkspaceTrusted" },
         { "command": "diffTracker.comments.refresh", "when": "workspaceFolderCount > 0 && isWorkspaceTrusted" },
+        { "command": "diffTracker.comments.deleteAll", "when": "workspaceFolderCount > 0 && isWorkspaceTrusted" },
         { "command": "diffTracker.comments.copyInstructions", "when": "workspaceFolderCount > 0 && isWorkspaceTrusted" },
+        { "command": "diffTracker.comments.enableAgentIntegration", "when": "workspaceFolderCount > 0 && isWorkspaceTrusted" },
         {
           "command": "diffTracker.nativeReview.openFromQuickDiff",
           "when": "false"

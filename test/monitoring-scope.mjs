@@ -434,6 +434,11 @@ console.log('monitoring scope canonicalization and expansion tests passed');
     }), roots, 'linux').scope;
     assert.equal(evaluateConfiguredScope(whole, 'frontend', 'node_modules/a.js', true).monitored, true);
     assert.equal(evaluateConfiguredScope(whole, 'frontend', 'secret/a.txt', false).monitored, false);
+    assert.deepEqual(evaluateConfiguredScope(whole, 'frontend', '.vscode/.difftracker/comments/C12345678.json', true),
+        { monitored: false, source: 'hardBoundary' });
+    assert.deepEqual(evaluateConfiguredScope(whole, 'frontend', '.difftracker/comments/C12345678.json', true),
+        { monitored: false, source: 'hardBoundary' });
+    assert.equal(evaluateConfiguredScope(whole, 'frontend', '.difftracker-notes/file.md', true).monitored, true);
 }
 
 

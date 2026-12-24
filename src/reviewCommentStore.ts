@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'crypto';
 import * as fs from 'fs/promises';
 import { hostname } from 'os';
 import * as path from 'path';
+import { commentsDirectory, directoryAvailable, DirtyCheck, hasCommentsDirectory, prepareComments } from './agentIntegration';
 
 export const statuses = ['open', 'discuss', 'review', 'reopened', 'resolved'] as const;
 export type Status = typeof statuses[number];
@@ -134,6 +135,13 @@ async function withRevisionLock(
     work: (temp: string, commit: () => void) => Promise<void>
 ) {
     const locks = path.join(directory, `.${record.id}.${record.revision}.locks`);
+    const existing = await fs.lstat(locks).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') { return undefined; }
+        throw error;
+    });
+    if (existing && !existing.isDirectory()) {
+        throw new Error(`Expected a local directory without links: ${locks}`);
+    }
     await fs.mkdir(locks, { recursive: true, mode: 0o700 });
     let last = 0;
     for (const name of await fs.readdir(locks)) {
@@ -180,7 +188,36 @@ async function withRevisionLock(
 }
 
 export class ReviewCommentStore {
-    constructor(readonly directory: string, private readonly onLateReply?: (file: string) => void) {}
+    constructor(readonly directory: string, private readonly onLateReply?: (file: string) => void,
+        private readonly project?: { root: string; dirty?: DirtyCheck; previousLayout?: boolean }) {}
+
+    static forProject(root: string, onLateReply?: (file: string) => void, dirty?: DirtyCheck) {
+        return new ReviewCommentStore(commentsDirectory(root), onLateReply, { root, dirty });
+    }
+
+    static previousProject(root: string, onLateReply?: (file: string) => void) {
+        return new ReviewCommentStore(commentsDirectory(path.join(root, '.vscode')), onLateReply,
+            { root, previousLayout: true });
+    }
+
+    get isLegacy() { return !this.project || !!this.project.previousLayout; }
+
+    async available() {
+        if (this.project?.previousLayout) {
+            const settings = path.join(this.project.root, '.vscode');
+            return await directoryAvailable(settings, false) && await hasCommentsDirectory(settings);
+        }
+        return this.project ? hasCommentsDirectory(this.project.root) : directoryAvailable(this.directory, false);
+    }
+
+    private async prepare(root: string) {
+        if (this.project) {
+            if (root !== this.project.root) { throw new Error('The workspace folder is unavailable.'); }
+            await prepareComments(root, this.project.dirty);
+        } else {
+            await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
+        }
+    }
 
     private async write(record: ReviewComment, previous?: ReviewComment, importing = false) {
         validate(record, record.id);
@@ -284,10 +321,44 @@ export class ReviewCommentStore {
 
     async create(root: string, file: string, anchor: Anchor, body: string) {
         const id = 'C' + randomBytes(4).toString('hex');
-        await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
+        await this.prepare(root);
         return this.write({
             id, revision: 1, root, file, anchor, status: 'open',
             messages: [{ author: 'user', body: body.trim() }], replyFile: expectedReply(id, 1, 'open')
+        });
+    }
+
+    // Keep the old snapshot in its original directory. Removing it from the live
+    // filename prevents a deleted project thread from reappearing on restart.
+    async importLegacy(legacy: ReviewCommentStore, record: ReviewComment) {
+        validate(record, record.id);
+        if (this.isLegacy || this.project?.root !== record.root || !legacy.isLegacy ||
+            (legacy.project && legacy.project.root !== record.root) || !await legacy.available()) {
+            throw new Error('The workspace folder is unavailable.');
+        }
+        await this.prepare(record.root);
+        const name = `${record.id}.json`;
+        const source = path.join(legacy.directory, name);
+        const target = path.join(this.directory, name);
+        await withRevisionLock(legacy.directory, record, async (_, commit) => {
+            if (JSON.stringify(await readJson(source)) !== JSON.stringify(record)) {
+                throw new Error('The conversation changed. Refresh Comments and try again.');
+            }
+            if (record.replyFile && await exists(path.join(legacy.directory, record.replyFile))) {
+                throw new Error('An agent reply is pending. Refresh Comments before continuing.');
+            }
+            if (await exists(target)) {
+                if (JSON.stringify(await readJson(target)) !== JSON.stringify(record)) {
+                    throw new Error(`Comment already exists in the project: ${name}`);
+                }
+            } else {
+                await this.write(record);
+            }
+            await fs.rename(source, `${source}.${randomBytes(8).toString('hex')}.bak`);
+            commit();
+            if (record.replyFile && await exists(path.join(legacy.directory, record.replyFile))) {
+                legacy.onLateReply?.(record.replyFile);
+            }
         });
     }
 
@@ -333,6 +404,9 @@ export class ReviewCommentStore {
     }
 
     async load() {
+        if (this.project && !await this.available()) {
+            return { records: [], errors: [] };
+        }
         const records: ReviewComment[] = [];
         const errors: string[] = [];
         const files = new Set(await fs.readdir(this.directory).catch((e: NodeJS.ErrnoException) => {
@@ -345,6 +419,9 @@ export class ReviewCommentStore {
             try {
                 record = await readJson(path.join(this.directory, file));
                 validate(record, file.slice(0, -5));
+                if (this.project && path.resolve(record.root) !== path.resolve(this.project.root)) {
+                    throw new Error('Comment belongs to another workspace.');
+                }
             } catch { errors.push(file); continue; }
             const reply = record.replyFile;
             if (reply && files.has(reply)) {
