@@ -876,6 +876,7 @@ export class WebviewDiffPanel {
         let filePath = ${serializedFilePath};
         let navigation = ${this.serializeForInlineScript(this.fileNavigation(trackedChanges))};
         let currentRender;
+        let renderedReviewIdentity;
         let viewGeneration = ${this.viewGeneration};
         let reviewToken = ${this.serializeForInlineScript(this.diffTracker.getReviewToken(this.filePath) ?? null)};
         let opaqueReviewToken = ${this.serializeForInlineScript(this.diffTracker.getOpaqueReviewToken(this.filePath) ?? null)};
@@ -1001,6 +1002,11 @@ export class WebviewDiffPanel {
                 : t('Accept all text changes in this file');
             btnKeepAll.disabled = !(textReady || opaqueReady || reminderReady);
             btnRejectAll.disabled = !textReady;
+            // The currently displayed block controls can outlive a busy-only
+            // update. Do not rebuild their diff just to unlock them.
+            for (const [blockId, wrapper] of currentRender?.controls ?? []) {
+                setBlockWrapperBusy(wrapper, locked || pendingBlockActions.has(blockId));
+            }
         }
 
         function beginEdit(position) {
@@ -1153,10 +1159,11 @@ export class WebviewDiffPanel {
                 return;
             }
             wrapper.classList.toggle('is-busy', busy);
-            const buttons = wrapper.querySelectorAll('button');
-            buttons.forEach(button => {
-                button.disabled = busy;
-            });
+            // Every direct child is a button. Preserve a disabled navigation
+            // boundary when the mutation lock is released.
+            for (const button of wrapper.children) {
+                button.disabled = busy || button.classList.contains('is-navigation-boundary');
+            }
         }
 
         function beginMutation(requestId, meta) {
@@ -1476,6 +1483,7 @@ export class WebviewDiffPanel {
                 button.title = label;
                 button.setAttribute('aria-label', label);
                 button.textContent = arrow;
+                button.classList.toggle('is-navigation-boundary', !targetId);
                 button.disabled = !targetId;
                 button.addEventListener('click', event => {
                     event.stopPropagation();
@@ -1520,18 +1528,43 @@ export class WebviewDiffPanel {
             rendererLabelObserver.observe(root, {childList: true, subtree: true, characterData: true});
         }
 
-        function renderDiff(style) {
+        function reviewRenderIdentity() {
+            // Compare text directly instead of serializing potentially large
+            // files. The small review metadata binds the existing block
+            // handlers to exactly the same review evidence and displayed view.
+            return [
+                filePath, viewGeneration, oldFile.name, oldFile.lang, oldFile.contents,
+                newFile.name, newFile.lang, newFile.contents, currentStyle, currentWrap, currentExpandAll,
+                JSON.stringify([reviewToken, opaqueReviewToken, largeFileReminder, largeFileReminderToken,
+                    hasFileChange, isDeleted, reviewKind, reviewReason, unavailableReason,
+                    baselineExists, currentExists, baselineSize, currentSize, baselineFingerprint,
+                    currentFingerprint, sourceNote, changeBlocks])
+            ];
+        }
+
+        function renderDiff(style, reuseUnchanged = false) {
             currentStyle = style;
             btnSplit.classList.toggle('secondary', style !== 'split');
             btnUnified.classList.toggle('secondary', style !== 'unified');
             btnWrap.classList.toggle('secondary', !currentWrap);
             btnExpand.classList.toggle('secondary', !currentExpandAll);
             if (draft && (!draft.preview || draft.stale)) {
+                renderedReviewIdentity = undefined;
                 draft.preview = false;
                 updateToolbarMutationState();
                 updateEditedLines();
                 return;
             }
+            // Only normal review can reuse its existing renderer. Drafts and a
+            // pending selection/scroll restoration still follow their original
+            // rendering path.
+            const identity = !draft && !editRequest && !pendingReveal ? reviewRenderIdentity() : undefined;
+            if (reuseUnchanged && identity && renderedReviewIdentity && fileDiffInstance &&
+                identity.every((value, index) => value === renderedReviewIdentity[index])) {
+                updateToolbarMutationState();
+                return;
+            }
+            renderedReviewIdentity = undefined;
             rendererLabelObserver?.disconnect();
             rendererLabelObserver = undefined;
             // Hidden nodes report zero offsets. Restore the review viewport
@@ -1661,6 +1694,7 @@ export class WebviewDiffPanel {
                 });
             }
             localizeRendererLabels();
+            renderedReviewIdentity = identity;
             updateToolbarMutationState();
         }
 
@@ -1751,7 +1785,7 @@ export class WebviewDiffPanel {
                     updateToolbarMutationState();
                     const errorMessage = typeof message.error === 'string' ? message.error : t('Unknown error');
                     console.warn('[diff-tracker] action failed', { requestId, error: errorMessage });
-                    renderDiff(currentStyle);
+                    renderDiff(currentStyle, true);
                     return;
                 }
 
@@ -1828,7 +1862,7 @@ export class WebviewDiffPanel {
                     pendingRequests.clear();
                     pendingBlockActions.clear();
                 }
-                renderDiff(currentStyle);
+                renderDiff(currentStyle, true);
             }
         });
 
