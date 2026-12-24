@@ -119,6 +119,9 @@ try {
     // shared Git baseline or the later scope/recovery fixtures.
     const nativeOpaquePath = path.join(workspacePath, 'native-opaque.bin');
     writeFileSync(nativeOpaquePath, Buffer.from([0, 1, 2, 3]));
+    const nativeKeysPath = path.join(workspacePath, 'native-webview-keys.txt');
+    const nativeKeysBase = 'header\nalpha=old\nseparator one\nbeta=old\nseparator two\ngamma=old\nfooter\n';
+    writeFileSync(nativeKeysPath, nativeKeysBase);
 
     // Test-only renderer access for actual Quick Diff menu clicks and Multi
     // Diff child focus. The helper runs with this Node, not the old Host's Node.
@@ -162,6 +165,8 @@ try {
     assert.equal(readFileSync(path.join(workspacePath, 'native-b.txt'), 'utf8'),
         'b header\nbeta value=old\nb footer\n');
     assert.deepEqual(readFileSync(nativeOpaquePath), Buffer.from([0, 1, 2, 3]));
+    assert.equal(readFileSync(nativeKeysPath, 'utf8'), nativeKeysBase);
+    rmSync(nativeKeysPath);
     rmSync(nativeOpaquePath);
     assert.equal(existsSync(nativeOpaquePath), false, 'Native-only opaque fixture must not enter the main Host');
 

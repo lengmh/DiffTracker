@@ -6715,6 +6715,46 @@ for (const [version, builtin] of [['1.80.2', false], ['1.143.0', false], ['1.144
         }
     });
 }
+test('ISSUE-120 generated PDF and gzip empty/prefix stages do not create text baselines by default',async()=>{
+    mixedResourceFixture=false;
+    vscodeExcludes={onlyRecordReviewableText:true};
+    const previousExtensions=vscode.extensions;
+    vscode.extensions={all:[]};
+    try{
+        const pdf=Buffer.concat([Buffer.from('%PDF-1.7\n'),Buffer.from([0,255,1,2])]);
+        const gz=require('node:zlib').gzipSync('SyncTeX Version:1\n');
+        for(const [name,prefix,final] of [
+            ['report.pdf','',pdf],['report.pdf','%PDF-1.7\n',pdf],
+            ['REPORT.SYNCTEX.GZ','',gz],['archive.gz','',gz]
+        ]){
+            const p=file(name);fs.writeFileSync(p,prefix);
+            await tracker.onExternalFileCreated(Uri.file(p));
+            assert.equal(pending(p),undefined,`${name}: known container placeholder is not a new editable text file`);
+            assert.equal(tracker.getOriginalContent(p),undefined);
+            fs.writeFileSync(p,final);await scan(p);
+            assert.equal(pending(p),undefined,`${name}: completed binary output remains excluded`);
+            assert.equal(tracker.getOriginalContent(p),undefined);
+        }
+        for(const name of ['empty.tex','text.gz.txt','LICENSE']){
+            const p=file(name);fs.writeFileSync(p,'');
+            await tracker.onExternalFileCreated(Uri.file(p));
+            assert.equal(pending(p)?.reviewKind,'text',`${name}: new empty genuine text remains reviewable`);
+        }
+        // Explicit allow-list or ordinary editor association still works for
+        // an actually safe textual file; it must not authorize gzip bytes.
+        vscodeExcludes.reviewableTextExtensions=['.gz'];
+        const safe=file('safe.gz');fs.writeFileSync(safe,'intentional text');
+        await tracker.onExternalFileCreated(Uri.file(safe));
+        assert.equal(pending(safe)?.reviewKind,'text');
+        const binary=file('binary.gz');fs.writeFileSync(binary,gz);
+        await tracker.onExternalFileCreated(Uri.file(binary));
+        assert.equal(pending(binary),undefined);
+        vscodeExcludes.editorAssociations={'*.pdf':'default'};
+        const plain=file('intentional.pdf');fs.writeFileSync(plain,'explicit text');
+        await tracker.onExternalFileCreated(Uri.file(plain));
+        assert.equal(pending(plain)?.reviewKind,'text');
+    }finally{vscode.extensions=previousExtensions;}
+});
 test('ISSUE-102 a user opt-out and a saved mixed session retain their old pending reviews after upgrade', async () => {
     mixedResourceFixture = false;
     vscodeExcludes = { onlyRecordReviewableText: false, editorAssociations: { '*.data': 'special' } };
@@ -7012,6 +7052,101 @@ test('ISSUE-66 text filter preserves historical and dirty Unknown evidence',asyn
     await scan(historical); await scan(dirty);
     assert.equal(pending(historical)?.reviewKind,'unknown');
     assert.equal(pending(dirty)?.reviewKind,'unknown');
+});
+
+for(const action of ['keep','revert','keep-external']) test(`ISSUE-114 exact block receipt ${action}`,async()=>{
+    const p=file();seed(p,'a\nseparator\nb\n','A\nseparator\nB\n');await scan(p);
+    const before=tracker.getReviewToken(p),block=tracker.getChangeBlocks(p)[0];
+    assert.equal(tracker.getChangeBlocks(p).length,2);
+    if(action==='keep-external'){
+        const originalRefresh=tracker.refreshAfterKeep.bind(tracker);
+        tracker.refreshAfterKeep=async(...args)=>{
+            fs.writeFileSync(p,'A\nseparator\nexternal\n');
+            return originalRefresh(...args);
+        };
+    }
+    const result=action==='revert'?await tracker.revertBlock(p,block.blockId,before):
+        await tracker.keepBlock(p,block.blockId,before);
+    assert.equal(result.status,'success',result.reason);
+    const receipt=result.completedReviewToken;
+    assert.equal(receipt.filePath,p);
+    assert.equal(receipt.epoch,before.epoch);
+    if(action==='revert'){
+        assert.equal(receipt.baselineRevision,before.baselineRevision);
+        assert.equal(receipt.currentRevision,tracker.getReviewToken(p).currentRevision);
+        assert.notEqual(receipt.currentRevision,before.currentRevision);
+        assert.equal(disk(p),'a\nseparator\nB\n');
+    }else{
+        assert.equal(receipt.currentRevision,before.currentRevision);
+        assert.notEqual(receipt.baselineRevision,before.baselineRevision);
+        assert.equal(receipt.baselineRevision,tracker.getReviewToken(p).baselineRevision);
+        if(action==='keep-external'){
+            assert.notEqual(receipt.currentRevision,tracker.getReviewToken(p).currentRevision,
+                'receipt describes the reviewed current content, never a same-side later refresh');
+            assert.equal(disk(p),'A\nseparator\nexternal\n');
+        }else assert.deepEqual(receipt,tracker.getReviewToken(p));
+    }
+});
+
+const webviewUndoReceipt=(result,kind)=>({kind,token:result.completedReviewToken,
+    scopeRevision:result.completedScopeRevision,revertRecordId:result.completedRevertRecordId,keepUndoId:result.completedKeepUndoId});
+for(const action of ['keepBlock','revertBlock']) for(const oneBlock of [false,true]) test(`ISSUE-114 Ctrl+Z ${action} matches editor semantics, final block=${oneBlock}`,async()=>{
+    const p=file(),original='a\nseparator\nb\n',changed=oneBlock?'A\nseparator\nb\n':'A\nseparator\nB\n';
+    seed(p,original,changed);await scan(p);
+    const result=await tracker[action](p,tracker.getChangeBlocks(p)[0].blockId,tracker.getReviewToken(p));
+    assert.equal(result.status,'success',result.reason);
+    const afterDisk=disk(p);
+    if(oneBlock)assert.equal(pending(p),undefined,'last block can be undone without a pending review token');
+    const receipt=webviewUndoReceipt(result,action);
+    const undone=await tracker.undoWebviewBlock(receipt);
+    assert.equal(undone.status,'success',undone.reason);
+    assert.equal(tracker.getOriginalContent(p),original);
+    assert.equal(pending(p)?.currentContent,changed);
+    if(action==='keepBlock'){
+        assert.equal(disk(p),changed);
+        assert.equal(undone.bufferNeedsSave,undefined);
+    }else{
+        assert.equal(disk(p),afterDisk,'Webview undo of Revert must not invoke an extra save');
+        assert.equal(document(p).getText(),changed);
+        assert.equal(document(p).isDirty,true);
+        assert.equal(undone.bufferNeedsSave,true);
+        assert.ok(tracker.revertHistory.some(record=>record.id===receipt.revertRecordId),'durable recovery survives dirty buffer');
+    }
+    assert.notEqual((await tracker.undoWebviewBlock(receipt)).status,'success','exact receipt cannot be replayed');
+    assert.equal(disk(p),afterDisk);
+});
+for(const action of ['keepBlock','revertBlock']) test(`ISSUE-114 Ctrl+Z refuses a different latest file or newer review`,async()=>{
+    const p=file('first.txt'),q=file('second.txt');
+    for(const f of [p,q]){seed(f,'base\n','current\n');await scan(f);}
+    const previous=await tracker[action](p,tracker.getChangeBlocks(p)[0].blockId,tracker.getReviewToken(p));
+    assert.equal(previous.status,'success',previous.reason);
+    const second=await tracker[action](q,tracker.getChangeBlocks(q)[0].blockId,tracker.getReviewToken(q));
+    assert.equal(second.status,'success',second.reason);
+    const beforeP=disk(p),beforeQ=disk(q);
+    assert.notEqual((await tracker.undoWebviewBlock(webviewUndoReceipt(previous,action))).status,'success');
+    assert.equal(disk(p),beforeP);assert.equal(disk(q),beforeQ);
+    const doc=document(q);doc.text='externally edited';doc.isDirty=true;doc.version++;
+    tracker.processDocumentChange(doc);
+    assert.notEqual((await tracker.undoWebviewBlock(webviewUndoReceipt(second,action))).status,'success');
+    assert.equal(doc.getText(),'externally edited');assert.equal(disk(q),beforeQ);
+});
+
+test('ISSUE-114 Ctrl+Z refuses an identical result from a later Keep action',async()=>{
+    const p=file(),original='a\nseparator\nb\n',changed='A\nseparator\nB\n';
+    seed(p,original,changed);await scan(p);
+    const keep=()=>tracker.keepBlock(p,tracker.getChangeBlocks(p)[0].blockId,tracker.getReviewToken(p));
+    const first=await keep();
+    assert.equal(first.status,'success',first.reason);
+    const oldReceipt=webviewUndoReceipt(first,'keepBlock');
+    assert.equal((await tracker.undoLastKeep()).status,'success');
+    assert.equal(tracker.getOriginalContent(p),original);
+    const second=await keep();
+    assert.equal(second.status,'success',second.reason);
+    assert.deepEqual(first.completedReviewToken,second.completedReviewToken,'identical content hashes do not prove operation identity');
+    assert.equal((await tracker.undoWebviewBlock(oldReceipt)).status,'conflict','late receipt cannot undo a different Keep with identical bytes');
+    assert.equal(tracker.getOriginalContent(p),'A\nseparator\nb\n');
+    assert.equal((await tracker.undoWebviewBlock(webviewUndoReceipt(second,'keepBlock'))).status,'success');
+    assert.equal(tracker.getOriginalContent(p),original);
 });
 
 test('ISSUE-118 scope phase is live during a blocked rule refresh and avoids repeated affected-review scans',async()=>{

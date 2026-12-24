@@ -160,6 +160,8 @@ const chinese: Readonly<Record<string, string>> = {
     "Failed to load local @pierre/diffs bundle.": "无法加载本地 @pierre/diffs 包。",
     "Another review action is in progress": "另一项审阅操作正在进行",
     "Review target is unavailable; reopen the file": "审阅目标不可用；请重新打开文件",
+    "This review is no longer available to undo": "该审阅操作已无法撤回",
+    "Text restored in the source editor. Save the file to persist Undo.": "文字已恢复到源码编辑器缓冲区。请保存文件以持久化撤回操作。",
     "Action did not complete": "操作未完成",
     "Unknown error": "未知错误",
     "Acknowledge Reminder": "确认提醒",

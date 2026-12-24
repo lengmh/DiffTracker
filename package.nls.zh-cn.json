@@ -107,7 +107,7 @@
   "setting.reviewableTextExtensions.description": "仅文本模式下，额外将这些后缀的文件作为文本记录，例如 .svg。即使默认使用专用编辑器，也可纳入。仍须为可写、大小符合限制的非二进制 UTF-8 文本。",
   "setting.ignoredCacheDirectories.description": "在规则模式下忽略任意层级的这些缓存目录。可逐项移除，设为空列表即可全部关闭。显式纳入优先，全工作区模式不使用此设置。",
   "setting.autoOpenNextPendingFile.description": "单文件操作成功处理完该文件的待审变化后，若未切换编辑器，将打开下一个待审文件。批量操作不会自动跳转。",
-  "setting.autoRevealNextChange.description": "行内保留或撤销单个变更块后，自动定位到同一编辑器中的下一处待审变化。跨文件跳转由单独的设置控制。",
+  "setting.autoRevealNextChange.description": "在行内或 Webview 审阅中保留或撤销单个变更块后，自动定位到当前视图中的下一处待审变化。跨文件跳转由单独的设置控制。",
   "setting.defaultOpenMode.label.webview": "WebView 差异",
   "setting.defaultOpenMode.label.inline": "内联差异（只读）",
   "setting.defaultOpenMode.label.sideBySide": "并排差异",

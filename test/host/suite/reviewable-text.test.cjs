@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { gzipSync } = require('node:zlib');
 
 const cacheNames = ['__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'];
 const defaults = [
@@ -12,6 +13,76 @@ const defaults = [
     ['vector.svg', '<svg/>\n'],
     ['notebook.ipynb', '{"cells":[],"nbformat":4}', false]
 ];
+
+async function verifyNativeDirectoryTextFilter(workspace, until) {
+    const vscode = require('vscode');
+    const { DiffTracker } = require('../../../out/diffTracker.js');
+    const { validateAndCanonicalizeScope } = require('../../../out/monitoringScope.js');
+    const root = vscode.Uri.file(path.join(workspace, 'native-text-filter-observer')).fsPath;
+    const directory = path.join(root, 'existing');
+    const text = path.join(directory, 'unproven.tex');
+    const pdf = path.join(directory, 'report.pdf');
+    const gzip = path.join(directory, 'report.synctex.gz');
+    const disguised = path.join(directory, 'binary.txt');
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(text, 'unproven text\n');
+    fs.writeFileSync(pdf, Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.from([0,255,1])]));
+    fs.writeFileSync(gzip, gzipSync('SyncTeX Version:1\n'));
+    fs.writeFileSync(disguised, Buffer.from([65,0,66]));
+    const tracker = new DiffTracker();
+    const nativeWatch = fs.watch;
+    let metadataEvents = 0;
+    // These files exist before watcher installation; no exact child create
+    // is synthesized. Observe the real native parent directory notification.
+    fs.watch = function(target, ...args) {
+        const listener = args[args.length - 1];
+        if (String(target) === root && typeof listener === 'function') {
+            args[args.length - 1] = (kind, filename) => {
+                if (String(filename) === 'existing') { metadataEvents++; }
+                listener(kind, filename);
+            };
+        }
+        return nativeWatch.call(this, target, ...args);
+    };
+    try {
+        const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(root));
+        assert.ok(folder);
+        const checked = validateAndCanonicalizeScope({ mode: 'rules',
+            includes: [{ scope: 'folder', folder: folder.name, path: 'native-text-filter-observer' }], excludes: [] },
+        tracker.currentWorkspaceRootIdentities());
+        assert.equal(checked.ok, true);
+        tracker.effectiveMonitoringScope = { kind: 'configured', ...checked.scope };
+        tracker.sessionWorkspaceRoots = tracker.getWorkspaceRoots();
+        tracker.isRecording = true;
+        tracker.externalWatcherEnabled = true;
+        tracker.snapshotInitialized = true;
+        await tracker.installSupplementalCoverageTargets([root], tracker.sessionEpoch, true);
+        tracker.commitSupplementalCoverageTargets([root]);
+        assert.equal(tracker.fileWatchers.length, 0, 'this scenario uses only real native directory observation');
+        fs.utimesSync(directory, new Date(), new Date(Date.now() + 2000));
+        await until('native unproven directory observation', () =>
+            metadataEvents > 0 && tracker.getUnknownReviewToken(text) &&
+            tracker.directoryObservations.size === 0 && tracker.getSubtreeCoverageGaps().length === 0);
+        assert.equal(tracker.getOriginalContent(text), undefined, 'text without a before-image is still Unknown');
+        for (const target of [pdf, gzip, disguised]) {
+            const review = tracker.getTrackedChange(target);
+            assert.equal(review, undefined,
+                `${path.basename(target)}: native directory observation must filter stable non-text; ${review?.reviewReason ?? ''}`);
+            assert.equal(tracker.getOriginalContent(target), undefined);
+        }
+        const unknown = tracker.getUnknownReviewToken(text);
+        fs.writeFileSync(text, 'later native edit\n');
+        await until('continued native Unknown observation', () =>
+            tracker.getUnknownReviewToken(text)?.reviewRevision !== unknown.reviewRevision &&
+            !!tracker.getUnknownReviewToken(text));
+        assert.equal(tracker.getOriginalContent(text), undefined);
+        console.log('PASS HOST ISSUE-120 native-only directory discovery filters PDF, gzip and disguised binary while text remains Unknown');
+    } finally {
+        fs.watch = nativeWatch;
+        await tracker.dispose();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+}
 
 module.exports = async function reviewableTextHost() {
     const vscode = require('vscode');
@@ -113,7 +184,34 @@ module.exports = async function reviewableTextHost() {
         await until('whole-workspace text change in a Rules cache directory', async () =>
             (await readState()).trackedChanges.some(c => c.filePath === vscode.Uri.file(fixture(wholeText)).fsPath &&
                 c.currentContent === 'eligible in whole workspace\n'));
-        assert.ok(!(await readState()).trackedChanges.some(c => c.filePath === vscode.Uri.file(fixture(wholeBinary)).fsPath));
+        const wholeBinaryReview=(await readState()).trackedChanges.find(c => c.filePath === vscode.Uri.file(fixture(wholeBinary)).fsPath);
+        assert.equal(wholeBinaryReview,undefined, `whole-workspace binary must not enter review: ${JSON.stringify({
+            kind:wholeBinaryReview?.reviewKind, reason:wholeBinaryReview?.unavailableReason ?? wholeBinaryReview?.reviewReason
+        })}`);
+        const pdf = path.join('__pycache__', 'generated-report.pdf');
+        const gzip = path.join('__pycache__', 'generated-report.synctex.gz');
+        fs.writeFileSync(fixture(pdf), '%PDF-1.7\n');
+        fs.writeFileSync(fixture(gzip), '');
+        fs.writeFileSync(fixture(wholeText), 'observe generator placeholders\n');
+        await until('generator placeholders beside pending text', async () =>
+            (await readState()).trackedChanges.some(c => c.filePath === vscode.Uri.file(fixture(wholeText)).fsPath &&
+                c.currentContent === 'observe generator placeholders\n'));
+        for (const generated of [pdf, gzip]) {
+            assert.equal(await original(generated),undefined, 'a container placeholder is not a text before-image');
+            assert.ok(!(await readState()).trackedChanges.some(c=>c.filePath===vscode.Uri.file(fixture(generated)).fsPath));
+        }
+        fs.writeFileSync(fixture(pdf), Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.from([0,255,1])]));
+        fs.writeFileSync(fixture(gzip), gzipSync('SyncTeX Version:1\n'));
+        fs.writeFileSync(fixture(wholeText), 'observe completed generator outputs\n');
+        await until('completed generator outputs beside pending text', async () =>
+            (await readState()).trackedChanges.some(c=>c.filePath===vscode.Uri.file(fixture(wholeText)).fsPath &&
+                c.currentContent==='observe completed generator outputs\n'));
+        for (const generated of [pdf, gzip]) {
+            assert.equal(await original(generated),undefined);
+            assert.ok(!(await readState()).trackedChanges.some(c=>c.filePath===vscode.Uri.file(fixture(generated)).fsPath));
+            fs.rmSync(fixture(generated), { force: true });
+        }
+        console.log('PASS HOST ISSUE-120 generated PDF and SyncTeX gzip placeholders and completed outputs remain outside text review');
         fs.writeFileSync(fixture(wholeText), 'cache fixture\n');
         await until('restored whole-workspace text', async () =>
             !(await readState()).trackedChanges.some(c => c.filePath === vscode.Uri.file(fixture(wholeText)).fsPath));
@@ -206,6 +304,9 @@ module.exports = async function reviewableTextHost() {
         assert.ok((await readState()).retainedReviewPaths.includes(cachePath));
         assert.equal(fs.readFileSync(fixture(target), 'utf8'), 'pending in cache\n');
         console.log('PASS HOST CACHE Rules ignores four defaults, individual opt-out and pending review retention');
+        await vscode.commands.executeCommand('diffTracker.stopRecording');
+        assert.equal(config().get(key),true);
+        await verifyNativeDirectoryTextFilter(root, until);
     } finally {
         vscode.window.showWarningMessage = originalWarning;
         await vscode.commands.executeCommand('diffTracker.stopRecording');
