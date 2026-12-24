@@ -284,7 +284,7 @@ function inspectWorkbench(request) {
             const clearActions = actions.filter(element => label(element).includes(clear));
             if (clearActions.length === 1) { result.nativeClearPoint = point(clearActions[0]); }
             const more = actions.filter(element => element.classList.contains('codicon-ellipsis') || element.classList.contains('codicon-more') ||
-                element.querySelector('.codicon-ellipsis, .codicon-more'));
+                element.querySelector('.codicon-ellipsis, .codicon-more') || /^(More Actions|更多操作)(?:\.{3}|…)?$/i.test(label(element)));
             if (more.length === 1) { result.nativeMorePoint = point(more[0]); }
         }
         result.nativeTooltip = all('.monaco-hover, .workbench-hover-container').filter(visible)
@@ -294,8 +294,11 @@ function inspectWorkbench(request) {
             .filter(value => value.includes(reviewTitle));
     }
     if (request.kind === 'monitoring-notice') {
-        const buttons = all('.notification-toast .notification-list-item-buttons-container .monaco-button, .notification-toast .notification-list-item-buttons-container button')
-            .filter(element => visible(element) && enabled(element) && text(element) === request.action);
+        const allButtons = all('.notification-toast .notification-list-item-buttons-container .monaco-button, .notification-toast .notification-list-item-buttons-container button')
+            .filter(visible);
+        const buttons = allButtons.filter(element => enabled(element) && text(element) === request.action);
+        result.monitoringToasts = all('.notification-toast .notification-list-item-message').filter(visible).map(element=>text(element).slice(0,220));
+        result.monitoringVisibleButtons = allButtons.map(element=>({title:text(element),enabled:enabled(element)}));
         result.monitoringMatches = buttons.length;
         if (buttons.length === 1) { result.monitoringPoint = point(buttons[0]); }
     }

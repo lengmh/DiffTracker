@@ -37,7 +37,7 @@ module.exports = async function monitoringNotificationsCheckpoint() {
     MonitoringScopeController.prototype.rebuildObservationCoverage=function(...args){
         const operation=original.rebuild.apply(this,args);calls.rebuild.push(operation);return operation;
     };
-    let tracker;
+    let tracker, scopeController;
     try{
         assert.equal((await state()).isRecording,false);
         await vscode.commands.executeCommand('notifications.clearAll');
@@ -50,6 +50,7 @@ module.exports = async function monitoringNotificationsCheckpoint() {
         await click('Manage Monitoring Scope');
         const manager=await until('Manage panel opened by notification',()=>WatchExcludePanel.currentPanel);
         tracker=manager.diffTracker;
+        scopeController=manager.scopeController;
         assert.equal((await state()).isRecording,false);
         assert.equal(fs.readFileSync(uri.fsPath,'utf8'),'baseline\n');
         manager.dispose();
@@ -70,10 +71,22 @@ module.exports = async function monitoringNotificationsCheckpoint() {
         });
         const beforeImage=await vscode.commands.executeCommand('diffTracker._testOriginalContent',uri.fsPath);
         for(const [intent,label] of [['check','Check Observation Coverage'],['rebuild','Rebuild Observation Coverage']]){
+            // The real previous command must have settled and the new
+            // recovery action must be available before presenting its notice.
+            const readiness=()=>({
+                busy:scopeController.hasActiveScopeAction(),
+                blocker:intent==='check'?tracker.getObservationCoverageRecheckBlocker():tracker.getObservationCoverageRebuildBlocker(),
+                pending:!!tracker.getPendingMonitoringScope()
+            });
+            try{
+                await until('available '+intent+' action',()=>{
+                    const live=readiness();return !live.busy&&!live.blocker&&!live.pending;
+                });
+            }catch(error){throw Error(error.message+' '+JSON.stringify(readiness()));}
             await vscode.commands.executeCommand('notifications.clearAll');
-            // Test-only stimulus for the production notice presentation seam;
-            // the click must invoke the real recovery command exactly once.
-            tracker.notifyMonitoringIssue('Observation coverage needs attention (isolated Host fixture).',intent);
+            // Use distinct real notice text for each separately initiated
+            // scenario; VS Code coalesces equal notification messages.
+            tracker.notifyMonitoringIssue('Observation coverage needs '+intent+' (isolated Host fixture).',intent);
             await click(label);
             const promise=await until('actual '+intent+' command',()=>calls[intent][0]&&{promise:calls[intent][0]});
             assert.equal((await promise.promise).status,'rechecked',intent);
