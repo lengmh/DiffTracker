@@ -22,6 +22,13 @@ export class TextEditorPolicy {
     private defaultSelectors(): string[] {
         if (this.selectors) { return this.selectors; }
         const patterns = new Set<string>();
+        // PDF and gzip are container formats even if a generator has only
+        // created an empty file or written an ASCII prefix so far. Treat them
+        // as non-text defaults on every supported Host. An explicit text
+        // suffix or editor association can opt genuine text in, but binary
+        // bytes still must pass the separate content classifier.
+        patterns.add('*.pdf');
+        patterns.add('*.gz');
         // VS Code 1.144 moved media-preview into the workbench. Its selectors
         // no longer appear in extensions.all. Older hosts can open SVG as text.
         const [major, minor] = (vscode.version ?? '').split('.', 2).map(Number);

@@ -10767,12 +10767,16 @@ export class DiffTracker {
         return vscode.workspace.getConfiguration('diffTracker').get<boolean>('onlyRecordReviewableText', true);
     }
 
+    private canEvaluateTextOnlyResource(filePath: string): boolean {
+        return this.onlyRecordReviewableText() && !this.fileSnapshots.has(filePath) && !this.opaqueBaselineFiles.has(filePath) &&
+            !this.largeFileReminders.has(filePath) && !this.hasDirtyDocument(filePath) &&
+            !this.hasScanUncertainty(filePath);
+    }
+
     private suppressUnsupportedResource(filePath: string, state: CurrentFileState): boolean {
         // Never reclassify an existing baseline, a pending review or unresolved
         // evidence just because the default or a file association changed.
-        if (this.fileSnapshots.has(filePath) || this.opaqueBaselineFiles.has(filePath) ||
-            this.largeFileReminders.has(filePath) || this.hasDirtyDocument(filePath) ||
-            this.hasScanUncertainty(filePath) || !this.onlyRecordReviewableText()) { return false; }
+        if (!this.canEvaluateTextOnlyResource(filePath)) { return false; }
         if (state.kind === 'text') {
             if (!state.readOnly && (state.mode === undefined || (state.mode & 0o222) !== 0) &&
                 this.textEditors.allows(vscode.Uri.file(filePath))) { return false; }
@@ -11116,7 +11120,14 @@ export class DiffTracker {
         this.schedulePersistState();
     }
 
-    private sameStableDirectoryUnknownIdentity(filePath: string, identity: fs.BigIntStats): boolean {
+    private captureStableObservedFileIdentity(filePath: string): fs.BigIntStats | undefined {
+        try {
+            const identity = fs.lstatSync(filePath, { bigint: true });
+            return identity.isFile() ? identity : undefined;
+        } catch { return undefined; }
+    }
+
+    private sameStableObservedFileIdentity(filePath: string, identity: fs.BigIntStats): boolean {
         try {
             const current = fs.lstatSync(filePath, {bigint:true});
             return current.isFile() && identity.isFile() && identity.ino !== 0n && identity.birthtimeNs > 0n &&
@@ -12414,7 +12425,7 @@ export class DiffTracker {
                 }
                 this.recordUnresolvedBaseline(filePath, reason);
                 const token = this.getUnknownReviewToken(filePath);
-                if (identity && token && context?.() && this.sameStableDirectoryUnknownIdentity(filePath,identity) &&
+                if (identity && token && context?.() && this.sameStableObservedFileIdentity(filePath,identity) &&
                     this.directoryUnknownCandidates.size < this.maxPersistedSnapshots) {
                     this.directoryUnknownCandidates.set(filePath,{identity,current:context,token,ledger:this.unresolvedBaselineFiles});
                 }
@@ -12422,24 +12433,49 @@ export class DiffTracker {
                     this.noteCandidateBudgetPublication(filePath, persistenceBudget, beforeReason, beforeRevision);
                 }
             };
-            if (creationIsUnproven()) { retainUnprovenCreation(); return; }
+            // A coarse directory event does not prove an absent before-image,
+            // but it may prove the *current* new resource is outside text-only
+            // review. Classify fresh candidates before publishing any Unknown.
+            // Preserve prior Unknown, captured content, dirty buffers and scan
+            // uncertainty verbatim; do not use classification to invent absence.
+            const canClassifyFreshObservation = () => this.canEvaluateTextOnlyResource(filePath) &&
+                !this.unresolvedBaselineFiles.has(filePath) && !this.trackedChanges.has(filePath);
+            const preserveExistingUncertainty = () => {
+                if (!creationIsUnproven() || canClassifyFreshObservation()) { return false; }
+                retainUnprovenCreation();
+                return true;
+            };
+            if (preserveExistingUncertainty()) { return; }
+            let unprovenProbe = !!creationIsUnproven();
+            let probedIdentity = unprovenProbe ? this.captureStableObservedFileIdentity(filePath) : undefined;
             let state = await this.readFileSnapshot(uri);
-            if (!creationIsCurrent()) { return; }
-            if (creationIsUnproven()) { retainUnprovenCreation(); return; }
+            if (!creationIsCurrent() || preserveExistingUncertainty()) { return; }
             if (this.onlyRecordReviewableText() && !this.hasCapturedBaseline(filePath) &&
                 state.kind === 'unavailable' && state.reason === readRaceReason) {
-                // A second bounded read preserves the normal creation proof for
-                // genuinely reviewable text without committing an absence
-                // baseline to a file that only appears unsupported later.
+                // A second bounded read handles a generated file still being
+                // written without replacing directory provenance or accepting
+                // any unverified absence baseline.
+                unprovenProbe = !!creationIsUnproven();
+                probedIdentity = unprovenProbe ? this.captureStableObservedFileIdentity(filePath) : undefined;
                 state = await this.readFileSnapshot(uri);
-                if (!creationIsCurrent()) { return; }
-                if (creationIsUnproven()) { retainUnprovenCreation(); return; }
+                if (!creationIsCurrent() || preserveExistingUncertainty()) { return; }
                 if (state.kind === 'unavailable' && state.reason === readRaceReason) {
-                    this.markFileUnavailable(filePath, state.reason);
+                    if (creationIsUnproven()) { retainUnprovenCreation(); }
+                    else { this.markFileUnavailable(filePath, state.reason); }
                     return;
                 }
             }
+            // Size/mtime alone can miss a same-sized replacement between the
+            // original read and its publication. The coarse path has no exact
+            // creation witness; suppress only against the same physical
+            // resource and unchanged metadata observed during this probe.
+            if ((unprovenProbe || creationIsUnproven()) &&
+                (!probedIdentity || !this.sameStableObservedFileIdentity(filePath, probedIdentity))) {
+                retainUnprovenCreation();
+                return;
+            }
             if (this.suppressUnsupportedResource(filePath, state)) { return; }
+            if (creationIsUnproven()) { retainUnprovenCreation(); return; }
             if (!this.hasCapturedBaseline(filePath) && this.mayHaveSuppressedResource(filePath)) {
                 this.recordUnresolvedBaseline(filePath, 'Earlier content was not recorded; explicitly reset the baseline to current disk state before text review');
                 return;
@@ -12448,7 +12484,7 @@ export class DiffTracker {
                 ? this.directoryUnknownCandidates.get(filePath) : undefined;
             const stableDelayedIdentity = () => !!delayed && this.directoryUnknownCandidates.get(filePath) === delayed &&
                 delayed.current() && !this.hasDirtyDocument(filePath) &&
-                this.sameStableDirectoryUnknownIdentity(filePath,delayed.identity);
+                this.sameStableObservedFileIdentity(filePath,delayed.identity);
             const canPromoteDirectoryUnknown = stableDelayedIdentity() && delayed!.ledger === this.unresolvedBaselineFiles &&
                 this.matchesUnknownReview(delayed!.token);
             if (!this.largeFileReminders.has(filePath) && !this.fileSnapshots.has(filePath) && !this.opaqueBaselineFiles.has(filePath) &&
@@ -12673,7 +12709,8 @@ export class DiffTracker {
         }
     }
 
-    private async readFileAndUpdate(filePath: string, uri: vscode.Uri, operationCurrent?: () => boolean): Promise<void> {
+    private async readFileAndUpdate(filePath: string, uri: vscode.Uri, operationCurrent?: () => boolean,
+        unprovenBeforeImage?: string): Promise<void> {
         filePath = this.canonicalTrackingPath(filePath);
         if (uri.scheme === 'file') { uri = vscode.Uri.file(filePath); }
         const epoch = this.sessionEpoch;
@@ -12699,6 +12736,7 @@ export class DiffTracker {
                 change?.reviewKind, change?.unavailableReason];
         };
         const beforeRead = observation();
+        const probedIdentity = unprovenBeforeImage ? this.captureStableObservedFileIdentity(filePath) : undefined;
         // A stable snapshot can still arrive out of order: its final stat may
         // have completed before a later mutation while its promise is delayed.
         // Only the newest read for this path may publish into the review.
@@ -12717,7 +12755,18 @@ export class DiffTracker {
         if (!latestRead || !this.isCurrentEpoch(epoch) || (operationCurrent && !operationCurrent()) || this.isPathIgnored(uri)) { return; }
         const afterRead = observation();
         if (!beforeRead.every((value, index) => value === afterRead[index])) { return; }
-        if (this.suppressUnsupportedResource(filePath, state)) { return; }
+        if ((!unprovenBeforeImage || (probedIdentity &&
+            this.sameStableObservedFileIdentity(filePath, probedIdentity))) &&
+            this.suppressUnsupportedResource(filePath, state)) { return; }
+        if (unprovenBeforeImage && !this.hasCapturedBaseline(filePath) && !this.largeFileReminders.has(filePath)) {
+            // A clean document opened on an uncovered path is not a creation
+            // event. If the bounded read cannot suppress it, retain the
+            // original before-image uncertainty instead of adopting content.
+            if (!this.unresolvedBaselineFiles.has(filePath)) {
+                this.recordUnresolvedBaseline(filePath, unprovenBeforeImage);
+            }
+            return;
+        }
         if (this.reconcileLargeFileReminder(filePath, state)) { return; }
         // A watcher read can finish after native Undo or another buffer edit.
         // Its disk snapshot must not erase the newer unsaved review.
@@ -16340,10 +16389,28 @@ export class DiffTracker {
             return;
         }
         const unresolvedReason = this.unresolvedBaselineFiles.get(filePath);
-        if (unresolvedReason ||
-            (this.snapshotInitialized && this.hasUnprovenDirectoryObservation(filePath) && !this.hasObservedCreation(filePath)) ||
-            (this.snapshotInitialized && (!this.scanCoverage || this.scanCoverage !== this.ignoreFingerprint))) {
-            this.recordUnresolvedBaseline(filePath, 'Path was not covered by the baseline scan; before-image is unknown');
+        const uncovered = this.snapshotInitialized &&
+            ((this.hasUnprovenDirectoryObservation(filePath) && !this.hasObservedCreation(filePath)) ||
+                !this.scanCoverage || this.scanCoverage !== this.ignoreFingerprint);
+        if (unresolvedReason || uncovered) {
+            const reason = 'Path was not covered by the baseline scan; before-image is unknown';
+            if (!unresolvedReason && !this.trackedChanges.has(filePath) && this.canEvaluateTextOnlyResource(filePath)) {
+                // A forced clean editor open must not turn a previously
+                // filtered binary into an Unknown just because its directory
+                // has no before-image. Reuse the bounded and ordered disk
+                // observation, never the decoded editor contents.
+                const epoch = this.sessionEpoch;
+                const scope = this.effectiveMonitoringScope.scopeRevision;
+                const current = () => this.isRecording && this.isCurrentEpoch(epoch) &&
+                    this.restoringEpoch === undefined && this.effectiveMonitoringScope.scopeRevision === scope;
+                void this.readFileAndUpdate(filePath, vscode.Uri.file(filePath), current, reason).catch(() => {
+                    if (current() && !this.hasCapturedBaseline(filePath) && !this.unresolvedBaselineFiles.has(filePath) &&
+                        !this.trackedChanges.has(filePath) && !this.largeFileReminders.has(filePath) &&
+                        !this.isPathIgnored(vscode.Uri.file(filePath))) { this.recordUnresolvedBaseline(filePath, reason); }
+                });
+            } else {
+                this.recordUnresolvedBaseline(filePath, reason);
+            }
             return;
         }
         if (this.trackedChanges.get(filePath)?.unavailableReason) { return; }
