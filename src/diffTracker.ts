@@ -1,3 +1,4 @@
+import type { MonitoringNoticeIntent } from './monitoringNotifications';
 import { notifyScopeProgress, ScopeProgressReporter } from './utils/scopeOperationProgress';
 import { localizeReason } from './l10n';
 import * as vscode from 'vscode';
@@ -492,6 +493,8 @@ export interface ActionResult {
     filePath: string;
     reason?: string;
     bufferChanged?: boolean;
+    /** Optional non-destructive next step for an incomplete-coverage result. */
+    monitoringRecovery?: 'check' | 'manage';
     /** Exact intended successful block result, not a later observed refresh.
      * It is only a navigation receipt, never authorization for a mutation. */
     completedReviewToken?: ReviewToken;
@@ -684,6 +687,19 @@ export class DiffTracker {
     private recoveryRequiresReload = false;
     private savedSessionRetryActive = false;
     private savedSessionRetryTask?: Promise<SavedSessionRecoveryRetryResult>;
+
+    private monitoringNoticeHandler?: (reason: string, preferred: MonitoringNoticeIntent) => void;
+
+    public setMonitoringNoticeHandler(handler: (reason: string, preferred: MonitoringNoticeIntent) => void): void {
+        this.monitoringNoticeHandler = handler;
+    }
+
+    public notifyMonitoringIssue(reason: string, preferred: MonitoringNoticeIntent = 'manage'): void {
+        if (this.monitoringNoticeHandler) {
+            try { this.monitoringNoticeHandler(reason, preferred); return; } catch { /* Preserve a usable notification. */ }
+        }
+        void vscode.window.showWarningMessage(localizeReason(reason));
+    }
 
     public getMonitoringLifecycleStatus(): MonitoringLifecycleStatus {
         const status: MonitoringLifecycleStatus = {
@@ -1272,7 +1288,7 @@ export class DiffTracker {
                 // data, but require an explicit start/reset before establishing new roots.
                 this.stopRecording();
                 this.workspaceContextChanged = true;
-                vscode.window.showWarningMessage(localizeReason('Code Diff Tracker: Workspace folders changed. Review paused; establish a new baseline explicitly.'));
+                this.notifyMonitoringIssue('Code Diff Tracker: Workspace folders changed. Review paused; establish a new baseline explicitly.');
             }));
         }
 
@@ -2430,7 +2446,7 @@ export class DiffTracker {
             (this.baselineTransaction?.baselineRecovery?.prepared && !this.baselineTransaction.durablyCommitted)) { return false; }
         const identityIssue = this.getPathIdentityIssue();
         if (identityIssue) {
-            vscode.window.showWarningMessage(localizeReason(`Code Diff Tracker: ${identityIssue}. Recording remains paused.`));
+            this.notifyMonitoringIssue(`Code Diff Tracker: ${identityIssue}. Recording remains paused.`);
             return false;
         }
         // A repeated Start must plan from restored ownership evidence, not
@@ -2444,9 +2460,7 @@ export class DiffTracker {
             if (this.effectiveMonitoringScope.kind === 'configured') {
                 startupSupplementalPlan = this.configuredSupplementalCoveragePlan(this.effectiveMonitoringScope, undefined, true);
                 if (startupSupplementalPlan.issue) {
-                    vscode.window.showWarningMessage(
-                        localizeReason(`Code Diff Tracker: Supplemental coverage cannot be established at ${startupSupplementalPlan.issue}. Narrow the scope before rebuilding.`)
-                    );
+                    this.notifyMonitoringIssue(`Code Diff Tracker: Supplemental coverage cannot be established at ${startupSupplementalPlan.issue}. Narrow the scope before rebuilding.`);
                     return false;
                 }
             }
@@ -2555,7 +2569,7 @@ export class DiffTracker {
                 }
             })().catch(() => {
                 if (this.isCurrentEpoch(epoch) && this.baselineBuilding) {
-                    vscode.window.showWarningMessage(localizeReason('Code Diff Tracker: Baseline scan did not complete; review remains incomplete.'));
+                    this.notifyMonitoringIssue('Code Diff Tracker: Baseline scan did not complete; review remains incomplete.');
                 }
             });
         } catch (error) {
@@ -2563,7 +2577,7 @@ export class DiffTracker {
             this.initialWatchBoundaryMonotonicNs = undefined;
             this.disposeFileWatchers();
             this.externalWatcherEnabled = false;
-            vscode.window.showWarningMessage(localizeReason('Code Diff Tracker: Cannot establish file watcher coverage; baseline remains incomplete.'));
+            this.notifyMonitoringIssue('Code Diff Tracker: Cannot establish file watcher coverage; baseline remains incomplete.');
             console.warn('Failed to start baseline recording', error);
         }
         this.schedulePersistState();
@@ -2631,7 +2645,7 @@ export class DiffTracker {
             supplementalPlan = this.isRecording && this.effectiveMonitoringScope.kind === 'configured'
                 ? this.configuredSupplementalCoveragePlan(this.effectiveMonitoringScope, undefined, true) : undefined;
             if (supplementalPlan?.issue) {
-                vscode.window.showWarningMessage(localizeReason(`Code Diff Tracker: Supplemental coverage cannot be rebuilt at ${supplementalPlan.issue}. Prior review is preserved.`));
+                this.notifyMonitoringIssue(`Code Diff Tracker: Supplemental coverage cannot be rebuilt at ${supplementalPlan.issue}. Prior review is preserved.`);
                 return false;
             }
             if (this.isRecording) {
@@ -2640,7 +2654,7 @@ export class DiffTracker {
                     if (!this.isCurrentEpoch(previousEpoch)) { return false; }
                     if (!this.sameStringSet(plannedImportedObligations, [...this.importedCoverageObligations]) ||
                         retiredImports.some(root => this.importedCoverageTargetExistsForNewBaseline(root))) {
-                        vscode.window.showWarningMessage(localizeReason('Code Diff Tracker: Imported coverage changed during baseline preparation. Prior review is preserved; retry after file activity settles.'));
+                        this.notifyMonitoringIssue('Code Diff Tracker: Imported coverage changed during baseline preparation. Prior review is preserved; retry after file activity settles.', 'check');
                         return false;
                     }
                     watchers = this.createExternalWatchers(previousEpoch + 1);
@@ -4515,7 +4529,7 @@ export class DiffTracker {
         const message = error?.code === 'ENOSPC'
             ? 'Code Diff Tracker: File watcher limit reached (ENOSPC). Falling back to open files only.'
             : 'Code Diff Tracker: File watcher failed. Falling back to open files only.';
-        vscode.window.showWarningMessage(localizeReason(message));
+        this.notifyMonitoringIssue(message, 'rebuild');
     }
 
     private async startExternalWatchers(): Promise<void> {
@@ -9317,9 +9331,7 @@ export class DiffTracker {
         this.emitTrackChangesEvent({ fullRefresh: true, baselineChanged: true });
 
         if (!alreadyPaused) {
-            void vscode.window.showWarningMessage(
-                localizeReason(`Code Diff Tracker: Watcher coverage changed at ${issue}. Review is paused; rebuild the baseline to establish the new supplemental coverage.`)
-            );
+            this.notifyMonitoringIssue(`Code Diff Tracker: Watcher coverage changed at ${issue}. Review is paused; rebuild the baseline to establish the new supplemental coverage.`);
         }
     }
 
@@ -14396,9 +14408,12 @@ export class DiffTracker {
         const invalid = this.validateActionTarget(filePath);
         if (invalid) { return this.actionResult(filePath, 'conflict', invalid); }
         if (this.hasUnknownResetCoverageGap(filePath)) {
-            return this.actionResult(filePath, 'conflict', this.pendingMonitoringScope
-                ? 'Monitoring coverage is incomplete. Apply or restore the pending monitoring scope, then run Check Observation Coverage before Reset. Original review is preserved.'
-                : 'Monitoring coverage is incomplete. Run Check Observation Coverage before resetting this baseline. Original review is preserved.');
+            return {
+                ...this.actionResult(filePath, 'conflict', this.pendingMonitoringScope
+                    ? 'Monitoring coverage is incomplete. Apply or restore the pending monitoring scope, then run Check Observation Coverage before Reset. Original review is preserved.'
+                    : 'Monitoring coverage is incomplete. Run Check Observation Coverage before resetting this baseline. Original review is preserved.'),
+                monitoringRecovery: this.pendingMonitoringScope ? 'manage' : 'check'
+            };
         }
         if (this.hasDirtyDocument(filePath)) {
             return this.actionResult(filePath, 'conflict', 'Save or discard unsaved editor changes before resetting this baseline');

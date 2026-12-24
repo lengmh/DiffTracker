@@ -170,6 +170,19 @@ try {
     rmSync(nativeOpaquePath);
     assert.equal(existsSync(nativeOpaquePath), false, 'Native-only opaque fixture must not enter the main Host');
 
+    // Real right-bottom notification actions use an isolated profile and
+    // ordinary working file; no activity from this phase leaks into scope tests.
+    const notificationWorkspace = path.join(tempRoot,'monitoring-notifications-workspace');
+    mkdirSync(notificationWorkspace,{recursive:true});
+    writeFileSync(path.join(notificationWorkspace,'observed.txt'),'baseline\n');
+    await runTests({
+        ...hostOptions,
+        launchArgs:hostOptions.launchArgs.map((argument,index)=>index===0?notificationWorkspace:
+            argument.startsWith('--user-data-dir=')?`--user-data-dir=${path.join(tempRoot,'monitoring-notifications-user-data')}`:argument),
+        extensionTestsEnv:{...hostOptions.extensionTestsEnv,DIFF_TRACKER_HOST_WORKSPACE:notificationWorkspace,
+            DIFF_TRACKER_HOST_PHASE:'monitoring-notifications'}
+    });
+
     // A single-folder workspace stores Workspace configuration inside its
     // monitored root. Keep this real settings/notification checkpoint separate
     // from the original 150-second main scenario and its restart fixture.

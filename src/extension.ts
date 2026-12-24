@@ -18,6 +18,7 @@ import { WatchExcludePanel } from './watchExcludePanel';
 import { createInlineDiffUri } from './utils/inlineDiffUri';
 import { GitContextEvent, GitContextMonitor, GitContextSnapshot } from './gitContext';
 import { MonitoringScopeController } from './monitoringScopeController';
+import { MonitoringNotifications } from './monitoringNotifications';
 import { NativeReviewAdapter } from './nativeReviewAdapter';
 
 let diffTracker: DiffTracker;
@@ -87,6 +88,9 @@ export async function activate(context: vscode.ExtensionContext) {
     // exclusion cannot be read while V4/V3 state is being reconciled.
     const monitoringScopeController = new MonitoringScopeController(context, diffTracker);
     context.subscriptions.push(monitoringScopeController);
+    const monitoringNotifications = new MonitoringNotifications(diffTracker, monitoringScopeController);
+    diffTracker.setMonitoringNoticeHandler((reason, preferred) => { void monitoringNotifications.warn(reason, preferred); });
+    context.subscriptions.push(monitoringNotifications);
     // Commands and restored review views must never precede Git reconciliation.
     diffTracker.setGitContextPending(true);
     // Re-read authoritative Git state for every Keep validation, including
@@ -114,6 +118,11 @@ export async function activate(context: vscode.ExtensionContext) {
         treeDataProvider: diffTreeDataProvider,
         showCollapseAll: false
     });
+    // The view is already owned by this extension at activation. Keep its
+    // visible heading consistent with the runtime locale even if an older
+    // workbench manifest cache is still being refreshed. Native command
+    // titles continue to use VS Code's package.nls catalogs.
+    changesTreeView.title = t('Change Recording');
     context.subscriptions.push(changesTreeView);
 
     if (context.storageUri?.scheme === 'file' && vscode.workspace.isTrusted) {
@@ -187,15 +196,11 @@ export async function activate(context: vscode.ExtensionContext) {
         }
         const scopeStatus = monitoringScopeController.getStatus();
         if (!scopeStatus.requested.ok) {
-            void vscode.window.showWarningMessage(
-                t('Code Diff Tracker: The requested monitoring scope is invalid. Recording remains paused until the Workspace settings are corrected or the effective scope configuration is restored.')
-            );
+            diffTracker.notifyMonitoringIssue(t('Code Diff Tracker: The requested monitoring scope is invalid. Recording remains paused until the Workspace settings are corrected or the effective scope configuration is restored.'));
             return false;
         }
         if (scopeStatus.expansionReasons.length > 0 && !scopeStatus.consented) {
-            void vscode.window.showWarningMessage(
-                t('Code Diff Tracker: The requested monitoring scope expands local access and is not authorized on this host. Apply it from Manage Monitoring Scope before starting recording.')
-            );
+            diffTracker.notifyMonitoringIssue(t('Code Diff Tracker: The requested monitoring scope expands local access and is not authorized on this host. Apply it from Manage Monitoring Scope before starting recording.'));
             return false;
         }
         const requestedScope = scopeStatus.requested.scope;
@@ -206,9 +211,7 @@ export async function activate(context: vscode.ExtensionContext) {
         const configuredScopeMismatch = scopeStatus.effective.kind === 'configured' && !requestedMatchesEffective;
         const explicitPendingScope = scopeStatus.workspaceRequestPresent && !requestedMatchesEffective;
         if (configuredScopeMismatch || explicitPendingScope) {
-            void vscode.window.showWarningMessage(
-                t('Code Diff Tracker: The requested monitoring scope differs from the effective scope. Apply the request (or restore the effective configuration) before rebuilding the recording baseline.')
-            );
+            diffTracker.notifyMonitoringIssue(t('Code Diff Tracker: The requested monitoring scope differs from the effective scope. Apply the request (or restore the effective configuration) before rebuilding the recording baseline.'));
             return false;
         }
         if (!diffTracker.getIsRecording() && diffTracker.getBaselineState() === 'building') {
@@ -239,9 +242,7 @@ export async function activate(context: vscode.ExtensionContext) {
             (latestScopeStatus.expansionReasons.length > 0 && !latestScopeStatus.consented) ||
             (!latestRequestedMatchesEffective &&
                 (latestScopeStatus.effective.kind === 'configured' || latestScopeStatus.workspaceRequestPresent))) {
-            void vscode.window.showWarningMessage(
-                t('Code Diff Tracker: Monitoring scope changed while recording confirmation was open. Review and apply the current scope before starting.')
-            );
+            diffTracker.notifyMonitoringIssue(t('Code Diff Tracker: Monitoring scope changed while recording confirmation was open. Review and apply the current scope before starting.'));
             return false;
         }
 
@@ -307,9 +308,9 @@ export async function activate(context: vscode.ExtensionContext) {
     const reportAction = (result: ActionResult): ActionResult => {
         refreshReview();
         if (result.status !== 'success') {
-            void vscode.window.showWarningMessage(
-                `${displayFileName(result.filePath)}: ${localizeReason(result.reason ?? result.status)}`
-            );
+            const message = `${displayFileName(result.filePath)}: ${localizeReason(result.reason ?? result.status)}`;
+            if (result.monitoringRecovery) { diffTracker.notifyMonitoringIssue(message, result.monitoringRecovery); }
+            else { void vscode.window.showWarningMessage(message); }
         }
         return result;
     };
@@ -374,9 +375,13 @@ export async function activate(context: vscode.ExtensionContext) {
         const summary = tr`${t(verb)} ${result.succeeded} file(s); ${result.failed} not completed.`;
         const failures = result.results.filter(item => item.status !== 'success');
         if (failures.length > 0) {
-            void vscode.window.showWarningMessage(`${summary} ${failures.map(item =>
+            const message = `${summary} ${failures.map(item =>
                 `${displayFileName(item.filePath)}: ${localizeReason(item.reason ?? item.status)}`
-            ).join('; ')}`);
+            ).join('; ')}`;
+            const recovery = failures.some(item => item.monitoringRecovery === 'manage') ? 'manage'
+                : failures.some(item => item.monitoringRecovery === 'check') ? 'check' : undefined;
+            if (recovery) { diffTracker.notifyMonitoringIssue(message, recovery); }
+            else { void vscode.window.showWarningMessage(message); }
         } else {
             void vscode.window.showInformationMessage(summary);
         }
@@ -560,7 +565,7 @@ export async function activate(context: vscode.ExtensionContext) {
                 refreshReview();
                 if (outcome.status === 'restored' || outcome.status === 'recovered' || outcome.status === 'incomplete') {
                     void vscode.window.showInformationMessage(tr`Code Diff Tracker: ${localizeReason(outcome.reason)}`);
-                } else { void vscode.window.showWarningMessage(tr`Code Diff Tracker: ${localizeReason(outcome.reason ?? outcome.status)}`); }
+                } else { diffTracker.notifyMonitoringIssue(tr`Code Diff Tracker: ${localizeReason(outcome.reason ?? outcome.status)}`); }
                 return outcome;
             } finally { savedSessionRecoveryAction = false; }
         }),
@@ -1215,7 +1220,7 @@ export async function activate(context: vscode.ExtensionContext) {
             // now, not after reset: a later Start owns its own newer request.
             ++recordingRequest;
             if (!await diffTracker.resetBaselineToCurrentState()) {
-                vscode.window.showWarningMessage(t('Code Diff Tracker: Clear Diffs did not complete. The review remains unavailable or preserved according to the current baseline state; check persistence and coverage warnings.'));
+                diffTracker.notifyMonitoringIssue(t('Code Diff Tracker: Clear Diffs did not complete. The review remains unavailable or preserved according to the current baseline state; check persistence and coverage warnings.'), 'check');
                 return false;
             }
             refreshChangesTree();
@@ -1502,7 +1507,7 @@ export async function activate(context: vscode.ExtensionContext) {
             if (outcome.status === 'rechecked') {
                 void vscode.window.showInformationMessage(t('Code Diff Tracker: Observation coverage checked. Original review baselines, pending diffs and Undo are unchanged.'));
             } else {
-                void vscode.window.showWarningMessage(tr`Code Diff Tracker: ${localizeReason(outcome.reason ?? outcome.status)}`);
+                diffTracker.notifyMonitoringIssue(tr`Code Diff Tracker: ${localizeReason(outcome.reason ?? outcome.status)}`, 'rebuild');
             }
             settingsTreeDataProvider.refresh();
             return outcome;
@@ -1512,7 +1517,7 @@ export async function activate(context: vscode.ExtensionContext) {
             if (outcome.status === 'rechecked') {
                 void vscode.window.showInformationMessage(t('Code Diff Tracker: Observation coverage rebuilt. Original review baselines, pending diffs and Undo are unchanged.'));
             } else {
-                void vscode.window.showWarningMessage(tr`Code Diff Tracker: ${localizeReason(outcome.reason ?? outcome.status)}`);
+                diffTracker.notifyMonitoringIssue(tr`Code Diff Tracker: ${localizeReason(outcome.reason ?? outcome.status)}`);
             }
             settingsTreeDataProvider.refresh();
             return outcome;
@@ -1643,9 +1648,9 @@ export async function activate(context: vscode.ExtensionContext) {
     if (restoreOutcome === 'restored' || restoreOutcome === 'recovered' || restoreOutcome === 'incomplete') {
         updateVisibleDecorations();
         if (restoreOutcome === 'recovered') {
-            void vscode.window.showWarningMessage(localizeReason(diffTracker.getPersistenceIssue()) ?? t('Code Diff Tracker restored the last-good review session.'));
+            diffTracker.notifyMonitoringIssue(localizeReason(diffTracker.getPersistenceIssue()) ?? t('Code Diff Tracker restored the last-good review session.'));
         } else if (restoreOutcome === 'incomplete') {
-            void vscode.window.showWarningMessage(localizeReason(diffTracker.getPersistenceIssue()) ?? t('Code Diff Tracker restored the review in paused mode. Rebuild the baseline before review actions.'));
+            diffTracker.notifyMonitoringIssue(localizeReason(diffTracker.getPersistenceIssue()) ?? t('Code Diff Tracker restored the review in paused mode. Rebuild the baseline before review actions.'));
         }
     } else if (restoreOutcome === 'absent' &&
         vscode.workspace.getConfiguration('diffTracker').get<boolean>('autoStartRecording', false)) {

@@ -6292,8 +6292,11 @@ test('ISSUE-26 Unknown Reset refuses stale, dirty and unreadable file states',as
     fs.writeFileSync(covered,'current');
     tracker.recordUnresolvedBaseline(covered,'Before unknown');
     tracker.setSubtreeCoverageGap(path.dirname(covered),'directory-runtime-coverage-gap','Watcher failed');
-    assert.equal((await tracker.resetUnknownBaseline(covered,tracker.getUnknownReviewToken(covered))).status,
+    const coverageConflict=await tracker.resetUnknownBaseline(covered,tracker.getUnknownReviewToken(covered));
+    assert.equal(coverageConflict.status,
         'conflict','unknown reset must not promise future monitoring under a known coverage gap');
+    assert.equal(coverageConflict.monitoringRecovery,'check','the notification may offer only the safe coverage check, not Reset');
+    assert.equal(disk(covered),'current');
     assert.ok(tracker.unresolvedBaselineFiles.has(covered));
     tracker.clearCoverageGap(path.dirname(covered),'subtree');
 

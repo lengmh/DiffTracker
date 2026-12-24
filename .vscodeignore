@@ -4,6 +4,8 @@
 !package.json
 !package.nls.json
 !package.nls.zh-cn.json
+!package.nls.zh-hans.json
+!package.nls.zh-sg.json
 !l10n/*.json
 !README.md
 !README_CN.md

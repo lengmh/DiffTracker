@@ -231,6 +231,17 @@ module.exports = async function nativeReviewCheckpoint() {
         assert.equal(await vscode.workspace.applyEdit(edits),true);
         await saveRealDocument(A,CURRENT_A);await saveRealDocument(B,CURRENT_B);
         const firstA = await review(A, CURRENT_A), firstB = await review(B, CURRENT_B);
+        // The real VS Code hover provider on the ordinary working document
+        // must return a single untrusted diff block. No custom DOM or proposed
+        // editor API participates in the preview.
+        const hovered = await vscode.commands.executeCommand('vscode.executeHoverProvider', uri(A), new vscode.Position(1, 0));
+        const hoverContents = hovered.flatMap(hover => hover.contents).filter(item => typeof item?.value === 'string');
+        const diffHover = hoverContents.find(item => item.value.includes('\x60\x60\x60diff'));
+        assert.ok(diffHover, JSON.stringify(hoverContents.map(item => item.value)));
+        assert.match(diffHover.value, /- alpha value=old\n\+ alpha value=NEW/);
+        assert.notEqual(diffHover.isTrusted, true);
+        assert.notEqual(diffHover.supportHtml, true);
+        console.log('PASS HOST ISSUE-107 ordinary source hover returns one safe diff-language preview');
         await vscode.commands.executeCommand('diffTracker.openDiffDefault', uri(A));
         await until('default Webview tab', () => vscode.window.tabGroups.activeTabGroup.activeTab?.input instanceof vscode.TabInputWebview);
         // Drive the real panel's message boundary. The DOM contract is checked
@@ -361,6 +372,18 @@ module.exports = async function nativeReviewCheckpoint() {
         const sourceEditor = vscode.window.activeTextEditor;
         assert.equal(sourceEditor.document, working);
         assert.equal(config.get('autoRevealNextChange'), false);
+        sourceEditor.selection = new vscode.Selection(0, 0, 0, 0);
+        const manualLenses = await vscode.commands.executeCommand('vscode.executeCodeLensProvider', sourceEditor.document.uri, 50);
+        const manual = manualLenses.filter(lens => lens.command?.command === 'diffTracker.goToBlock');
+        assert.deepEqual(manual.map(lens => [lens.range.start.line, lens.command.title]),
+            [[1, '↓ Next'], [3, '↑ Previous']]);
+        for (const [lens, expected] of [[manual[0].command, 3], [manual[1].command, 1]]) {
+            await vscode.commands.executeCommand(lens.command, ...lens.arguments);
+            await until('manual CodeLens adjacent block', () => sourceEditor.selection.active.line === expected);
+        }
+        assert.equal(read(A), CURRENT_A);
+        assert.deepEqual((await review(A, CURRENT_A)).token, firstA.token);
+        console.log('PASS HOST ISSUE-107 native labelled CodeLens navigation moves only the source cursor');
         sourceEditor.selection = new vscode.Selection(0, 0, 0, 0);
         await executeFirstLens(sourceEditor, 'keepBlock');
         assert.equal(sourceEditor.selection.active.line, 0, 'auto navigation defaults off');

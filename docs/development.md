@@ -22,6 +22,8 @@ This guide is for contributors building Code Diff Tracker from source. For insta
 - `npm run test:performance`: run performance checks.
 - `npm run package`: build a VSIX for local installation.
 
+The installed verification job also runs `test/installed/localization.mjs` against the exact candidate VSIX and an isolated production extension profile, using the official Simplified Chinese language pack. It checks the rendered view heading, actual toolbar hover and overflow menu in English and Chinese. It does not replace the five release artifact acceptance phases.
+
 For focused tests, see the scripts in [`package.json`](../package.json). For publishing requirements, see [Releasing](releasing.md).
 
 ## Public documentation
