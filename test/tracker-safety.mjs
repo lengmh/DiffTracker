@@ -7049,7 +7049,7 @@ for(const action of ['keep','revert','keep-external']) test(`ISSUE-114 exact blo
 });
 
 const webviewUndoReceipt=(result,kind)=>({kind,token:result.completedReviewToken,
-    scopeRevision:result.completedScopeRevision,revertRecordId:result.completedRevertRecordId});
+    scopeRevision:result.completedScopeRevision,revertRecordId:result.completedRevertRecordId,keepUndoId:result.completedKeepUndoId});
 for(const action of ['keepBlock','revertBlock']) for(const oneBlock of [false,true]) test(`ISSUE-114 Ctrl+Z ${action} matches editor semantics, final block=${oneBlock}`,async()=>{
     const p=file(),original='a\nseparator\nb\n',changed=oneBlock?'A\nseparator\nb\n':'A\nseparator\nB\n';
     seed(p,original,changed);await scan(p);
@@ -7089,6 +7089,24 @@ for(const action of ['keepBlock','revertBlock']) test(`ISSUE-114 Ctrl+Z refuses 
     tracker.processDocumentChange(doc);
     assert.notEqual((await tracker.undoWebviewBlock(webviewUndoReceipt(second,action))).status,'success');
     assert.equal(doc.getText(),'externally edited');assert.equal(disk(q),beforeQ);
+});
+
+test('ISSUE-114 Ctrl+Z refuses an identical result from a later Keep action',async()=>{
+    const p=file(),original='a\nseparator\nb\n',changed='A\nseparator\nB\n';
+    seed(p,original,changed);await scan(p);
+    const keep=()=>tracker.keepBlock(p,tracker.getChangeBlocks(p)[0].blockId,tracker.getReviewToken(p));
+    const first=await keep();
+    assert.equal(first.status,'success',first.reason);
+    const oldReceipt=webviewUndoReceipt(first,'keepBlock');
+    assert.equal((await tracker.undoLastKeep()).status,'success');
+    assert.equal(tracker.getOriginalContent(p),original);
+    const second=await keep();
+    assert.equal(second.status,'success',second.reason);
+    assert.deepEqual(first.completedReviewToken,second.completedReviewToken,'identical content hashes do not prove operation identity');
+    assert.equal((await tracker.undoWebviewBlock(oldReceipt)).status,'conflict','late receipt cannot undo a different Keep with identical bytes');
+    assert.equal(tracker.getOriginalContent(p),'A\nseparator\nb\n');
+    assert.equal((await tracker.undoWebviewBlock(webviewUndoReceipt(second,'keepBlock'))).status,'success');
+    assert.equal(tracker.getOriginalContent(p),original);
 });
 
 if(process.env.DT_TEST_FILTER) {const selected=tests.filter(t=>t.name.includes(process.env.DT_TEST_FILTER));tests.splice(0,tests.length,...selected);}

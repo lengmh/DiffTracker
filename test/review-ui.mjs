@@ -37,7 +37,8 @@ function harness(change = { filePath, fileName: 'empty.m', originalContent: '', 
             onDidChangeActiveColorTheme: () => ({ dispose() {} }),
             createWebviewPanel: () => {
                 const panel = {
-                    onDidDispose: () => ({ dispose() {} }), reveal() {}, dispose() {},
+                    onDidDispose: () => ({ dispose() {} }), reveal() {}, dispose() {}, active: true,
+                    onDidChangeViewState: listener => { panel.viewStateListener=listener;return { dispose() {} }; },
                     webview: {
                         postMessage: value => messages.push(value),
                         asWebviewUri: uri => uri, cspSource: 'test-source',
@@ -922,7 +923,7 @@ for (const [platform,action] of [['Win32','keepBlock'],['MacIntel','revertBlock'
         const running=panel.handleMessage(actionRequest);
         const completed={...reviewToken,...(action==='keepBlock'?{baselineRevision:'accepted'}:{currentRevision:'reverted'})};
         h.state.result={filePath,status:'success',completedReviewToken:completed,completedScopeRevision:'scope-1',
-            ...(action==='revertBlock'?{completedRevertRecordId:'recovery-1'}:{})};
+            ...(action==='revertBlock'?{completedRevertRecordId:'recovery-1'}:{completedKeepUndoId:23})};
         h.state.changes=[];token=undefined;gate.resolve();await running;h.state.gate=undefined;
         for(const message of h.messages)ui.receive(message);
         assert.equal(h.messages.find(message=>message.command==='actionAck').undoAvailable,true);
@@ -938,6 +939,7 @@ for (const [platform,action] of [['Win32','keepBlock'],['MacIntel','revertBlock'
             assert.deepEqual(JSON.parse(JSON.stringify(receipt.token)),completed);
             assert.equal(receipt.scopeRevision,'scope-1');
             if(action==='revertBlock')assert.equal(receipt.revertRecordId,'recovery-1');
+            else assert.equal(receipt.keepUndoId,23);
             h.state.changes=[change];token=reviewToken;
             return {filePath,status:'success',bufferChanged:action==='revertBlock',bufferNeedsSave:action==='revertBlock'};
         };
@@ -952,6 +954,24 @@ for (const [platform,action] of [['Win32','keepBlock'],['MacIntel','revertBlock'
         panel.dispose();
     });
 }
+
+await test('ISSUE-114 late action ACK after losing and regaining actual view focus cannot rearm Undo',async()=>{
+    const change={filePath,fileName:'empty.m',originalContent:'a\n',currentContent:'A\n',reviewKind:'text'};
+    const h=harness(change);keyboardFixture(h,()=>[1]);
+    const panel=h.open(),host=h.state.createdPanels[0],ui=runInline(host.webview.html,{platform:'Win32'});
+    pressReviewKey(ui,'ArrowDown');pressReviewKey(ui,'KeyY');
+    const gate=deferred();h.state.gate=gate.promise;
+    const request=ui.sent[0],running=panel.handleMessage(request);
+    host.active=false;host.viewStateListener({webviewPanel:host});
+    host.active=true;host.viewStateListener({webviewPanel:host});
+    h.state.result={filePath,status:'success',completedReviewToken:{...reviewToken,baselineRevision:'accepted'},
+        completedScopeRevision:'scope-1',completedKeepUndoId:23};
+    gate.resolve();await running;h.state.gate=undefined;
+    const ack=h.messages.find(message=>message.command==='actionAck');
+    assert.equal(ack.ok,true);assert.equal(ack.undoAvailable,false);
+    assert.equal(panel.lastBlockUndo,undefined);
+    panel.dispose();
+});
 
 await test('SOURCE-PREFERENCE hides persisted source hints by default in tree and initial/incremental WebView',async()=>{
     const sourceNote='Historical optional source attribution';

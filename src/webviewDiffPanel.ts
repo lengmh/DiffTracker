@@ -59,6 +59,7 @@ export class WebviewDiffPanel {
     private seenRequests = new Set<string>();
     private activeRequest: string | undefined;
     private lastBlockUndo?: {actionId:string;receipt:BlockReviewUndoReceipt};
+    private undoFocusGeneration = 0;
     private currentEdit?: { id: string; draft: CurrentTextEdit };
 
     private constructor(
@@ -79,7 +80,10 @@ export class WebviewDiffPanel {
         // Listen for panel disposal
         this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
         this.panel.onDidChangeViewState?.(event=>{
-            if (!event.webviewPanel.active) { this.lastBlockUndo=undefined; }
+            if (!event.webviewPanel.active) {
+                this.undoFocusGeneration++;
+                this.lastBlockUndo=undefined;
+            }
         },null,this.disposables);
 
         // Listen for theme changes
@@ -314,6 +318,7 @@ export class WebviewDiffPanel {
                 this.seenRequests.has(message.requestId)){return;}
             this.seenRequests.add(message.requestId);
             const undo=this.lastBlockUndo;
+            const focusGeneration=this.undoFocusGeneration;
             if(this.activeRequest||this.currentEdit||this.panel.active===false||!undo||undo.actionId!==message.undoActionId){
                 this.postActionAck(message.requestId,false,'This review is no longer available to undo');
                 this.sendDataUpdate();
@@ -321,7 +326,8 @@ export class WebviewDiffPanel {
             }
             this.lastBlockUndo=undefined;
             this.activeRequest=message.requestId;
-            const current=()=>!this.disposed&&generation===this.viewGeneration&&this.filePath===undo.receipt.token.filePath&&this.panel.active!==false;
+            const current=()=>!this.disposed&&generation===this.viewGeneration&&focusGeneration===this.undoFocusGeneration&&
+                this.filePath===undo.receipt.token.filePath&&this.panel.active!==false;
             try{
                 const result=await this.diffTracker.undoWebviewBlock(undo.receipt,current);
                 if(this.disposed||generation!==this.viewGeneration){return;}
@@ -345,6 +351,7 @@ export class WebviewDiffPanel {
         const actionCommand = mutationCommands[message.command];
         if (Object.prototype.hasOwnProperty.call(mutationCommands, message.command)) {
             const generation = this.viewGeneration;
+            const focusGeneration = this.undoFocusGeneration;
             // Scope request IDs to the view. They identify delivery only, never the
             // reviewed contents. The tracker validates the independent review token.
             if (message.viewGeneration !== generation || message.filePath !== this.filePath) { return; }
@@ -373,11 +380,13 @@ export class WebviewDiffPanel {
                 );
                 if (this.disposed || generation !== this.viewGeneration) { return; }
                 if (isBlock && result?.status==='success' && result.completedReviewToken?.filePath===this.filePath &&
-                    result.completedScopeRevision && (message.command==='keepBlock'||result.completedRevertRecordId) && this.panel.active!==false) {
+                    result.completedScopeRevision && focusGeneration===this.undoFocusGeneration &&
+                    (message.command==='keepBlock'?result.completedKeepUndoId!==undefined:result.completedRevertRecordId!==undefined) &&
+                    this.panel.active!==false) {
                     this.lastBlockUndo={actionId:message.requestId,receipt:{
                         kind:message.command==='keepBlock'?'keepBlock':'revertBlock',
                         token:result.completedReviewToken,scopeRevision:result.completedScopeRevision,
-                        revertRecordId:result.completedRevertRecordId
+                        revertRecordId:result.completedRevertRecordId,keepUndoId:result.completedKeepUndoId
                     }};
                 }
                 this.postActionAck(message.requestId, result?.status === 'success', result?.reason ?? 'Action did not complete', result);

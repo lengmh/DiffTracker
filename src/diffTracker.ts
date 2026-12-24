@@ -493,6 +493,7 @@ export interface ActionResult {
     completedReviewToken?: ReviewToken;
     completedScopeRevision?: string;
     completedRevertRecordId?: string;
+    completedKeepUndoId?: number;
     /** True only for a recovery that intentionally leaves an editor buffer dirty. */
     bufferNeedsSave?: boolean;
 }
@@ -502,6 +503,7 @@ export interface BlockReviewUndoReceipt {
     token: ReviewToken;
     scopeRevision: string;
     revertRecordId?: string;
+    keepUndoId?: number;
 }
 
 export interface BatchActionResult {
@@ -531,6 +533,7 @@ export interface ReviewToken {
 }
 
 interface KeptReview {
+    id: number;
     review: ReviewToken;
     signature: string;
     scopeRevision: string;
@@ -1206,6 +1209,7 @@ export class DiffTracker {
     private revertHistory: PersistedRevertRecord[] = [];
     private activeKeep?: ReviewToken;
     private lastKeep?: KeptReview;
+    private nextKeepUndoId = 1;
     private readonly undoKeepChanged = new vscode.EventEmitter<string | undefined>();
     public readonly onDidChangeUndoKeep = this.undoKeepChanged.event;
     private readonly preparedHistory = new Map<PersistedRevertRecord, PersistedRevertRecord[]>();
@@ -14721,7 +14725,8 @@ export class DiffTracker {
                 ? this.observedKeepGitSignature(token.filePath) : undefined)===token.keepGitContextSignature;
         if (!current()) { return conflict(); }
         if (receipt.kind==='keepBlock') {
-            return await this.undoLastKeep(token,current) ?? conflict();
+            if (receipt.keepUndoId === undefined) { return conflict(); }
+            return await this.undoLastKeep(token, current, receipt.keepUndoId) ?? conflict();
         }
         return this.queueRecoveryAction(async()=>{
             if(!current()){return conflict();}
@@ -15456,19 +15461,25 @@ export class DiffTracker {
             const acceptedRevision = accepted === undefined ? review.currentRevision
                 : this.revision(accepted, this.baselineExistingFiles.has(filePath));
             if (acceptedRevision !== review.baselineRevision) {
-                this.setUndoKeep({ review: { ...review }, signature, previous, existed, mode, scopeRevision,
+                const id = this.nextKeepUndoId++;
+                this.setUndoKeep({ id, review: { ...review }, signature, previous, existed, mode, scopeRevision,
                     ...(released ? { releasedAtPolicy: policy } : {}),
                     acceptedRevision, acceptedMode: released ? this.readFileMode(filePath) : this.fileModes.get(filePath) });
+                // Identical text hashes may occur after Undo and a later Keep.
+                // Only the specific newly armed Keep may authorize Webview Undo.
+                if (result.completedReviewToken?.baselineRevision === acceptedRevision) {
+                    result = { ...result, completedKeepUndoId: id };
+                }
             }
         }
         return result;
     }
 
     /** Keep never writes the editor. Its single-session undo must not undo source edits either. */
-    public undoLastKeep(expected?: ReviewToken, stillOpen:()=>boolean = ()=>true): Promise<ActionResult | undefined> {
+    public undoLastKeep(expected?: ReviewToken, stillOpen:()=>boolean = ()=>true, expectedId?: number): Promise<ActionResult | undefined> {
         const entry = this.lastKeep;
         if (!entry) { return Promise.resolve(undefined); }
-        if(expected && (entry.review.filePath!==expected.filePath||entry.review.epoch!==expected.epoch||
+        if(expected && (entry.id!==expectedId||entry.review.filePath!==expected.filePath||entry.review.epoch!==expected.epoch||
             entry.review.currentRevision!==expected.currentRevision||entry.acceptedRevision!==expected.baselineRevision||
             entry.review.keepGitContextSignature!==expected.keepGitContextSignature)){
             return Promise.resolve(this.actionResult(expected.filePath,'conflict','Cannot undo Keep because the file, baseline or session changed'));
