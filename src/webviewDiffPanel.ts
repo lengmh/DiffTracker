@@ -93,6 +93,14 @@ export class WebviewDiffPanel {
 
         // Auto-refresh when diff changes (file edited, saved, etc.)
         this.disposables.push(
+            vscode.workspace.onDidChangeConfiguration(event => {
+                if (this.filePath && event.affectsConfiguration('diffTracker.autoRevealNextChange')) {
+                    void this.panel.webview.postMessage({
+                        command: 'updateReviewPreferences',
+                        autoRevealNextChange: vscode.workspace.getConfiguration('diffTracker').get<boolean>('autoRevealNextChange', false)
+                    });
+                }
+            }),
             this.diffTracker.onDidChangeRecordingState(() => {
                 if (this.filePath) { this.sendDataUpdate(); }
             }),
@@ -253,6 +261,7 @@ export class WebviewDiffPanel {
             largeFileReminderToken: largeFileReminder ? this.diffTracker.getLargeFileReminderToken(this.filePath) : undefined,
             mutationBusy: !!this.activeRequest,
             editingEnabled: !!vscode.workspace.isTrusted && this.diffTracker.getIsRecording(),
+            autoRevealNextChange: vscode.workspace.getConfiguration('diffTracker').get<boolean>('autoRevealNextChange', false),
             fileName,
             hasFileChange: !!fileChange,
             isDeleted: fileChange?.isDeleted ?? false,
@@ -618,7 +627,12 @@ export class WebviewDiffPanel {
             border: 1px solid var(--vscode-contrastBorder, transparent);
         }
         .file-navigation button:not(:disabled):hover { background: #096560; }
-        button:focus-visible, .hunk-actions:focus {
+        .review-selection {
+            color: var(--vscode-descriptionForeground, #888);
+            font-size: 11px;
+            white-space: nowrap;
+        }
+        button:focus-visible, .hunk-actions:focus, .hunk-actions.is-selected {
             outline: 2px solid var(--vscode-focusBorder, #007acc);
             outline-offset: 2px;
         }
@@ -799,6 +813,7 @@ export class WebviewDiffPanel {
 <body>
     <div class="toolbar">
         <span id="filename" class="filename" title="${escapedFileName}">${escapedFileName}</span>
+        <span id="review-selection" class="review-selection" role="status" aria-live="polite" hidden></span>
         <div class="spacer"></div>
         <button id="btn-split" class="secondary">${webviewText('Split')}</button>
         <button id="btn-unified" class="secondary">${webviewText('Unified')}</button>
@@ -856,6 +871,7 @@ export class WebviewDiffPanel {
         const btnPrevFile = document.getElementById('btn-prev-file');
         const btnNextFile = document.getElementById('btn-next-file');
         const filename = document.getElementById('filename');
+        const reviewSelection = document.getElementById('review-selection');
         const btnSplit = document.getElementById('btn-split');
         const btnUnified = document.getElementById('btn-unified');
         const btnWrap = document.getElementById('btn-wrap');
@@ -877,6 +893,13 @@ export class WebviewDiffPanel {
         let navigation = ${this.serializeForInlineScript(this.fileNavigation(trackedChanges))};
         let currentRender;
         let renderedReviewIdentity;
+        let selectedBlockId;
+        let pendingAutoAdvance;
+        let focusEpoch = 0;
+        // The Webview runs on the client, even when the extension host is remote.
+        const clientPlatform = typeof navigator !== 'undefined' ? navigator.userAgentData?.platform || navigator.platform || '' : '';
+        const shortcutModifier = /mac/i.test(clientPlatform) ? '⌥' : 'Alt+';
+        const shortcutLabel = key => shortcutModifier + key;
         let viewGeneration = ${this.viewGeneration};
         let reviewToken = ${this.serializeForInlineScript(this.diffTracker.getReviewToken(this.filePath) ?? null)};
         let opaqueReviewToken = ${this.serializeForInlineScript(this.diffTracker.getOpaqueReviewToken(this.filePath) ?? null)};
@@ -920,6 +943,7 @@ export class WebviewDiffPanel {
         let waitingForRefresh = false;
         let serverMutationBusy = false;
         let editingEnabled = ${!!vscode.workspace.isTrusted && this.diffTracker.getIsRecording()};
+        let autoRevealNextChange = ${vscode.workspace.getConfiguration('diffTracker').get<boolean>('autoRevealNextChange', false)};
         let editRequest = null;
         let editPosition;
         let pendingReveal;
@@ -1007,6 +1031,7 @@ export class WebviewDiffPanel {
             for (const [blockId, wrapper] of currentRender?.controls ?? []) {
                 setBlockWrapperBusy(wrapper, locked || pendingBlockActions.has(blockId));
             }
+            updateBlockSelection();
         }
 
         function beginEdit(position) {
@@ -1025,6 +1050,20 @@ export class WebviewDiffPanel {
         }
 
         btnEdit.addEventListener('click', () => beginEdit());
+        container.addEventListener('click', event => {
+            if (event.button !== 0 || event.defaultPrevented || event.ctrlKey || event.metaKey ||
+                event.altKey || event.shiftKey || !canReviewBlocks()) { return; }
+            const row = event.composedPath().find(node => node.hasAttribute?.('data-line'));
+            const line = toPositiveInt(row?.dataset.line);
+            const side = row?.dataset.lineType === 'change-deletion' ? 'originalLineNumbers' :
+                row?.dataset.lineType === 'change-addition' ? 'currentLineNumbers' : undefined;
+            const blocks = line && side ? changeBlocks.filter(block =>
+                currentRender.positions.has(block.blockId) && block[side].includes(line)) : [];
+            // A context line or an ambiguous mapping is not a review target.
+            if (blocks.length === 1 && selectRenderedBlock(currentRender, blocks[0].blockId)) { return; }
+            selectedBlockId = undefined;
+            updateBlockSelection();
+        });
         container.addEventListener('dblclick', event => {
             if (event.button !== 0 || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) { return; }
             const path = event.composedPath();
@@ -1108,11 +1147,18 @@ export class WebviewDiffPanel {
             }
         });
         document.addEventListener('keydown', event => {
-            if (!draft || !(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey ||
-                event.isComposing || event.key.toLowerCase() !== 's') { return; }
-            event.stopPropagation();
-            event.preventDefault();
-            applyDraft(true);
+            if (draft && (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey &&
+                !event.isComposing && event.key.toLowerCase() === 's') {
+                event.stopPropagation();
+                event.preventDefault();
+                applyDraft(true);
+                return;
+            }
+            handleReviewKeydown(event);
+        });
+        window.addEventListener('blur', () => {
+            focusEpoch++;
+            pendingAutoAdvance = undefined;
         });
         function refreshEditedLines(event) {
             if (!draft || editor.readOnly || event?.isComposing) { return; }
@@ -1409,13 +1455,100 @@ export class WebviewDiffPanel {
             return annotations;
         }
 
-        function sendBlockMutation(command, blockId, wrapper, reviewed) {
-            if (!blockId || isMutationLocked() || reviewed.filePath !== filePath || reviewed.viewGeneration !== viewGeneration) {
+        function canReviewBlocks(reviewed = currentRender) {
+            return !!reviewed && reviewed === currentRender && reviewed.filePath === filePath &&
+                reviewed.viewGeneration === viewGeneration && !!reviewed.reviewToken && hasFileChange &&
+                reviewKind === 'text' && !largeFileReminder && !unavailableReason && !isMutationLocked();
+        }
+
+        function updateBlockSelection() {
+            const position = currentRender?.positions.get(selectedBlockId);
+            for (const [id, wrapper] of currentRender?.controls ?? []) {
+                wrapper.classList.toggle('is-selected', !draft && id === selectedBlockId);
+            }
+            reviewSelection.hidden = !!draft || !!editRequest || position === undefined;
+            reviewSelection.textContent = reviewSelection.hidden ? '' :
+                t('Change {0} of {1}', position + 1, currentRender.order.length);
+        }
+
+        function selectRenderedBlock(reviewed, blockId, reveal = false) {
+            if (!canReviewBlocks(reviewed) || !reviewed.positions.has(blockId)) { return false; }
+            const wrapper = reviewed.controls.get(blockId);
+            if (!wrapper || wrapper.isConnected === false) { return false; }
+            selectedBlockId = blockId;
+            updateBlockSelection();
+            if (reveal) {
+                wrapper.scrollIntoView({ block: 'center', inline: 'nearest' });
+                wrapper.focus({ preventScroll: true });
+            }
+            return true;
+        }
+
+        function handleReviewKeydown(event) {
+            if (event.defaultPrevented || event.isComposing || !event.altKey || event.ctrlKey ||
+                event.metaKey || event.shiftKey || event.getModifierState?.('AltGraph') ||
+                document.hasFocus?.() === false || draft || editRequest) { return; }
+            const path = event.composedPath?.() ?? [event.target];
+            if (path.some(node => node && (['INPUT', 'TEXTAREA', 'SELECT'].includes(node.tagName) ||
+                node.isContentEditable || node.getAttribute?.('role') === 'textbox'))) { return; }
+            const key = ({ KeyY: 'y', KeyN: 'n', ArrowUp: 'arrowup', ArrowDown: 'arrowdown' })[event.code] ??
+                event.key?.toLowerCase();
+            if (!['y', 'n', 'arrowup', 'arrowdown'].includes(key) || !currentRender?.order.length ||
+                !hasFileChange || reviewKind !== 'text' || largeFileReminder || unavailableReason) { return; }
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.repeat || !canReviewBlocks()) { return; }
+            const position = currentRender.positions.get(selectedBlockId);
+            if (key === 'arrowup' || key === 'arrowdown') {
+                const step = key === 'arrowup' ? -1 : 1;
+                const next = position === undefined ? (step > 0 ? 0 : currentRender.order.length - 1) : position + step;
+                selectRenderedBlock(currentRender, currentRender.order[next], true);
                 return;
             }
+            const wrapper = currentRender.controls.get(selectedBlockId);
+            if (position !== undefined && wrapper?.classList.contains('is-selected')) {
+                sendBlockMutation(key === 'y' ? 'keepBlock' : 'revertBlock', selectedBlockId, wrapper, currentRender);
+            }
+        }
+
+        function finishAutoAdvance() {
+            const pending = pendingAutoAdvance;
+            pendingAutoAdvance = undefined;
+            if (!pending || !autoRevealNextChange || document.hasFocus?.() === false ||
+                focusEpoch !== pending.focusEpoch || pending.filePath !== filePath ||
+                pending.viewGeneration !== viewGeneration || !canReviewBlocks() ||
+                currentRender.positions.has(pending.blockId)) { return; }
+            const before = pending.beforeToken;
+            const after = currentRender.reviewToken;
+            if (!before || before.filePath !== after.filePath || before.epoch !== after.epoch ||
+                before.keepGitContextSignature !== after.keepGitContextSignature) { return; }
+            const baselineChanged = before.baselineRevision !== after.baselineRevision;
+            const currentChanged = before.currentRevision !== after.currentRevision;
+            if (pending.command === 'keepBlock' ? !baselineChanged || currentChanged :
+                !currentChanged || baselineChanged) { return; }
+            // The reviewed block has disappeared; its slot is now occupied by
+            // the following pending block. Only automatic navigation wraps.
+            const reviewed = currentRender;
+            const next = reviewed.order[pending.position] ?? reviewed.order[0];
+            if (!next || selectRenderedBlock(reviewed, next, true)) { return; }
+            window.requestAnimationFrame?.(() => {
+                if (autoRevealNextChange && currentRender === reviewed && !selectedBlockId &&
+                    focusEpoch === pending.focusEpoch && document.hasFocus?.() !== false) {
+                    selectRenderedBlock(reviewed, next, true);
+                }
+            });
+        }
+
+        function sendBlockMutation(command, blockId, wrapper, reviewed) {
+            if (!blockId || reviewed.controls.get(blockId) !== wrapper ||
+                !selectRenderedBlock(reviewed, blockId)) { return; }
 
             const requestId = createRequestId(command, blockId);
-            beginMutation(requestId, { scope: 'block', blockId, command });
+            beginMutation(requestId, {
+                scope: 'block', blockId, command, filePath, viewGeneration, focusEpoch,
+                position: reviewed.positions.get(blockId), beforeToken: reviewed.reviewToken,
+                autoAdvance: autoRevealNextChange
+            });
             setBlockWrapperBusy(wrapper, true);
 
             vscode.postMessage({
@@ -1454,8 +1587,8 @@ export class WebviewDiffPanel {
             
             const revertBtn = document.createElement('button');
             revertBtn.className = 'btn-revert';
-            revertBtn.innerHTML = t('Undo') + ' <span class="shortcut">⌘N</span>';
-            revertBtn.title = t('Revert this change (block {0})', blockIndex + 1);
+            revertBtn.innerHTML = t('Undo') + ' <span class="shortcut">' + shortcutLabel('N') + '</span>';
+            revertBtn.title = t('Revert this change (block {0})', blockIndex + 1) + ' (' + shortcutLabel('N') + ')';
             revertBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 sendBlockMutation('revertBlock', blockId, wrapper, reviewed);
@@ -1463,8 +1596,8 @@ export class WebviewDiffPanel {
 
             const keepBtn = document.createElement('button');
             keepBtn.className = 'btn-keep';
-            keepBtn.innerHTML = t('Keep') + ' <span class="shortcut">⌘Y</span>';
-            keepBtn.title = t('Accept this change (block {0})', blockIndex + 1);
+            keepBtn.innerHTML = t('Keep') + ' <span class="shortcut">' + shortcutLabel('Y') + '</span>';
+            keepBtn.title = t('Accept this change (block {0})', blockIndex + 1) + ' (' + shortcutLabel('Y') + ')';
             keepBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 sendBlockMutation('keepBlock', blockId, wrapper, reviewed);
@@ -1476,22 +1609,25 @@ export class WebviewDiffPanel {
             const position = reviewed.positions.get(blockId);
             if (position !== undefined) { wrapper.title = t('Change {0} of {1}', position + 1, reviewed.order.length); }
             reviewed.controls.set(blockId, wrapper);
+            wrapper.classList.toggle('is-selected', selectedBlockId === blockId);
+            wrapper.addEventListener('click', event => {
+                event.stopPropagation();
+                selectRenderedBlock(reviewed, blockId);
+            });
+            wrapper.addEventListener('focusin', () => selectRenderedBlock(reviewed, blockId));
             function addNavigation(step, name, label, arrow) {
                 const targetId = reviewed.order[position + step];
                 const button = document.createElement('button');
                 button.className = name;
-                button.title = label;
-                button.setAttribute('aria-label', label);
+                button.title = label + ' (' + shortcutLabel(arrow) + ')';
+                button.setAttribute('aria-label', button.title);
                 button.textContent = arrow;
                 button.classList.toggle('is-navigation-boundary', !targetId);
                 button.disabled = !targetId;
                 button.addEventListener('click', event => {
                     event.stopPropagation();
                     if (button.disabled || isMutationLocked() || currentRender !== reviewed) { return; }
-                    const target = reviewed.controls.get(targetId);
-                    if (!target || target.isConnected === false) { return; }
-                    target.scrollIntoView({ block: 'center', inline: 'nearest' });
-                    target.focus({ preventScroll: true });
+                    selectRenderedBlock(reviewed, targetId, true);
                 });
                 wrapper.appendChild(button);
             }
@@ -1575,6 +1711,8 @@ export class WebviewDiffPanel {
             const scrollLeft = container.scrollLeft;
             fileDiffInstance?.cleanUp?.();
             fileDiffInstance = null;
+            const previousSelection = selectedBlockId;
+            selectedBlockId = undefined;
             const reviewed = { filePath, viewGeneration, reviewToken, opaqueReviewToken,
                 order: [], positions: new Map(), controls: new Map() };
             currentRender = reviewed;
@@ -1651,7 +1789,8 @@ export class WebviewDiffPanel {
                 reviewed.positions.set(metadata.blockId, reviewed.order.length);
                 reviewed.order.push(metadata.blockId);
             }
-            
+            if (reviewed.positions.has(previousSelection)) { selectedBlockId = previousSelection; }
+
             const annotationsToRender = blockAnnotations;
 
             fileDiffInstance = new FileDiff({
@@ -1744,6 +1883,9 @@ export class WebviewDiffPanel {
                 }
             } else if (message.command === 'setTheme' && fileDiffInstance) {
                 fileDiffInstance.setThemeType(message.themeType);
+            } else if (message.command === 'updateReviewPreferences') {
+                autoRevealNextChange = message.autoRevealNextChange === true;
+                if (!autoRevealNextChange) { pendingAutoAdvance = undefined; }
             } else if (message.command === 'updateNavigation') {
                 if (message.filePath !== filePath || message.viewGeneration !== viewGeneration) { return; }
                 navigation = message.navigation;
@@ -1781,6 +1923,7 @@ export class WebviewDiffPanel {
                 });
 
                 if (!ok) {
+                    pendingAutoAdvance = undefined;
                     waitingForRefresh = false;
                     updateToolbarMutationState();
                     const errorMessage = typeof message.error === 'string' ? message.error : t('Unknown error');
@@ -1789,6 +1932,10 @@ export class WebviewDiffPanel {
                     return;
                 }
 
+                if (requestMeta.scope === 'block' && requestMeta.autoAdvance && autoRevealNextChange &&
+                    requestMeta.focusEpoch === focusEpoch) {
+                    pendingAutoAdvance = requestMeta;
+                }
                 // Keep controls locked until updateData arrives so stale actions cannot fire.
                 waitingForRefresh = true;
                 updateToolbarMutationState();
@@ -1796,6 +1943,8 @@ export class WebviewDiffPanel {
                 if (typeof message.viewGeneration !== 'number' || message.viewGeneration < viewGeneration) { return; }
                 const switchedView = message.viewGeneration !== viewGeneration;
                 if (switchedView) {
+                    selectedBlockId = undefined;
+                    pendingAutoAdvance = undefined;
                     draft = null;
                     editRequest = null;
                     editPosition = undefined;
@@ -1808,6 +1957,7 @@ export class WebviewDiffPanel {
                 if (switchedView) { container.scrollTop = 0; container.scrollLeft = 0; }
                 reviewToken = message.reviewToken;
                 editingEnabled = message.editingEnabled === true;
+                autoRevealNextChange = message.autoRevealNextChange === true;
                 if (draft && (!editingEnabled || !reviewToken ||
                     ['filePath', 'epoch', 'baselineRevision', 'currentRevision', 'keepGitContextSignature']
                         .some(key => reviewToken[key] !== draft.reviewToken[key]))) {
@@ -1863,6 +2013,7 @@ export class WebviewDiffPanel {
                     pendingBlockActions.clear();
                 }
                 renderDiff(currentStyle, true);
+                if (!serverMutationBusy) { finishAutoAdvance(); }
             }
         });
 

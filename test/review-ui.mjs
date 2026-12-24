@@ -123,7 +123,7 @@ function harness(change = { filePath, fileName: 'empty.m', originalContent: '', 
         open: (target = filePath) => load('webviewDiffPanel.ts').WebviewDiffPanel.createOrShow({ fsPath: '/extension' }, tracker, target) };
 }
 
-function runInline(html) {
+function runInline(html, { platform = 'Win32' } = {}) {
     class Element {
         children = [];
         listeners = {};
@@ -182,7 +182,7 @@ function runInline(html) {
     const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
     assert.equal(scripts.length, 1);
     const context = {
-        window, document, acquireVsCodeApi: () => ({ postMessage: value => sent.push(value) }),
+        window, document, navigator: { platform }, acquireVsCodeApi: () => ({ postMessage: value => sent.push(value) }),
         ResizeObserver: class { observe() {} },
         console: { debug() {}, warn() {} }, setTimeout, clearTimeout
     };
@@ -512,11 +512,11 @@ for (const style of ['split','unified']) {
         const button = (row, name) => row.children.find(child => child.className === name);
         const next = button(first, 'btn-next-change');
         assert.equal(next.textContent, '↓');
-        assert.equal(next.title, 'Next change');
+        assert.equal(next.title, 'Next change (Alt+↓)');
         assert.equal(next['aria-label'], next.title);
         const previous = button(last, 'btn-prev-change');
         assert.equal(previous.textContent, '↑');
-        assert.equal(previous.title, 'Previous change');
+        assert.equal(previous.title, 'Previous change (Alt+↑)');
         assert.equal(previous['aria-label'], previous.title);
         assert.equal(button(first, 'btn-prev-change').disabled, true);
         assert.equal(button(last, 'btn-next-change').disabled, true);
@@ -714,6 +714,178 @@ await test('ISSUE-115 a conflict acknowledgement keeps the early view locked unt
     panel.dispose();
 });
  
+
+function keyboardFixture(h, lines) {
+    h.tracker.getOriginalContent = () => h.state.changes[0]?.originalContent ?? '';
+    h.tracker.getChangeBlocks = () => lines().map((line, blockIndex) => ({
+        blockId: `block-${line}`, blockIndex, type: 'modified', startLine: line, endLine: line,
+        changes: [{ lineNumber: line, originalLineNumber: line }]
+    }));
+}
+
+function pressReviewKey(ui, code, extra = {}) {
+    const target = extra.target ?? { tagName: 'DIV' };
+    const event = {
+        code, key: code.startsWith('Key') ? code.slice(3).toLowerCase() : code,
+        altKey: true, ctrlKey: false, metaKey: false, shiftKey: false, repeat: false,
+        isComposing: false, defaultPrevented: false, target,
+        composedPath: () => [target], getModifierState: () => false,
+        stopPropagation() { this.stopped = true; },
+        preventDefault() { this.defaultPrevented = true; },
+        ...extra
+    };
+    ui.listeners.keydown(event);
+    return event;
+}
+
+for (const [platform, modifier] of [['Win32', 'Alt+'], ['MacIntel', '⌥']]) {
+    await test(`ISSUE-114 ${platform} shows real shortcuts and keyboard review acts only on the visibly selected block`, () => {
+        const h = harness({filePath,fileName:'empty.m',originalContent:'a\nb\nc\n',currentContent:'A\nb\nC\n',reviewKind:'text'});
+        keyboardFixture(h, () => [1, 3]);
+        const ui = runInline(h.panel.getHtmlContent(), { platform });
+        const [first,last] = ui.elements.get('diff-container').children;
+        const button = (row, cls) => row.children.find(child => child.className === cls);
+        assert.ok(button(first,'btn-keep').innerHTML.includes(modifier + 'Y'));
+        assert.ok(button(first,'btn-revert').innerHTML.includes(modifier + 'N'));
+        assert.ok(button(first,'btn-next-change').title.includes(modifier + '↓'));
+        assert.ok(!button(first,'btn-keep').innerHTML.includes('⌘Y'));
+        pressReviewKey(ui, 'KeyY');
+        assert.equal(ui.sent.length, 0, 'no implicit approval without a selected block');
+        assert.equal(pressReviewKey(ui,'ArrowDown').defaultPrevented, true);
+        assert.equal(first.classList.contains('is-selected'), true);
+        assert.equal(first.focused, true);
+        assert.equal(ui.elements.get('review-selection').textContent, 'Change 1 of 2');
+        assert.equal(last.classList.contains('is-selected'), false);
+        pressReviewKey(ui,'ArrowUp');
+        assert.equal(first.classList.contains('is-selected'), true, 'do not wrap at the top');
+        pressReviewKey(ui,'ArrowDown');
+        assert.equal(last.classList.contains('is-selected'), true);
+        assert.equal(first.classList.contains('is-selected'), false);
+        pressReviewKey(ui,'ArrowDown');
+        assert.equal(last.classList.contains('is-selected'), true, 'do not wrap manual navigation');
+        for (const guard of [{ repeat:true }, { isComposing:true }, { ctrlKey:true },
+            { target:{tagName:'TEXTAREA'} }, { target:{tagName:'DIV',isContentEditable:true} },
+            { getModifierState:key=>key==='AltGraph' }]) {
+            pressReviewKey(ui,'KeyY',guard);
+        }
+        assert.equal(ui.sent.length, 0, 'inputs, IME, repeats and mixed modifiers do not review');
+        // macOS Option can produce a symbol: the physical KeyY remains the advertised key.
+        const accepted = pressReviewKey(ui,'KeyY',{key:platform==='MacIntel'?'¥':'y'});
+        assert.equal(accepted.defaultPrevented, true);
+        assert.equal(ui.sent.length, 1);
+        assert.equal(ui.sent[0].command,'keepBlock');
+        assert.equal(ui.sent[0].changeBlockId,'block-3');
+        assert.deepEqual(JSON.parse(JSON.stringify(ui.sent[0].reviewToken)),reviewToken);
+        pressReviewKey(ui,'KeyN');
+        assert.equal(ui.sent.length, 1,'in-flight review blocks any additional mutation');
+    });
+}
+
+await test('ISSUE-114 clicking a rendered deletion row selects the exact original-side block; edit text disables review keys', async () => {
+    const h = harness({filePath,fileName:'empty.m',originalContent:'a\nb\nc\n',currentContent:'A\nb\nC\n',reviewKind:'text'});
+    keyboardFixture(h,()=>[1,3]);h.vscode.workspace.isTrusted = true;
+    const ui = runInline(h.panel.getHtmlContent());
+    const container = ui.elements.get('diff-container');
+    const row = { dataset:{line:'3',lineType:'change-deletion'},hasAttribute:key=>key==='data-line' };
+    const contextRow = { dataset:{line:'2',lineType:'context'},hasAttribute:key=>key==='data-line' };
+    pressReviewKey(ui,'ArrowDown');
+    container.listeners.click({button:0,composedPath:()=>[contextRow],defaultPrevented:false});
+    assert.equal(ui.elements.get('review-selection').hidden,true,'context lines clear selection');
+    pressReviewKey(ui,'KeyY');
+    assert.equal(ui.sent.length,0,'no stale approval after clicking outside a changed line');
+    container.listeners.click({button:0,composedPath:()=>[row],defaultPrevented:false});
+    assert.equal(container.children[1].classList.contains('is-selected'), true);
+    pressReviewKey(ui,'KeyN');
+    assert.equal(ui.sent[0].command,'revertBlock');
+    assert.equal(ui.sent[0].changeBlockId,'block-3');
+    // Separate fresh UI: entering the current-text edit mode locks review.
+    const editing = runInline(h.panel.getHtmlContent());
+    pressReviewKey(editing,'ArrowDown');
+    editing.click('btn-edit-current');
+    assert.equal(editing.sent.at(-1).command,'beginEdit');
+    pressReviewKey(editing,'KeyY');
+    assert.equal(editing.sent.length,1,'review shortcut cannot turn an edit request into Keep');
+});
+
+for (const action of ['keepBlock','revertBlock']) for (const enabled of [false,true]) {
+    await test(`ISSUE-114 ${action} optional auto advance=${enabled} waits for the successful final review snapshot and reuses #115 rendering`, async () => {
+        const change={filePath,fileName:'empty.m',originalContent:'a\nb\nc\nd\ne\n',currentContent:'A\nb\nC\nd\nE\n',reviewKind:'text'};
+        const h=harness(change);
+        let lines=[1,3,5], token=reviewToken;
+        keyboardFixture(h,()=>lines);
+        h.tracker.getReviewToken=()=>token;
+        h.state.configuration.autoRevealNextChange=enabled;
+        const panel=h.open();
+        const ui=runInline(h.state.createdPanels[0].webview.html);
+        const rows=()=>ui.elements.get('diff-container').children;
+        const keep=action==='keepBlock';
+        pressReviewKey(ui,keep?'ArrowDown':'ArrowUp');
+        pressReviewKey(ui,keep?'KeyY':'KeyN');
+        assert.equal(ui.sent.at(-1).changeBlockId,keep?'block-1':'block-5');
+        const gate=deferred();h.state.gate=gate.promise;
+        const pending=panel.handleMessage(ui.sent.at(-1));
+        try{
+            if(keep){
+                change.originalContent='A\nb\nc\nd\ne\n';
+                token={...token,baselineRevision:'kept-first'};
+                lines=[3,5];
+            }else{
+                change.currentContent='A\nb\nC\nd\ne\n';
+                token={...token,currentRevision:'reverted-last'};
+                lines=[1,3];
+            }
+            h.state.trackListeners[0]({changedFiles:[filePath],removedFiles:[]});
+            ui.receive(h.messages.at(-1));
+            assert.equal(rows().some(row=>row.classList.contains('is-selected')),false,
+                'do not select a successor while the previous review is unconfirmed');
+        }finally{gate.resolve();await pending;}
+        for(const message of h.messages.slice(1))ui.receive(message);
+        assert.equal(ui.rendererCalls(),2,'auto advance is UI state only, not a second full render');
+        assert.equal(rows()[0].classList.contains('is-selected'),enabled);
+        assert.equal(rows()[1].classList.contains('is-selected'),false);
+        if(enabled){
+            assert.equal(rows()[0].focused,true);
+            pressReviewKey(ui,keep?'KeyN':'KeyY');
+            assert.equal(ui.sent.at(-1).changeBlockId,keep?'block-3':'block-1');
+            assert.equal(ui.sent.at(-1).command,keep?'revertBlock':'keepBlock');
+        }
+        panel.dispose();
+    });
+}
+ 
+for (const scenario of ['failed','blurred','disabled','switched','other-revision']) {
+    await test(`ISSUE-114 auto advance refuses ${scenario} review state`, () => {
+        const change={filePath,fileName:'empty.m',originalContent:'a\nb\nc\n',currentContent:'A\nb\nC\n',reviewKind:'text'};
+        const h=harness(change);
+        let lines=[1,3], token=reviewToken;
+        keyboardFixture(h,()=>lines);
+        h.tracker.getReviewToken=()=>token;
+        h.state.configuration.autoRevealNextChange=true;
+        const ui=runInline(h.panel.getHtmlContent());
+        pressReviewKey(ui,'ArrowDown');
+        pressReviewKey(ui,'KeyY');
+        const req=ui.sent.at(-1);
+        if(scenario==='blurred'){ui.listeners.blur();}
+        if(scenario==='disabled'){
+            ui.receive({command:'updateReviewPreferences',autoRevealNextChange:false});
+            h.state.configuration.autoRevealNextChange=false;
+        }
+        ui.receive({command:'actionAck',requestId:req.requestId,filePath,viewGeneration:0,ok:scenario!=='failed'});
+        lines=[3];change.originalContent='A\nb\nc\n';
+        token={...token,baselineRevision:'kept-first',...(scenario==='other-revision'?{currentRevision:'new-external-edit'}:{})};
+        h.panel.sendDataUpdate();
+        const final=h.messages.at(-1);
+        if(scenario==='switched'){final.viewGeneration=1;}
+        ui.receive(final);
+        const row=ui.elements.get('diff-container').children[0];
+        assert.equal(row.classList.contains('is-selected'),false);
+        assert.equal(row.focused,undefined);
+        assert.equal(ui.elements.get('review-selection').hidden,true);
+        pressReviewKey(ui,'KeyN');
+        assert.equal(ui.sent.length,1);
+    });
+}
+
 await test('SOURCE-PREFERENCE hides persisted source hints by default in tree and initial/incremental WebView',async()=>{
     const sourceNote='Historical optional source attribution';
     const h=harness({filePath,fileName:'empty.m',originalContent:'before',currentContent:'after',reviewKind:'text',sourceNote});
@@ -2539,14 +2711,25 @@ await test('CodeLens and tree carry captured review tokens for block/file/batch 
         assert.equal(item.command.arguments,undefined,'mixed root actions capture text/opaque/unknown state at invocation');
     }
 });
-await test('detached old annotation button sends its captured old review token',()=>{
-    const h=harness({filePath,fileName:'empty.m',originalContent:'before',currentContent:'after'});
+await test('detached old annotation cannot send a mutation; live control uses its own exact review token',()=>{
+    const change={filePath,fileName:'empty.m',originalContent:'before',currentContent:'after',reviewKind:'text'};
+    const h=harness(change);
+    let blockId='old-block';
+    h.tracker.getChangeBlocks=()=>[{blockId,blockIndex:0,startLine:1,endLine:1,type:'modified',
+        changes:[{lineNumber:1,originalLineNumber:1}]}];
     const ui=runInline(h.panel.getHtmlContent());
-    const wrapper=ui.rendererOptions[0].renderAnnotation({metadata:{blockId:'old-block',blockIndex:0}});
-    h.panel.sendDataUpdate();const next={...reviewToken,currentRevision:'new'};
-    ui.receive({...h.messages[0],reviewToken:next,newContents:'later'});
-    wrapper.children[1].listeners.click({stopPropagation(){}});
-    assert.equal(ui.sent[0].reviewToken.currentRevision,'current');assert.equal(ui.sent[0].changeBlockId,'old-block');
+    const rows=()=>ui.elements.get('diff-container').children;
+    const old=rows()[0];
+    const next={...reviewToken,currentRevision:'new'};
+    h.tracker.getReviewToken=()=>next;
+    change.currentContent='later';blockId='new-block';
+    h.panel.sendDataUpdate();
+    ui.receive(h.messages[0]);
+    old.children[1].listeners.click({stopPropagation(){}});
+    assert.equal(ui.sent.length,0,'an old control cannot review either old or new evidence');
+    rows()[0].children[1].listeners.click({stopPropagation(){}});
+    assert.equal(ui.sent[0].reviewToken.currentRevision,'new');
+    assert.equal(ui.sent[0].changeBlockId,'new-block');
 });
 const archiveRestoreCommand = 'diffTracker.restoreArchivedGitReview';
 function archivedReviewPreview(gitOverrides={}) {
