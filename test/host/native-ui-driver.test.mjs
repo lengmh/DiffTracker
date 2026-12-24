@@ -39,3 +39,43 @@ test('Quick Diff never clicks another provider or retries an uncertain press',as
     }),until),/Unknown press acknowledgement/);
     assert.equal(presses,1);
 });
+
+test('Webview keyboard driver sends trusted-input CDP chords once and refuses ambiguity', async () => {
+    // This is only a driver protocol fixture. Actual key routing and review
+    // effects are asserted in the Stable/1.80 extension Host checkpoint.
+    const { driveWebviewKeyboardReview } = await import('./webview-keyboard-driver.mjs');
+    const src='vscode-webview://fixture/index.html';
+    let count=3, selection=0, focused=false, unified=false, clicks=0;
+    const keys=[];
+    const cdp={send:async(method,params,sessionId)=>{
+        assert.equal(sessionId,undefined);
+        if(method==='Page.getFrameTree')return {frameTree:{frame:{url:src,id:'frame'}}};
+        if(method==='Page.createIsolatedWorld')return {executionContextId:123};
+        if(method==='Runtime.evaluate'){
+            if(params.expression.includes('function inspectWorkbenchFrame'))return {result:{value:{count:1,src,x:0,y:0}}};
+            if(params.expression.includes('function inspectReviewFrame'))return {result:{value:{
+                name:'native-webview-keys.txt',count,selected:selection?1:0,selection:selection?`Change ${selection} of ${count}`:'',
+                hasFocus:focused,busy:false,unified,filenamePoint:{x:10,y:10},unifiedPoint:{x:20,y:20},
+                noChanges:count===0
+            }}};
+            return {result:{value:true}};
+        }
+        if(method==='Input.dispatchMouseEvent'&&params.type==='mouseReleased'){focused=true;if(++clicks===2)unified=true;}
+        if(method==='Input.dispatchKeyEvent'&&params.type==='keyDown'){
+            assert.equal(params.modifiers,1);keys.push(params.key);
+            if(params.key==='ArrowDown')selection=Math.min(count,selection+1);
+            else if(params.key==='ArrowUp')selection=selection?Math.max(1,selection-1):count;
+            else if(selection){count--;selection=count?selection<=count?selection:1:0;}
+        }
+    }};
+    const result=await driveWebviewKeyboardReview(cdp,until,'native-webview-keys.txt');
+    assert.equal(result.completed,true);
+    assert.deepEqual(keys,['y','ArrowDown','ArrowDown','ArrowDown','ArrowDown','ArrowUp','y','n','n']);
+    assert.equal(clicks,2);
+    let input=0;
+    await assert.rejects(driveWebviewKeyboardReview({send:async(method)=>{
+        if(method.startsWith('Input.'))input++;
+        return {result:{value:{count:2}}};
+    }},until,'native-webview-keys.txt'),/Controlled renderer deadline/);
+    assert.equal(input,0);
+});

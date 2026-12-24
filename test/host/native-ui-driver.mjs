@@ -4,13 +4,14 @@
 // injected: the actions below use the rendered controls and real mouse/keyboard input.
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { driveWebviewKeyboardReview } from './webview-keyboard-driver.mjs';
 
 const PROVIDER = 'Code Diff Tracker Review';
 const ACTION = 'Open Native Review Snapshot';
 const TIMEOUT = 20_000;
 const OPERATIONS = new Set([
     'quick-diff-state', 'click-quick-diff', 'multi-diff-state', 'focus-multi-diff', 'pick-native-file',
-    'click-native-action', 'undo-in-editor'
+    'click-native-action', 'undo-in-editor', 'webview-keyboard-review'
 ]);
 const NATIVE_ACTIONS = new Set([
     'Keep Selected Whole Block', 'Revert Selected Whole Block', 'Keep Reviewed File', 'Revert Reviewed File'
@@ -327,7 +328,7 @@ async function connect(url, deadline) {
             { once: true });
     });
     return {
-        send(method, params = {}) {
+        send(method, params = {}, sessionId) {
             if (Date.now() >= deadline) { return Promise.reject(new Error('Native UI deadline exceeded')); }
             return new Promise((resolve, reject) => {
                 const id = ++nextId;
@@ -336,7 +337,7 @@ async function connect(url, deadline) {
                     reject(new Error(`CDP ${method} timed out`));
                 }, Math.max(1, Math.min(4_000, deadline - Date.now())));
                 pending.set(id, { resolve, reject, timer });
-                socket.send(JSON.stringify({ id, method, params }));
+                socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
             });
         },
         close() { failPending(new Error('CDP driver closed')); socket.close(); }
@@ -349,6 +350,9 @@ export async function runNativeUiDriver(portText, operation, argument) {
         throw new Error('A numeric loopback CDP port (1–65535) is required');
     }
     if (!OPERATIONS.has(operation)) { throw new Error(`Unknown native UI operation: ${operation}`); }
+    if (operation === 'webview-keyboard-review' && argument !== 'native-webview-keys.txt') {
+        throw new Error('Webview keyboard review requires its dedicated disposable fixture');
+    }
     if (operation === 'focus-multi-diff' && (!argument || /[/\\]/.test(argument))) {
         throw new Error('focus-multi-diff requires a unique fixture basename');
     }
@@ -414,6 +418,9 @@ export async function runNativeUiDriver(portText, operation, argument) {
             await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point,
                 button: 'left', buttons: 0, clickCount: 1 });
         };
+        if (operation === 'webview-keyboard-review') {
+            return await driveWebviewKeyboardReview(cdp, until, argument);
+        }
         if (operation === 'quick-diff-state' || operation === 'multi-diff-state') {
             return { operation, state: await inspect('state') };
         }

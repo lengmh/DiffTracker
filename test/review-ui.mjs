@@ -769,8 +769,13 @@ for (const [platform, modifier] of [['Win32', 'Alt+'], ['MacIntel', '⌥']]) {
             pressReviewKey(ui,'KeyY',guard);
         }
         assert.equal(ui.sent.length, 0, 'inputs, IME, repeats and mixed modifiers do not review');
-        // macOS Option can produce a symbol: the physical KeyY remains the advertised key.
-        const accepted = pressReviewKey(ui,'KeyY',{key:platform==='MacIntel'?'¥':'y'});
+        const unrelated = pressReviewKey(ui,'KeyY',{key:'z'});
+        assert.equal(unrelated.defaultPrevented,false,'the physical KeyY must not steal another logical shortcut');
+        assert.equal(ui.sent.length,0,'QWERTZ Alt+Z cannot approve a block');
+        // A logical Y may use physical KeyZ; macOS Option can instead produce
+        // a symbol, in which case the advertised QWERTY chord has its fallback.
+        const accepted = platform==='MacIntel' ? pressReviewKey(ui,'KeyY',{key:'¥'}) :
+            pressReviewKey(ui,'KeyZ',{key:'y'});
         assert.equal(accepted.defaultPrevented, true);
         assert.equal(ui.sent.length, 1);
         assert.equal(ui.sent[0].command,'keepBlock');
@@ -778,6 +783,12 @@ for (const [platform, modifier] of [['Win32', 'Alt+'], ['MacIntel', '⌥']]) {
         assert.deepEqual(JSON.parse(JSON.stringify(ui.sent[0].reviewToken)),reviewToken);
         pressReviewKey(ui,'KeyN');
         assert.equal(ui.sent.length, 1,'in-flight review blocks any additional mutation');
+        if(platform==='MacIntel'){
+            const mac=runInline(h.panel.getHtmlContent(),{platform});
+            pressReviewKey(mac,'ArrowDown');
+            pressReviewKey(mac,'KeyN',{key:'Dead'});
+            assert.equal(mac.sent[0].command,'revertBlock','Option+N dead key is handled in review only');
+        }
     });
 }
 

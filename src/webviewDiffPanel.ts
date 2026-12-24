@@ -1491,8 +1491,14 @@ export class WebviewDiffPanel {
             const path = event.composedPath?.() ?? [event.target];
             if (path.some(node => node && (['INPUT', 'TEXTAREA', 'SELECT'].includes(node.tagName) ||
                 node.isContentEditable || node.getAttribute?.('role') === 'textbox'))) { return; }
-            const key = ({ KeyY: 'y', KeyN: 'n', ArrowUp: 'arrowup', ArrowDown: 'arrowdown' })[event.code] ??
-                event.key?.toLowerCase();
+            // Use the logical key on Windows/Linux (e.g. QWERTZ Alt+Z
+            // must never become Keep merely because its physical code is KeyY).
+            // macOS Option+Y/N may produce a symbol or dead key instead.
+            let key = event.key?.toLowerCase();
+            if (shortcutModifier === '⌥') {
+                if (event.code === 'KeyY' && key === '¥') { key = 'y'; }
+                if (event.code === 'KeyN' && ['dead', '~', '˜'].includes(key)) { key = 'n'; }
+            }
             if (!['y', 'n', 'arrowup', 'arrowdown'].includes(key) || !currentRender?.order.length ||
                 !hasFileChange || reviewKind !== 'text' || largeFileReminder || unavailableReason) { return; }
             event.preventDefault();
