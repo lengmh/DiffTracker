@@ -1141,6 +1141,7 @@
     "test:host": "node test/host/run.mjs",
     "test:host-fixture": "node --test test/host-fixture-setup.mjs test/host/native-ui-driver.test.mjs test/host/workspace-trace.test.mjs",
     "test:performance": "node test/performance.mjs",
+    "test:scope-apply-performance": "node test/scope-apply-performance.mjs",
     "test:monitoring-scope": "node test/monitoring-scope.mjs",
     "test:stage2-probes": "node test/known-p0.mjs",
     "test:legacy-manual-policy": "node test/legacy-manual-policy.mjs",

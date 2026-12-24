@@ -49,6 +49,8 @@ export class WatchExcludePanel {
         this.panel.webview.html = this.getHtmlContent();
         this.disposables.push(this.scopeController.onDidChangeStatus(() => {
             if (!this.disposed) { void this.postStatus(); }
+        }),this.scopeController.onDidChangeProgress(snapshot => {
+            if (!this.disposed) { void this.postDisplayMessage({command:'scopeProgress',progress:snapshot}); }
         }));
     }
 
@@ -469,6 +471,7 @@ export class WatchExcludePanel {
             ignoredCacheDirectories: ignoredCacheDirectories(),
             requestVersion: this.scopeController.getRequestVersion(),
             operationOutcome: status.operationOutcome,
+            operationProgress: status.operationProgress,
             lifecycle: status.lifecycle,
             migration: status.migration,
             rawRequested: status.rawRequested,
@@ -572,6 +575,11 @@ pre{white-space:pre-wrap;word-break:break-word;background:var(--vscode-textCodeB
 <button id="review-conflict" class="secondary">${webviewText('Review Settings Conflict')}</button>
 </div>
 <p id="draft-state" role="status"></p>
+<div id="scope-progress" hidden style="padding: 8px 0;">
+  <strong id="scope-progress-phase" role="status"></strong>
+  <progress id="scope-progress-bar" aria-label="${webviewText('Scope operation progress')}" style="width:100%;height:8px;margin:6px 0;accent-color:var(--vscode-progressBar-background);" ></progress>
+  <div id="scope-progress-details" class="hint"></div>
+</div>
 <div class="actions">
 <button id="migrate" class="secondary">${webviewText('Migrate Legacy Watch Rules')}</button>
 <button id="complete-migration" class="secondary">${webviewText('Mark Manual Migration Complete')}</button>

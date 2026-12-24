@@ -135,7 +135,7 @@ Updating a thread requires local extension storage with atomic hard-link support
 
 ## Monitoring Scope and File Types
 
-Open **Settings → Tools → Manage Monitoring Scope**, or run **Code Diff Tracker: Manage Monitoring Scope**. The old **Edit Watch Ignores** command opens this same manager. It shows the requested scope, effective scope, pending changes, preparation errors and current observation coverage.
+Open **Settings → Tools → Manage Monitoring Scope**, or run **Code Diff Tracker: Manage Monitoring Scope**. The old **Edit Watch Ignores** command opens this same manager. It shows the requested scope, effective scope, pending changes, preparation errors and current observation coverage. During Apply or another scope operation, the manager shows the current phase, elapsed time and actual inspected/captured counts when available. The indicator is indeterminate while work is being discovered or waiting on I/O; it does not unlock the transaction. The Status diagnostics also retain the most recent operation’s phase timings for performance troubleshooting.
 
 **Status** updates as recovery, baseline transactions, baseline scans and settings writes start or finish. It reports the actual blocking reason and available next step; interrupted durable baseline preparation requires **Reload Window**, not forcing a transaction lock clear. Unsaved scope drafts remain preserved during status updates.
 

@@ -22,6 +22,7 @@ import {
     validateAndCanonicalizeScope
 } from '../out/monitoringScope.js';
 import { detectLocalPathCaseSensitivity } from '../out/utils/pathIdentity.js';
+import {ScopeOperationProgress,notifyScopeProgress} from '../out/utils/scopeOperationProgress.js';
 
 const roots = [
     { name: 'backend', uri: 'file:///workspace/backend', caseSensitive: true },
@@ -708,4 +709,36 @@ for(const pattern of patterns.filter(p=>p!=='/'))for(const rel of paths)for(cons
 fs.rmSync(root,{recursive:true,force:true});
 assert.deepEqual(failed, [], 'filesystem-aware matching must preserve ordinary gitignore glob semantics');
 console.log(`PR11 checked ${checked} exclusion decisions against the installed ignore engine`);
+}
+
+
+// Scope progress is observational, throttled and bound to one operation.
+{
+    let time=1000,events=[];
+    const tracker=new ScopeOperationProgress(value=>events.push(value),()=>time);
+    const first=tracker.begin();
+    assert.ok(first);assert.equal(tracker.begin(),undefined);
+    assert.equal(events[0].active.phase,'validating');
+    time+=20;first.report({phase:'preparing-rules'});
+    assert.equal(events.at(-1).active.phase,'preparing-rules');
+    time+=250;first.report({phase:'preflight',inspected:1});
+    const emitted=events.length;
+    for(let n=2;n<=120;n++){time++;first.report({phase:'preflight',inspected:n});}
+    assert.equal(events.length,emitted,'streaming counts do not emit once per entry');
+    assert.equal(tracker.snapshot().active.inspected,120,'status snapshot sees latest true count');
+    assert.ok(tracker.snapshot().version>events.at(-1).version,'snapshots order even throttled updates');
+    time+=30;first.report({phase:'persisting'});
+    first.finish('applied');
+    assert.equal(events.at(-1).active,undefined);
+    assert.equal(events.at(-1).last.status,'applied');
+    assert.deepEqual(events.at(-1).last.stages.map(x=>x.phase),['validating','preparing-rules','preflight','persisting']);
+    const second=tracker.begin(),version=tracker.snapshot().version;
+    first.report({phase:'rolling-back'});first.finish('failed');
+    assert.equal(tracker.snapshot().version,version,'late messages cannot replace another operation');
+    second.finish('cancelled');
+    assert.equal(tracker.snapshot().last.status,'cancelled');
+    assert.doesNotThrow(()=>notifyScopeProgress(()=>{throw Error('observer closed')},{phase:'committing'}));
+    const throwing=new ScopeOperationProgress(()=>{throw Error('closed observer');});
+    assert.doesNotThrow(()=>{const operation=throwing.begin();operation.report({phase:'persisting'});operation.finish('failed');});
+    console.log('ISSUE-118 progress leases, timing, throttled counts and observer isolation');
 }

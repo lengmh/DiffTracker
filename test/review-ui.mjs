@@ -1341,6 +1341,7 @@ await test('coverage exclude quick action stages an exact root-local request wit
     let saveCount=0,reconcileCount=0;
     Object.assign(controller,{
         _onDidChangeStatus:new h.vscode.EventEmitter(),
+        progress:new (h.load('utils/scopeOperationProgress.ts').ScopeOperationProgress)(()=>{}),
         tracker:h.tracker,
         scopeSettingsWriteQueue:Promise.resolve(),
         pendingScopeSettingsWrites:0,
@@ -1504,6 +1505,35 @@ await test('suffix exclusion controls preserve scoped and arbitrary rules and ap
     assert.deepEqual(restored.elements.get('suffix-custom').children.map(option=>option.textContent),['.tar.gz']);
     restored.click('suffix-remove');
     assert.deepEqual(JSON.parse(restored.elements.get('excludes').value),draft.slice(0,-1));
+});
+
+await test('ISSUE-118 scope progress displays actual phase and count without unlocking, stale progress cannot replace it',()=>{
+    const ui=scopeEditorScriptHarness();
+    ui.receive({command:'scopeStatus',requestVersion:'base',rawRequested:{mode:'rules',includes:[],excludes:[]}});
+    ui.click('apply');
+    const action=ui.sent.at(-1);
+    assert.equal(action.command,'apply');
+    ui.receive({command:'scopeProgress',progress:{version:2,active:{id:1,phase:'preparing-rules',elapsedMs:62000,phaseElapsedMs:60000}}});
+    assert.equal(ui.elements.get('scope-progress').hidden,false);
+    assert.equal(ui.elements.get('scope-progress-phase').textContent,'Preparing monitoring rules and ignore policy');
+    assert.match(ui.elements.get('scope-progress-details').textContent,/1:02/);
+    assert.equal(ui.elements.get('apply').disabled,true);
+    ui.receive({command:'scopeProgress',progress:{version:4,active:{id:1,phase:'capturing-baselines',inspected:50,captured:3,elapsedMs:65000,phaseElapsedMs:1000}}});
+    assert.match(ui.elements.get('scope-progress-details').textContent,/Inspected 50.*Captured baselines 3/);
+    ui.receive({command:'scopeProgress',progress:{version:3,active:{id:1,phase:'waiting-confirmation',elapsedMs:0,phaseElapsedMs:0}}});
+    assert.equal(ui.elements.get('scope-progress-phase').textContent,'Scanning and capturing newly included baselines');
+    ui.receive({command:'scopeProgress',progress:{version:5,last:{id:1,status:'applied',elapsedMs:68000,stages:[]}}});
+    assert.equal(ui.elements.get('scope-progress-bar').hidden,true);
+    assert.equal(ui.elements.get('apply').disabled,true,'progress finishing is not an operation receipt');
+    ui.receive({command:'scopeOperation',actionId:action.actionId,outcome:{status:'applied'}});
+    assert.equal(ui.elements.get('apply').disabled,false);
+    assert.match(ui.elements.get('scope-progress-details').textContent,/1:08/);
+    // A reopened manager uses the active authoritative status snapshot.
+    const restored=scopeEditorScriptHarness();
+    restored.receive({command:'scopeStatus',requestVersion:'saved',rawRequested:{mode:'rules'},lifecycle:{scopeActionPending:true},
+        operationProgress:{version:9,active:{id:2,phase:'persisting',elapsedMs:4000,phaseElapsedMs:2000}}});
+    assert.equal(restored.elements.get('scope-progress-phase').textContent,'Preparing durable review state');
+    assert.equal(restored.elements.get('apply').disabled,true);
 });
 
 await test('invalid suffix and raw excludes cannot replace a monitoring scope draft', () => {

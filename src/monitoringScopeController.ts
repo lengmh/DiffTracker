@@ -1,3 +1,4 @@
+import { ScopeOperationProgress, ScopeProgressReporter, ScopeProgressSnapshot } from './utils/scopeOperationProgress';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -51,6 +52,7 @@ interface LegacySourceSnapshot {
 
 export interface MonitoringScopeStatus {
     operationOutcome?: MonitoringScopeActionOutcome;
+    operationProgress: ScopeProgressSnapshot;
     lifecycle: MonitoringLifecycleStatus & {settingsWritePending:boolean;scopeActionPending:boolean;controllerDisposed:boolean};
     migration: {stage:'configured'|'legacy-compatible'|'legacy-rule-review-required'|'legacy-reviewed-awaiting-apply'|'legacy-awaiting-apply';reason:string};
     requested: ScopeValidationResult;
@@ -108,6 +110,9 @@ export class MonitoringScopeController implements vscode.Disposable {
     private lastOperationOutcome?: MonitoringScopeActionOutcome;
     private readonly _onDidChangeStatus = new vscode.EventEmitter<void>();
     public readonly onDidChangeStatus = this._onDidChangeStatus.event;
+    private readonly _onDidChangeProgress = new vscode.EventEmitter<ScopeProgressSnapshot>();
+    public readonly onDidChangeProgress = this._onDidChangeProgress.event;
+    private readonly progress = new ScopeOperationProgress(snapshot => this._onDidChangeProgress.fire(snapshot));
 
     private operationSequence=0;
 
@@ -128,23 +133,27 @@ export class MonitoringScopeController implements vscode.Disposable {
     }
 
     private async recordScopeOperation<T>(
-        operation:()=>Promise<T>, present:(result:T)=>MonitoringScopeActionOutcome
+        operation:(report:ScopeProgressReporter)=>Promise<T>, present:(result:T)=>MonitoringScopeActionOutcome
     ):Promise<T> {
         const sequence=++this.operationSequence;
+        const progress = this.progress.begin();
         try {
-            const pending=operation();
+            const pending=operation(progress?.report ?? (()=>undefined));
             this._onDidChangeStatus.fire();
             const result=await pending;
             // The latest user initiation owns diagnostics. A late completion
             // or a closed panel cannot overwrite a newer operation's result.
+            const outcome=present(result);
             if(sequence===this.operationSequence){
-                this.lastOperationOutcome=JSON.parse(JSON.stringify(present(result))) as MonitoringScopeActionOutcome;
+                this.lastOperationOutcome=JSON.parse(JSON.stringify(outcome)) as MonitoringScopeActionOutcome;
             }
+            progress?.finish(outcome.status);
             return result;
         } catch(error) {
             if(sequence===this.operationSequence){
                 this.lastOperationOutcome={status:'failed',reason:`Scope operation did not complete: ${String(error)} Check requested and effective state in Status.`};
             }
+            progress?.finish('failed');
             throw error;
         } finally { this._onDidChangeStatus.fire(); }
     }
@@ -207,14 +216,16 @@ export class MonitoringScopeController implements vscode.Disposable {
         this.unsettledScopeSetting?.();
         for (const disposable of this.disposables.splice(0)) { disposable.dispose(); }
         this._onDidChangeStatus.dispose();
+        this.progress.clear();
+        this._onDidChangeProgress.dispose();
     }
 
     public recheckObservationCoverage(): Promise<ObservationCoverageRecheckResult> {
-        return this.recordScopeOperation(()=>this.recheckObservationCoverageNow(),result=>result);
+        return this.recordScopeOperation(report=>{report({phase:'checking-coverage'});return this.recheckObservationCoverageNow();},result=>result);
     }
 
     public rebuildObservationCoverage(): Promise<ObservationCoverageRecheckResult> {
-        return this.recordScopeOperation(()=>this.rebuildObservationCoverageNow(),result=>result);
+        return this.recordScopeOperation(report=>{report({phase:'checking-coverage'});return this.rebuildObservationCoverageNow();},result=>result);
     }
 
     private recheckObservationCoverageNow(): Promise<ObservationCoverageRecheckResult> {
@@ -447,6 +458,7 @@ export class MonitoringScopeController implements vscode.Disposable {
                         : {stage:'legacy-compatible',reason:'Legacy compatibility mode is valid and has no rules requiring migration. Recording may continue in this mode. Save and Apply a Workspace scope only when you want to adopt configured monitoring.'};
         return {
             operationOutcome: this.lastOperationOutcome,
+            operationProgress: this.progress.snapshot(),
             lifecycle:{...this.tracker.getMonitoringLifecycleStatus(),settingsWritePending:this.pendingScopeSettingsWrites>0 || this.unsettledScopeSetting!==undefined,
                 scopeActionPending:this.scopeActionInProgress,controllerDisposed:this.disposed},
             migration,
@@ -612,11 +624,11 @@ export class MonitoringScopeController implements vscode.Disposable {
      */
     public requestExcludeCoverageSubtree(targetPath: string): Promise<{ status: 'saved' | 'alreadyExcluded' | 'blocked'; reason?: string }> {
         // Merge only after all earlier scope-setting writes have finished.
-        return this.recordScopeOperation(()=>this.enqueueScopeSettingsWrite(()=>this.saveCoverageSubtreeExclusion(targetPath)),result=>result);
+        return this.recordScopeOperation(report=>this.enqueueScopeSettingsWrite(()=>{report({phase:'saving-settings'});return this.saveCoverageSubtreeExclusion(targetPath);}),result=>result);
     }
 
     public requestExcludeResource(targetPath: string, directory: boolean): Promise<{ status: 'saved' | 'alreadyExcluded' | 'blocked'; reason?: string }> {
-        return this.recordScopeOperation(()=>this.enqueueScopeSettingsWrite(()=>this.saveCoverageSubtreeExclusion(targetPath,false,directory)),result=>result);
+        return this.recordScopeOperation(report=>this.enqueueScopeSettingsWrite(()=>{report({phase:'saving-settings'});return this.saveCoverageSubtreeExclusion(targetPath,false,directory);}),result=>result);
     }
 
     public excludeCoverageSubtree(
@@ -632,7 +644,7 @@ export class MonitoringScopeController implements vscode.Disposable {
         requireCoverage=false,stillCurrent:()=>boolean=()=>true,
         describeDraft?:(proposal:QuickExclusionProposal)=>string|undefined
     ):Promise<MonitoringScopeApplyOutcome|{status:'cancelled'|'alreadyExcluded'|'blocked';reason?:string}> {
-        return this.recordScopeOperation(()=>this.excludeResourceNow(targetPath,directory,confirm,requireCoverage,stillCurrent,describeDraft),result=>result);
+        return this.recordScopeOperation(report=>this.excludeResourceNow(targetPath,directory,confirm,requireCoverage,stillCurrent,describeDraft,report),result=>result);
     }
 
     private async excludeResourceNow(
@@ -641,7 +653,8 @@ export class MonitoringScopeController implements vscode.Disposable {
         confirm: (affectedReviewPaths: readonly string[], draftConflict?: string) => Promise<boolean>,
         requireCoverage = false,
         stillCurrent: () => boolean = () => true,
-        describeDraft?: (proposal: QuickExclusionProposal) => string | undefined
+        describeDraft: ((proposal: QuickExclusionProposal) => string | undefined) | undefined,
+        report: ScopeProgressReporter
     ): Promise<MonitoringScopeApplyOutcome | { status: 'cancelled' | 'alreadyExcluded' | 'blocked'; reason?: string }> {
         const conflict = (reason: string): MonitoringScopeApplyOutcome => ({ status: 'conflict', reason });
         if (this.hasActiveScopeAction() || !stillCurrent()) {
@@ -665,7 +678,11 @@ export class MonitoringScopeController implements vscode.Disposable {
         const previousExcludes = rawExcludes === undefined ? undefined : JSON.parse(JSON.stringify(rawExcludes));
         this.scopeActionInProgress = true;
         try {
-            if ((affectedReviewPaths.length > 0 || draftConflict) && !await confirm(affectedReviewPaths, draftConflict)) { return { status: 'cancelled' }; }
+            if (affectedReviewPaths.length > 0 || draftConflict) {
+                report({phase:'waiting-confirmation'});
+                if (!await confirm(affectedReviewPaths, draftConflict)) { return {status:'cancelled'}; }
+            }
+            report({phase:'saving-settings'});
             return await this.enqueueScopeSettingsWrite(async () => {
                 const latest = this.getStatus();
                 const fresh = this.prepareResourceExclusion(targetPath, requireCoverage, directory, true);
@@ -697,7 +714,7 @@ export class MonitoringScopeController implements vscode.Disposable {
                             expectedAffectedReviewRevision: approvedReviewRevision,
                             requestGuard:stillCurrent,
                             scopeOperation:observationBefore
-                        });
+                        }, report);
                     }
                 } catch (error) {
                     outcome = { status: 'failed', reason: `Quick exclusion failed: ${error instanceof Error ? error.message : String(error)}` };
@@ -714,6 +731,7 @@ export class MonitoringScopeController implements vscode.Disposable {
                         const effective = this.tracker.getEffectiveMonitoringScope();
                         if (!settingsOwnershipLost && outcome.status !== 'applied' && effective.scopeRevision === initial.effective.scopeRevision &&
                             this.getRequestedScope().scope?.scopeRevision === scope.scopeRevision) {
+                            report({phase:'rolling-back'});
                             const before=this.scopeSettings();
                             await this.updateOwnedScopeSetting(vscode.workspace.getConfiguration('diffTracker'),
                                 'watchExclude',previousExcludes,before,{...before,watchExclude:previousExcludes});
@@ -728,7 +746,7 @@ export class MonitoringScopeController implements vscode.Disposable {
                         this.reconcileRequestedScope();
                     }
                 }
-                return outcome.status === 'applied' ? this.finalizeScopeOperation({...outcome,settingsStatus:'saved',scopeCommitted:true},initial.effective,initial.requested.scope,false,observationBefore) : outcome;
+                return outcome.status === 'applied' ? this.finalizeScopeOperation({...outcome,settingsStatus:'saved',scopeCommitted:true},initial.effective,initial.requested.scope,false,observationBefore,report) : outcome;
             });
         } finally {
             if (observationBefore) { observationBefore.activity.active = false; }
@@ -866,7 +884,8 @@ export class MonitoringScopeController implements vscode.Disposable {
             expectedRequestVersion?: string;
         }
     ): Promise<ScopeValidationResult> {
-        return this.recordScopeOperation(()=>this.enqueueScopeSettingsWrite(async () => {
+        return this.recordScopeOperation(report=>this.enqueueScopeSettingsWrite(async () => {
+            report({phase:'saving-settings'});
             try { return await this.saveRequestedScopeNow(request,options); }
             catch (error) {
                 if (!(error instanceof ScopeSettingsOwnershipConflict)) { throw error; }
@@ -887,14 +906,15 @@ export class MonitoringScopeController implements vscode.Disposable {
         request:MonitoringScopeRequest,confirm:(proposal:MonitoringScopeConfirmation)=>Promise<boolean>,
         expectedRequestVersion=this.getRequestVersion(),proposalStillCurrent:()=>boolean=()=>true
     ):Promise<MonitoringScopeApplyOutcome> {
-        return this.recordScopeOperation(()=>this.saveAndApplyScopeNow(request,confirm,expectedRequestVersion,proposalStillCurrent),result=>result);
+        return this.recordScopeOperation(report=>this.saveAndApplyScopeNow(request,confirm,expectedRequestVersion,proposalStillCurrent,report),result=>result);
     }
 
     private async saveAndApplyScopeNow(
         request: MonitoringScopeRequest,
         confirm: (proposal: MonitoringScopeConfirmation) => Promise<boolean>,
-        expectedRequestVersion = this.getRequestVersion(),
-        proposalStillCurrent: () => boolean = () => true
+        expectedRequestVersion: string,
+        proposalStillCurrent: () => boolean,
+        report: ScopeProgressReporter
     ): Promise<MonitoringScopeApplyOutcome> {
         const conflict = (reason: string): MonitoringScopeApplyOutcome => ({status:'conflict',reason,
             settingsStatus:'unchanged',scopeCommitted:false,coverageStatus:'notRun'});
@@ -935,10 +955,13 @@ export class MonitoringScopeController implements vscode.Disposable {
         const reviewCurrent = () => this.tracker.getExplicitlyExcludedReviewRevision(scope) === affectedReviewRevision;
         this.scopeActionInProgress = true;
         try {
-            if ((expansionReasons.length > 0 || affectedReviewPaths.length > 0) &&
-                !await confirm({scopeRevision:scope.scopeRevision,expansionReasons:[...expansionReasons],affectedReviewPaths:[...affectedReviewPaths]})) {
-                return {status:'cancelled',settingsStatus:'unchanged',scopeCommitted:false,coverageStatus:'notRun'};
+            if (expansionReasons.length > 0 || affectedReviewPaths.length > 0) {
+                report({phase:'waiting-confirmation'});
+                if (!await confirm({scopeRevision:scope.scopeRevision,expansionReasons:[...expansionReasons],affectedReviewPaths:[...affectedReviewPaths]})) {
+                    return {status:'cancelled',settingsStatus:'unchanged',scopeCommitted:false,coverageStatus:'notRun'};
+                }
             }
+            report({phase:'saving-settings'});
             return await this.enqueueScopeSettingsWrite(async () => {
                 const blocker = this.tracker.getMonitoringLifecycleStatus().blocker;
                 if (blocker) { return conflict(blocker.reason); }
@@ -974,7 +997,7 @@ export class MonitoringScopeController implements vscode.Disposable {
                     outcome = await this.performPendingScopeApply({grantConsent:true,
                         discardExplicitlyExcludedReviews:affectedReviewPaths.length > 0,
                         expectedScopeRevision:scope.scopeRevision,expectedAffectedReviewRevision:affectedReviewRevision,
-                        requestGuard:()=>current() && proposalStillCurrent(),scopeOperation:observationBefore});
+                        requestGuard:()=>current() && proposalStillCurrent(),scopeOperation:observationBefore},report);
                     if (outcome.status === 'applied') {
                         outcome = {...outcome,scopeCommitted:true,settingsStatus:'saved'};
                     }
@@ -986,6 +1009,7 @@ export class MonitoringScopeController implements vscode.Disposable {
                     // A committed scope owns its settings even if later verification fails.
                     // Compensate only the exact uncommitted request still owned here.
                     if (outcome.status !== 'applied' && attempted) {
+                        report({phase:'rolling-back'});
                         try {
                             if (observationBefore && this.tracker.ownedScopeSettingsAreCurrent(observationBefore)===false) {
                                 settingsOwnershipLost=true;
@@ -1011,7 +1035,7 @@ export class MonitoringScopeController implements vscode.Disposable {
                     this.confirmedSettings = undefined;
                     this.reconcileRequestedScope();
                 }
-                return outcome.status === 'applied' ? this.finalizeScopeOperation(outcome,effective,requestedBefore,false,observationBefore) : outcome;
+                return outcome.status === 'applied' ? this.finalizeScopeOperation(outcome,effective,requestedBefore,false,observationBefore,report) : outcome;
             });
         } finally {
             if (observationBefore) { observationBefore.activity.active = false; }
@@ -1114,21 +1138,21 @@ export class MonitoringScopeController implements vscode.Disposable {
         grantConsent?:boolean;discardExplicitlyExcludedReviews?:boolean;
         expectedScopeRevision?:string;expectedAffectedReviewRevision?:string;
     }):Promise<MonitoringScopeApplyOutcome> {
-        return this.recordScopeOperation(()=>this.applyPendingScopeNow(options),result=>result);
+        return this.recordScopeOperation(report=>this.applyPendingScopeNow(options,report),result=>result);
     }
 
-    private async applyPendingScopeNow(options?: {
+    private async applyPendingScopeNow(options: {
         grantConsent?: boolean;
         discardExplicitlyExcludedReviews?: boolean;
         expectedScopeRevision?: string;
         expectedAffectedReviewRevision?: string;
-    }): Promise<MonitoringScopeApplyOutcome> {
+    } | undefined, report: ScopeProgressReporter): Promise<MonitoringScopeApplyOutcome> {
         const lifecycleBlocker = this.tracker.getMonitoringLifecycleStatus().blocker;
         if (lifecycleBlocker) { return {status:'conflict',reason:lifecycleBlocker.reason,settingsStatus:'unchanged',scopeCommitted:false,coverageStatus:'notRun'}; }
         if (this.hasActiveScopeAction()) {
             return { status: 'conflict', reason: this.getScopeSettingsWriteBlocker() ?? 'A monitoring-scope action is awaiting confirmation or being applied; finish it before applying another scope.' };
         }
-        return this.performPendingScopeApply(options);
+        return this.performPendingScopeApply(options,report);
     }
 
     private async performPendingScopeApply(options?: {
@@ -1138,7 +1162,7 @@ export class MonitoringScopeController implements vscode.Disposable {
         expectedAffectedReviewRevision?: string;
         requestGuard?: () => boolean;
         scopeOperation?: ScopeOperationObservation;
-    }): Promise<MonitoringScopeApplyOutcome> {
+    }, report?: ScopeProgressReporter): Promise<MonitoringScopeApplyOutcome> {
         const status = this.getStatus();
         const scope = status.requested.scope;
         if (options?.requestGuard && !options.requestGuard()) {
@@ -1212,7 +1236,8 @@ export class MonitoringScopeController implements vscode.Disposable {
             options?.discardExplicitlyExcludedReviews === true,
             requestStillCurrent,
             options?.expectedAffectedReviewRevision,
-            options?.scopeOperation
+            options?.scopeOperation,
+            report
         );
         if (applied.status === 'applied') {
             let reason: string | undefined;
@@ -1226,7 +1251,7 @@ export class MonitoringScopeController implements vscode.Disposable {
     }
 
     public migrateLegacyWatchRules(): Promise<{ status: 'migrated' | 'manual' | 'conflict'; reason?: string; manual?: string[] }> {
-        return this.recordScopeOperation(()=>this.enqueueScopeSettingsWrite(()=>this.migrateLegacyWatchRulesNow()),result=>result);
+        return this.recordScopeOperation(report=>this.enqueueScopeSettingsWrite(()=>{report({phase:'saving-settings'});return this.migrateLegacyWatchRulesNow();}),result=>result);
     }
 
     private async migrateLegacyWatchRulesNow(): Promise<{ status: 'migrated' | 'manual' | 'conflict'; reason?: string; manual?: string[] }> {
@@ -1297,8 +1322,9 @@ export class MonitoringScopeController implements vscode.Disposable {
         expectedRequestVersion = this.getRequestVersion(),
         stillCurrent: () => boolean = () => true
     ): Promise<{ status: 'completed' | 'invalid' | 'conflict'; reason?: string }> {
-        return this.recordScopeOperation(()=>this.enqueueScopeSettingsWrite(()=>
-            this.completeLegacyMigrationUsingCurrentScopeNow(reviewedTarget,expectedRequestVersion,stillCurrent)),result=>result);
+        return this.recordScopeOperation(report=>this.enqueueScopeSettingsWrite(()=>{
+            report({phase:'saving-settings'});
+            return this.completeLegacyMigrationUsingCurrentScopeNow(reviewedTarget,expectedRequestVersion,stillCurrent);}),result=>result);
     }
 
     private async completeLegacyMigrationUsingCurrentScopeNow(
@@ -1379,7 +1405,8 @@ export class MonitoringScopeController implements vscode.Disposable {
 
     private async finalizeScopeOperation(
         outcome: MonitoringScopeApplyOutcome, previous: EffectiveMonitoringScope,
-        requested?: CanonicalMonitoringScope, restoring = false, observationBefore?: ScopeOperationObservation
+        requested?: CanonicalMonitoringScope, restoring = false, observationBefore?: ScopeOperationObservation,
+        report?: ScopeProgressReporter
     ): Promise<MonitoringScopeApplyOutcome> {
         const completed = outcome.status === 'applied' ? 'Monitoring scope applied' : 'Configuration restored';
         if (!this.tracker.getIsRecording()) {
@@ -1401,6 +1428,7 @@ export class MonitoringScopeController implements vscode.Disposable {
                 reason:others.length?`${completed}. Related observation work is complete; other coverage problems remain at ${others.slice(0,5).map(([target])=>target).join(', ')}. ${outcome.reason??''}`:outcome.reason};
         };
         if (targets.length === 0) { return complete(); }
+        report?.({phase:'checking-coverage'});
         let result: ObservationCoverageRecheckResult;
         try {
             if (!await this.tracker.retainScopeOperationRecovery(targets, outcome.scopeRevision!)) {
@@ -1423,16 +1451,16 @@ export class MonitoringScopeController implements vscode.Disposable {
     }
 
     public restoreEffectiveScopeConfiguration(options?: {expectedRequestVersion:string;expectedScopeRevision?:string}): Promise<MonitoringScopeApplyOutcome> {
-        return this.recordScopeOperation(()=>this.restoreEffectiveScopeConfigurationRequest(options),result=>result);
+        return this.recordScopeOperation(report=>this.restoreEffectiveScopeConfigurationRequest(options,report),result=>result);
     }
 
-    private restoreEffectiveScopeConfigurationRequest(options?: {expectedRequestVersion:string;expectedScopeRevision?:string}): Promise<MonitoringScopeApplyOutcome> {
+    private restoreEffectiveScopeConfigurationRequest(options: {expectedRequestVersion:string;expectedScopeRevision?:string} | undefined,report:ScopeProgressReporter): Promise<MonitoringScopeApplyOutcome> {
         const blocker=this.getScopeSettingsWriteBlocker();
         if (blocker) { return Promise.resolve({status:'conflict',reason:blocker,settingsStatus:'unchanged',scopeCommitted:false,coverageStatus:'notRun'}); }
-        return this.enqueueScopeSettingsWrite(() => this.restoreEffectiveScopeConfigurationNow(options));
+        return this.enqueueScopeSettingsWrite(() => {report({phase:'saving-settings'});return this.restoreEffectiveScopeConfigurationNow(options,report);});
     }
 
-    private async restoreEffectiveScopeConfigurationNow(options?: {expectedRequestVersion:string;expectedScopeRevision?:string}): Promise<MonitoringScopeApplyOutcome> {
+    private async restoreEffectiveScopeConfigurationNow(options: {expectedRequestVersion:string;expectedScopeRevision?:string} | undefined,report:ScopeProgressReporter): Promise<MonitoringScopeApplyOutcome> {
         const config = vscode.workspace.getConfiguration('diffTracker');
         const effective = this.tracker.getEffectiveMonitoringScope();
         const requestedBefore=this.getRequestedScope().scope;
@@ -1465,7 +1493,7 @@ export class MonitoringScopeController implements vscode.Disposable {
             this.reconcileRequestedScope();
             const observationBefore = this.tracker.captureScopeOperationObservation();
             return this.finalizeScopeOperation({status:'restored',settingsStatus:'restored',scopeCommitted:true,
-                scopeRevision:effective.scopeRevision},effective,requestedBefore,true,observationBefore);
+                scopeRevision:effective.scopeRevision},effective,requestedBefore,true,observationBefore,report);
         } catch (error) {
             this.reconcileRequestedScope();
             const changed = error instanceof ScopeSettingsOwnershipConflict || this.settingsFingerprint() !== before;

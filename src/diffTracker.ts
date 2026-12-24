@@ -1,3 +1,4 @@
+import { notifyScopeProgress, ScopeProgressReporter } from './utils/scopeOperationProgress';
 import { localizeReason } from './l10n';
 import * as vscode from 'vscode';
 import { displayFileName } from './utils/displayPath';
@@ -333,6 +334,9 @@ interface ImportedDirectoryRollbackState {
 interface BaselineTransaction {
     epoch: number;
     valid?: () => boolean;
+    // Scope preparation can reuse the checked affected-review set until its
+    // review version changes. Durable barriers always use valid above.
+    preparationValid?: () => boolean;
     // Authoritative identity check only at the synchronous durable commit barrier.
     commitValid?: () => boolean;
     observedEvents?: Map<string, StartupEvent>;
@@ -6123,10 +6127,12 @@ export class DiffTracker {
         identityBudget?: PathIdentityWorkBudget
     ): string[] {
         const results: string[] = [];
+        if (scope.excludes.length === 0) { return results; }
         for (const filePath of this.trackedChanges.keys()) {
             const uri = vscode.Uri.file(filePath);
             const folder = vscode.workspace.getWorkspaceFolder(uri);
-            if (!folder || folder.uri.scheme !== 'file') { continue; }
+            if (!folder || folder.uri.scheme !== 'file' ||
+                !scope.excludes.some(rule=>rule.scope==='all'||rule.folder===folder.name)) { continue; }
             const relPath = this.toPosixPath(path.relative(folder.uri.fsPath, filePath));
             const decision = evaluateConfiguredScope(
                 scope,
@@ -6160,7 +6166,8 @@ export class DiffTracker {
     public async preflightConfiguredMonitoringScope(
         scope: CanonicalMonitoringScope,
         requestStillCurrent: () => boolean = () => true,
-        identityEvidence?: PathIdentityWorkBudget
+        identityEvidence?: PathIdentityWorkBudget,
+        reportProgress?: ScopeProgressReporter
     ): Promise<MonitoringScopePreflightResult> {
         const result: MonitoringScopePreflightResult = {
             status: 'ready',
@@ -6198,6 +6205,7 @@ export class DiffTracker {
         // refresh in flight immediately before Apply starts. Drain only work that
         // already existed before taking the preflight version snapshot; a refresh
         // that begins after this barrier still invalidates candidate preparation.
+        notifyScopeProgress(reportProgress,{phase:'waiting-policy'});
         let pendingRefresh = this.ignoreRefreshPromise;
         while (true) {
             try { await pendingRefresh; } catch { /* Candidate preflight rebuilds its own matcher below. */ }
@@ -6215,6 +6223,7 @@ export class DiffTracker {
             return conflict('Requested scope roots changed while waiting for ignore-policy refresh.');
         }
 
+        notifyScopeProgress(reportProgress,{phase:'preflight',inspected:0});
         const epoch = this.sessionEpoch;
         const ignorePolicyRevision = this.ignorePolicyRevision;
         const contextStillCurrent = (): boolean =>
@@ -6360,6 +6369,7 @@ export class DiffTracker {
                     }
                     this.consumeIgnoreDiscoveryEntry(ignoreBudget, child);
                     result.inspectedEntries = this.maxScopePreflightEntries - ignoreBudget.remainingEntries;
+                    notifyScopeProgress(reportProgress,{phase:'preflight',inspected:result.inspectedEntries});
                     directoryEntries++;
                     const entryKind = this.classifyDirectoryEntry(directory, entry);
                     if (entryKind === 'missing' || entryKind === 'other') { continue; }
@@ -6479,7 +6489,8 @@ export class DiffTracker {
             traversal: PathIdentityWorkBudget;
             missingOnly: boolean;
         },
-        identityEvidence?: PathIdentityWorkBudget
+        identityEvidence?: PathIdentityWorkBudget,
+        progress?: {report:ScopeProgressReporter;inspected:number;captured:number}
     ): Promise<number> {
         let captured = 0;
         const assertCurrent = (): void => {
@@ -6512,14 +6523,20 @@ export class DiffTracker {
         const eligible = (filePath: string): boolean => !this.hasCapturedBaseline(filePath) && !this.largeFileReminders.has(filePath) &&
             !this.unresolvedBaselineFiles.has(filePath) && !this.trackedChanges.has(filePath) &&
             !this.isPathIgnored(vscode.Uri.file(filePath), false, false, false, preparationBudget);
+        const reportCapture = (added = false): void => {
+            if (!progress) { return; }
+            if (added) { progress.captured++; } else { progress.inspected++; }
+            notifyScopeProgress(progress.report,{phase:'capturing-baselines',inspected:progress.inspected,captured:progress.captured});
+        };
         const captureFile = async (filePath: string): Promise<void> => {
             assertCurrent();
+            reportCapture();
             filePath = this.canonicalTrackingPath(filePath, false, preparationBudget);
             if (!eligible(filePath) || this.validateSnapshotTarget(filePath, preparationBudget)) { return; }
             const state = await this.readCurrentFileState(filePath);
             assertCurrent();
             if (!eligible(filePath)) { return; }
-            if (this.recordScannedBaseline(filePath, state, 'workspace', persistenceBudget)) { captured++; }
+            if (this.recordScannedBaseline(filePath, state, 'workspace', persistenceBudget)) { captured++;reportCapture(true); }
         };
 
         for (const rule of scope.includes) {
@@ -6563,6 +6580,7 @@ export class DiffTracker {
                     this.baselineExistingFiles.delete(target);
                     this.opaqueBaselineFiles.delete(target);
                     captured++;
+                    reportCapture();reportCapture(true);
                     continue;
                 }
                 if (stat.isSymbolicLink()) { throw new Error('Explicit include resolves through a symbolic link'); }
@@ -7270,7 +7288,8 @@ export class DiffTracker {
         scope: CanonicalMonitoringScope,
         epoch: number,
         preparationStillCurrent: () => boolean,
-        identityEvidence?: PathIdentityWorkBudget
+        identityEvidence?: PathIdentityWorkBudget,
+        progress?: {report:ScopeProgressReporter;inspected:number;captured:number}
     ): Promise<number> {
         let captured = 0;
         const durableResourcePaths = new Set([
@@ -7320,6 +7339,10 @@ export class DiffTracker {
                 !this.isPathIgnored(vscode.Uri.file(filePath), false, false, false, preparationBudget)
             );
         for (let filePath of candidatePaths) {
+            if (progress) {
+                progress.inspected++;
+                notifyScopeProgress(progress.report,{phase:'capturing-baselines',inspected:progress.inspected,captured:progress.captured});
+            }
             if (!this.isCurrentEpoch(epoch)) { return captured; }
             if (!preparationStillCurrent()) {
                 throw new Error('Monitoring scope preparation was invalidated by concurrent workspace activity');
@@ -7340,7 +7363,10 @@ export class DiffTracker {
                 this.unresolvedBaselineFiles.has(filePath) ||
                 this.trackedChanges.has(filePath) ||
                 this.isPathIgnored(vscode.Uri.file(filePath), false, false, false)) { continue; }
-            if (this.recordScannedBaseline(filePath, state, 'workspace', persistenceBudget)) { captured++; }
+            if (this.recordScannedBaseline(filePath, state, 'workspace', persistenceBudget)) {
+                captured++;
+                if (progress) { progress.captured++;notifyScopeProgress(progress.report,{phase:'capturing-baselines',inspected:progress.inspected,captured:progress.captured}); }
+            }
         }
         if (scope.mode === 'rules') {
             captured += await this.captureConfiguredIncludeBaselines(
@@ -7351,7 +7377,7 @@ export class DiffTracker {
                     persistence: persistenceBudget,
                     traversal: preparationBudget,
                     missingOnly: true
-                }
+                }, undefined, progress
             );
         }
         this.validateCandidatePersistenceProjection(persistenceBudget);
@@ -7363,7 +7389,8 @@ export class DiffTracker {
         discardExplicitlyExcludedReviews = false,
         requestStillCurrent: () => boolean = () => true,
         expectedAffectedReviewRevision?: string,
-        scopeOperation?: ScopeOperationObservation
+        scopeOperation?: ScopeOperationObservation,
+        reportProgress?: ScopeProgressReporter
     ): Promise<MonitoringScopeApplyResult> {
         if (this.coverageRecheckEpoch !== undefined) {
             return { status: 'conflict', reason: 'Observation coverage is being rechecked; retry scope preparation after it finishes.',
@@ -7372,7 +7399,7 @@ export class DiffTracker {
         this.activeScopeApplications++;
         try {
             return await this.performConfiguredMonitoringScopeApply(scope, discardExplicitlyExcludedReviews,
-                requestStillCurrent, expectedAffectedReviewRevision,scopeOperation);
+                requestStillCurrent, expectedAffectedReviewRevision,scopeOperation,reportProgress);
         } finally {
             this.activeScopeApplications--;
             this.revalidatePausedGitContexts();
@@ -7384,7 +7411,8 @@ export class DiffTracker {
         discardExplicitlyExcludedReviews = false,
         requestStillCurrent: () => boolean = () => true,
         expectedAffectedReviewRevision?: string,
-        scopeOperation?: ScopeOperationObservation
+        scopeOperation?: ScopeOperationObservation,
+        reportProgress?: ScopeProgressReporter
     ): Promise<MonitoringScopeApplyResult> {
         const empty = (status: MonitoringScopeApplyResult['status'], reason?: string): MonitoringScopeApplyResult => ({
             status, reason, retainedReviews: 0, discardedReviews: 0, releasedBaselines: 0, capturedBaselines: 0
@@ -7419,7 +7447,8 @@ export class DiffTracker {
             const preflight = await this.preflightConfiguredMonitoringScope(
                 scope,
                 requestStillCurrent,
-                preparationIdentityEvidence
+                preparationIdentityEvidence,
+                reportProgress
             );
             if (preflight.status !== 'ready') {
                 return empty(preflight.status === 'conflict' ? 'conflict' : 'failed',
@@ -7462,6 +7491,7 @@ export class DiffTracker {
         });
         const rootRemovalReconciliation = this.canReconcileRemovedWorkspaceRoots(scope);
         const preflightEpoch = this.sessionEpoch;
+        notifyScopeProgress(reportProgress,{phase:'draining-events'});
         if (!await this.drainDeferredScopeApplyEvents(preflightEpoch) || !requestStillCurrent()) {
             return empty('conflict', 'Monitoring scope preparation could not drain file events observed under the current effective scope; retry after file activity settles.');
         }
@@ -7596,7 +7626,20 @@ export class DiffTracker {
         // exact ignore-policy generation. A live Rules-policy refresh that
         // publishes during broad capture therefore invalidates the transaction.
         let preparedIgnorePolicyRevision: number | undefined;
-        const scopeContextStillCurrent = (): boolean =>
+        let checkedAffectedReviewVersion: number | undefined;
+        const approvalCurrent = (force: boolean): boolean => {
+            if (!force && checkedAffectedReviewVersion === this.trackedChangesVersion) { return true; }
+            if (!discardApprovalStillCurrent() || preparationIdentityEvidence.exhausted) { return false; }
+            checkedAffectedReviewVersion = this.trackedChangesVersion;
+            return true;
+        };
+        // The request, filesystem event, identity budget and Git checks remain
+        // live on every acquisition step. Rewalking every pending review for
+        // every inspected directory entry is quadratic and performs repeated
+        // physical identity lookups. Repeat the affected-review proof on any
+        // review-version change, before discarding, at phase boundaries and
+        // through every durable publication/commit guard.
+        const contextCurrent = (): boolean =>
             this.isCurrentEpoch(epoch) &&
             requestStillCurrent() &&
             (!this.workspaceContextChanged || rootRemovalReconciliation) &&
@@ -7605,10 +7648,12 @@ export class DiffTracker {
             (preparedIgnorePolicyRevision === undefined ||
                 this.ignorePolicyRevision === preparedIgnorePolicyRevision) &&
             !preparationIdentityEvidence.exhausted &&
-            discardApprovalStillCurrent() &&
             (transaction.observedEvents?.size ?? 0) === 0 &&
             (!this.isRecording || (!this.gitContextPending && this.pausedGitRepositories.size === 0));
+        const scopePreparationStillCurrent = (): boolean => contextCurrent() && approvalCurrent(false);
+        const scopeContextStillCurrent = (): boolean => contextCurrent() && approvalCurrent(true);
         transaction.valid = scopeContextStillCurrent;
+        transaction.preparationValid = scopePreparationStillCurrent;
         if (!scopeContextStillCurrent()) {
             this.endBaselineTransaction(transaction, false);
             return empty('conflict', 'Monitoring scope preparation is blocked by the current workspace or Git context.');
@@ -7627,6 +7672,7 @@ export class DiffTracker {
             for (const filePath of this.trackedChanges.keys()) { this.retainedReviewPaths.add(filePath); }
             this.scanCoverage = undefined;
             this.ignoreResultCache.clear();
+            notifyScopeProgress(reportProgress,{phase:'preparing-rules'});
             await this.refreshIgnoreMatchers(preparationIdentityEvidence);
             // A superseding refresh that happened before candidate acquisition
             // is safe because capture has not started yet and refreshIgnoreMatchers
@@ -7637,8 +7683,9 @@ export class DiffTracker {
                 throw new Error('Monitoring scope or workspace context changed during preparation');
             }
             if (this.isRecording) {
+                notifyScopeProgress(reportProgress,{phase:'installing-watchers'});
                 supplementalInstall = await this.installSupplementalCoverageTargets(
-                    supplementalCoveragePlan.targets, epoch, true
+                    supplementalCoveragePlan.targets, epoch, true, scopePreparationStillCurrent
                 );
                 if (!scopeContextStillCurrent()) {
                     throw new Error('Monitoring scope or workspace context changed while supplemental coverage was prepared');
@@ -7653,6 +7700,12 @@ export class DiffTracker {
                 }
             }
 
+            notifyScopeProgress(reportProgress,{phase:'classifying-reviews'});
+            // Rebind the exact affected set at the consuming (synchronous)
+            // discard step, even if no tracked-review version change was seen.
+            if (!scopeContextStillCurrent()) {
+                throw new Error('Affected review changed before scope classification; confirm the current review set again.');
+            }
             const explicitlyExcludedReviews = new Set(
                 this.getExplicitlyExcludedPendingReviewPaths(scope, preparationIdentityEvidence)
             );
@@ -7683,6 +7736,7 @@ export class DiffTracker {
             // Later excluded reviews invalidate publication rather than sharing
             // the earlier user's approval.
             approvedReviewsDiscarded = discardExplicitlyExcludedReviews;
+            checkedAffectedReviewVersion = undefined;
 
             const baselinePaths = new Set([
                 ...this.fileSnapshots.keys(),
@@ -7702,20 +7756,24 @@ export class DiffTracker {
             // A first Rules migration establishes only its explicit targets.
             // Treating every untracked ordinary file as a new baseline here
             // would silently accept unrelated post-scan creations.
+            const captureProgress = reportProgress ? {report:reportProgress,inspected:0,captured:0} : undefined;
+            if (this.isRecording) { notifyScopeProgress(reportProgress,{phase:'capturing-baselines',inspected:0,captured:0}); }
             result.capturedBaselines = this.isRecording
                 ? needsBroadCapture
                     ? await this.captureConfiguredExpansionBaselines(
                         scope,
                         epoch,
-                        scopeContextStillCurrent,
-                        preparationIdentityEvidence
+                        scopePreparationStillCurrent,
+                        preparationIdentityEvidence,
+                        captureProgress
                     )
                     : await this.captureConfiguredIncludeBaselines(
                         scope,
                         epoch,
-                        scopeContextStillCurrent,
+                        scopePreparationStillCurrent,
                         undefined,
-                        preparationIdentityEvidence
+                        preparationIdentityEvidence,
+                        captureProgress
                     )
                 : 0;
             // Scope expansion captures new baselines only. It cannot retire
@@ -7747,12 +7805,14 @@ export class DiffTracker {
                 }
             }
             this.annotateScopeOperationRecovery(operationTargets,scope.scopeRevision,scope);
+            notifyScopeProgress(reportProgress,{phase:'persisting'});
             if (!await this.flushPersistState(false, transaction, true)) {
                 throw new Error('Configured monitoring scope could not be prepared durably');
             }
             if (!scopeContextStillCurrent()) {
                 throw new Error('Monitoring scope or workspace context changed after durable preparation');
             }
+            notifyScopeProgress(reportProgress,{phase:'committing'});
             if (!await this.commitPreparedScopePersistence(transaction)) {
                 throw new Error('Configured monitoring scope could not cross the durable commit barrier');
             }
@@ -7768,6 +7828,7 @@ export class DiffTracker {
             this.emitTrackChangesEvent({ fullRefresh: true, baselineChanged: true });
             return result;
         } catch (error) {
+            notifyScopeProgress(reportProgress,{phase:'rolling-back'});
             if (scopeOperation) { scopeOperation.activity.active = false; }
             const observed = new Map(transaction.observedEvents ?? []);
             this.rollbackSupplementalCoverageInstall(supplementalInstall, epoch);
@@ -8504,10 +8565,11 @@ export class DiffTracker {
         const epoch = this.sessionEpoch;
         const matchers = new Map<string, Ignore>();
         const transaction = this.baselineTransaction;
+        const preparationGuard=transaction?.preparationValid ?? transaction?.valid;
         const discoveryBudget = this.effectiveMonitoringScope.kind === 'configured'
             ? this.createIgnoreDiscoveryBudget(() => this.isCurrentEpoch(epoch) &&
                 version === this.ignoreRefreshVersion && this.baselineTransaction === transaction &&
-                (!transaction?.valid || transaction.valid()), identityEvidence)
+                (!preparationGuard || preparationGuard()), identityEvidence)
             : undefined;
         // Matching semantics are part of scan provenance: older implementations
         // may have excluded a different set even with identical rule text.
@@ -8532,6 +8594,9 @@ export class DiffTracker {
             matchers.set(folder.uri.fsPath, matcher);
         }
         if (!this.isCurrentEpoch(epoch) || version !== this.ignoreRefreshVersion) { return; }
+        if (transaction?.preparationValid && !transaction.valid?.()) {
+            throw new IgnoreDiscoveryError('invalidated','Affected review or scope context changed before candidate ignore policy publication.');
+        }
         const legacyPolicyChanged = !this.sameLegacyWatchExcludePolicy(
             this.committedLegacyWatchExcludeByRoot,
             nextLegacyPolicy

@@ -7149,6 +7149,88 @@ test('ISSUE-114 Ctrl+Z refuses an identical result from a later Keep action',asy
     assert.equal(tracker.getOriginalContent(p),original);
 });
 
+test('ISSUE-118 scope phase is live during a blocked rule refresh and avoids repeated affected-review scans',async()=>{
+    const previousFolders=vscode.workspace.workspaceFolders,previousGet=vscode.workspace.getWorkspaceFolder;
+    const workspaceRoot=file('progress-workspace');fs.mkdirSync(workspaceRoot);
+    const paths=[];
+    for(let i=0;i<50;i++){
+        const target=path.join(workspaceRoot,'file-'+i+'.txt');fs.writeFileSync(target,'local');paths.push(target);
+    }
+    const folder={uri:Uri.file(workspaceRoot),name:'progress'};
+    try{
+        vscode.workspace.workspaceFolders=[folder];
+        vscode.workspace.getWorkspaceFolder=uri=>uri.fsPath===workspaceRoot||uri.fsPath.startsWith(workspaceRoot+path.sep)?folder:undefined;
+        await tracker.dispose();tracker=new DiffTracker();
+        tracker.isRecording=true;tracker.externalWatcherEnabled=true;tracker.snapshotInitialized=true;
+        const {validateAndCanonicalizeScope}=require('../out/monitoringScope.js');
+        const roots=tracker.currentWorkspaceRootIdentities();
+        const initial=validateAndCanonicalizeScope({mode:'rules',includes:[],excludes:[]},roots).scope;
+        assert.equal((await tracker.applyConfiguredMonitoringScope(initial)).status,'applied');
+        for(const target of paths){seed(target,'baseline','local');await scan(target);}
+        const requested=validateAndCanonicalizeScope({mode:'rules',includes:[],excludes:[{scope:'all',pattern:'**/*.tmp'}]},roots).scope;
+        let calls=0;const pathsFn=tracker.getExplicitlyExcludedPendingReviewPaths.bind(tracker);
+        tracker.getExplicitlyExcludedPendingReviewPaths=(...args)=>{calls++;return pathsFn(...args);};
+        const entered=deferred(),release=deferred(),refresh=tracker.refreshIgnoreMatchers.bind(tracker);
+        tracker.refreshIgnoreMatchers=async(...args)=>{if(tracker.baselineTransaction){entered.resolve();await release.promise;}return refresh(...args);};
+        const stages=[];
+        const applying=tracker.applyConfiguredMonitoringScope(requested,false,()=>true,undefined,undefined,update=>stages.push(update.phase));
+        try{
+            await entered.promise;
+            assert.equal(stages.at(-1),'preparing-rules');
+            assert.equal(tracker.getMonitoringLifecycleStatus().baselineTransactionActive,true);
+        }finally{release.resolve();}
+        const result=await applying;
+        assert.equal(result.status,'applied',JSON.stringify(result));
+        assert.ok(calls<35,`full affected-list scans must not scale with each inspected entry: ${calls}`);
+        assert.deepEqual([...new Set(stages)],['draining-events','preparing-rules','installing-watchers','classifying-reviews','capturing-baselines','persisting','committing']);
+        assert.equal(tracker.getTrackedChanges().length,50);
+        assert.equal(tracker.getMonitoringLifecycleStatus().baselineTransactionActive,false);
+    }finally{vscode.workspace.workspaceFolders=previousFolders;vscode.workspace.getWorkspaceFolder=previousGet;}
+});
+
+for(const phase of ['classifying-reviews','persisting','committing']) test(`ISSUE-118 exact affected approval rechecked at ${phase} despite unchanged review version`,async()=>{
+    const p=file('scope-approval.txt');seed(p,'baseline','newer local work');await scan(p);
+    tracker.storageUri=Uri.file(file('scope-progress-storage'));
+    const {validateAndCanonicalizeScope}=require('../out/monitoringScope.js');
+    const roots=tracker.currentWorkspaceRootIdentities();
+    const initial=validateAndCanonicalizeScope({mode:'rules',includes:[],excludes:[]},roots).scope;
+    assert.equal((await tracker.applyConfiguredMonitoringScope(initial)).status,'applied');
+    const before=tracker.getEffectiveMonitoringScope().scopeRevision;
+    const requested=validateAndCanonicalizeScope({mode:'rules',includes:[],excludes:[{scope:'all',pattern:'**/*.tmp'}]},roots).scope;
+    const original=tracker.getExplicitlyExcludedPendingReviewPaths.bind(tracker);
+    // Model a late change in physical exclusion identity while the review
+    // version is unchanged, exactly at the semantic/durable barrier.
+    let changed=false;
+    tracker.getExplicitlyExcludedPendingReviewPaths=(candidate,...args)=>
+        changed&&candidate.scopeRevision===requested.scopeRevision?[p]:original(candidate,...args);
+    const phases=[];
+    const result=await tracker.applyConfiguredMonitoringScope(requested,false,()=>true,undefined,undefined,update=>{
+        phases.push(update.phase);
+        if(update.phase===phase)changed=true;
+    });
+    assert.notEqual(result.status,'applied',JSON.stringify(result));
+    assert.ok(phases.includes('rolling-back'),JSON.stringify(phases));
+    assert.equal(tracker.getEffectiveMonitoringScope().scopeRevision,before);
+    assert.equal(tracker.getOriginalContent(p),'baseline');
+    assert.equal(disk(p),'newer local work');
+    assert.ok(pending(p));
+    assert.equal(tracker.getMonitoringLifecycleStatus().baselineTransactionActive,false);
+});
+
+test('ISSUE-118 stopped scope Apply skips observation acquisition and ignores a failed observer',async()=>{
+    tracker.isRecording=false;
+    const {validateAndCanonicalizeScope}=require('../out/monitoringScope.js');
+    const scope=validateAndCanonicalizeScope({mode:'rules',includes:[],excludes:[]},tracker.currentWorkspaceRootIdentities()).scope;
+    const stages=[];
+    const result=await tracker.applyConfiguredMonitoringScope(scope,false,()=>true,undefined,undefined,update=>{
+        stages.push(update.phase);throw Error('closed observer');
+    });
+    assert.equal(result.status,'applied',JSON.stringify(result));
+    assert.equal(stages.includes('installing-watchers'),false);
+    assert.equal(stages.includes('capturing-baselines'),false);
+    assert.equal(tracker.getIsRecording(),false);
+});
+
 if(process.env.DT_TEST_FILTER) {const selected=tests.filter(t=>t.name.includes(process.env.DT_TEST_FILTER));tests.splice(0,tests.length,...selected);}
 if(process.env.DT_EXPECT_LEGACY_REJECTION==='1') { const selected=tests.filter(t=>t.name.startsWith('SCHEMA-DOWNGRADE '));tests.splice(0,tests.length,...selected); }
 if(process.env.DT_PARENT_ONLY==='1') { const selected=tests.filter(t=>t.name.startsWith('PARENT '));tests.splice(0,tests.length,...selected); }
