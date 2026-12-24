@@ -907,6 +907,52 @@ for (const scenario of ['failed','blurred','disabled','switched','other-revision
     });
 }
 
+for (const [platform,action] of [['Win32','keepBlock'],['MacIntel','revertBlock']]) {
+    await test(`ISSUE-114 ${platform} Ctrl/Cmd+Z uses exact last local ${action} receipt after final block`,async()=>{
+        const change={filePath,fileName:'empty.m',originalContent:'a\n',currentContent:'A\n',reviewKind:'text'};
+        const h=harness(change);let token=reviewToken;
+        keyboardFixture(h,()=>h.state.changes.length?[1]:[]);
+        h.tracker.getReviewToken=()=>token;
+        const panel=h.open(),ui=runInline(h.state.createdPanels[0].webview.html,{platform});
+        const undoChord=extra=>pressReviewKey(ui,'KeyZ',{key:'z',altKey:false,ctrlKey:platform==='Win32',metaKey:platform==='MacIntel',...extra});
+        assert.equal(undoChord({}).defaultPrevented,true,'do not forward Undo to an unrelated editor');
+        assert.equal(ui.sent.length,0);
+        pressReviewKey(ui,'ArrowDown');pressReviewKey(ui,action==='keepBlock'?'KeyY':'KeyN');
+        const actionRequest=ui.sent[0],gate=deferred();h.state.gate=gate.promise;
+        const running=panel.handleMessage(actionRequest);
+        const completed={...reviewToken,...(action==='keepBlock'?{baselineRevision:'accepted'}:{currentRevision:'reverted'})};
+        h.state.result={filePath,status:'success',completedReviewToken:completed,completedScopeRevision:'scope-1',
+            ...(action==='revertBlock'?{completedRevertRecordId:'recovery-1'}:{})};
+        h.state.changes=[];token=undefined;gate.resolve();await running;h.state.gate=undefined;
+        for(const message of h.messages)ui.receive(message);
+        assert.equal(h.messages.find(message=>message.command==='actionAck').undoAvailable,true);
+        assert.equal(ui.elements.get('btn-keep-all').disabled,true);
+        assert.equal(undoChord({target:{tagName:'TEXTAREA'}}).defaultPrevented,false);
+        undoChord({repeat:true});undoChord({isComposing:true});assert.equal(ui.sent.length,1);
+        undoChord({});
+        const undo=ui.sent.at(-1);
+        assert.equal(undo.command,'undoBlockReview');assert.equal(undo.undoActionId,actionRequest.requestId);
+        let calls=0;
+        h.tracker.undoWebviewBlock=async(receipt,stillOpen)=>{
+            calls++;assert.equal(stillOpen(),true);assert.equal(receipt.kind,action);
+            assert.deepEqual(JSON.parse(JSON.stringify(receipt.token)),completed);
+            assert.equal(receipt.scopeRevision,'scope-1');
+            if(action==='revertBlock')assert.equal(receipt.revertRecordId,'recovery-1');
+            h.state.changes=[change];token=reviewToken;
+            return {filePath,status:'success',bufferChanged:action==='revertBlock',bufferNeedsSave:action==='revertBlock'};
+        };
+        const previous=h.messages.length;
+        await panel.handleMessage(undo);
+        for(const message of h.messages.slice(previous))ui.receive(message);
+        assert.equal(calls,1);
+        assert.equal(ui.elements.get('btn-keep-all').disabled,false);
+        if(action==='revertBlock')assert.match(ui.elements.get('edit-status').textContent,/Save the file/);
+        await panel.handleMessage(undo);undoChord({});
+        assert.equal(calls,1);assert.equal(ui.sent.length,2,'Undo is one step; no stale repeat');
+        panel.dispose();
+    });
+}
+
 await test('SOURCE-PREFERENCE hides persisted source hints by default in tree and initial/incremental WebView',async()=>{
     const sourceNote='Historical optional source attribution';
     const h=harness({filePath,fileName:'empty.m',originalContent:'before',currentContent:'after',reviewKind:'text',sourceNote});

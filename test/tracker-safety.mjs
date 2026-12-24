@@ -7048,6 +7048,49 @@ for(const action of ['keep','revert','keep-external']) test(`ISSUE-114 exact blo
     }
 });
 
+const webviewUndoReceipt=(result,kind)=>({kind,token:result.completedReviewToken,
+    scopeRevision:result.completedScopeRevision,revertRecordId:result.completedRevertRecordId});
+for(const action of ['keepBlock','revertBlock']) for(const oneBlock of [false,true]) test(`ISSUE-114 Ctrl+Z ${action} matches editor semantics, final block=${oneBlock}`,async()=>{
+    const p=file(),original='a\nseparator\nb\n',changed=oneBlock?'A\nseparator\nb\n':'A\nseparator\nB\n';
+    seed(p,original,changed);await scan(p);
+    const result=await tracker[action](p,tracker.getChangeBlocks(p)[0].blockId,tracker.getReviewToken(p));
+    assert.equal(result.status,'success',result.reason);
+    const afterDisk=disk(p);
+    if(oneBlock)assert.equal(pending(p),undefined,'last block can be undone without a pending review token');
+    const receipt=webviewUndoReceipt(result,action);
+    const undone=await tracker.undoWebviewBlock(receipt);
+    assert.equal(undone.status,'success',undone.reason);
+    assert.equal(tracker.getOriginalContent(p),original);
+    assert.equal(pending(p)?.currentContent,changed);
+    if(action==='keepBlock'){
+        assert.equal(disk(p),changed);
+        assert.equal(undone.bufferNeedsSave,undefined);
+    }else{
+        assert.equal(disk(p),afterDisk,'Webview undo of Revert must not invoke an extra save');
+        assert.equal(document(p).getText(),changed);
+        assert.equal(document(p).isDirty,true);
+        assert.equal(undone.bufferNeedsSave,true);
+        assert.ok(tracker.revertHistory.some(record=>record.id===receipt.revertRecordId),'durable recovery survives dirty buffer');
+    }
+    assert.notEqual((await tracker.undoWebviewBlock(receipt)).status,'success','exact receipt cannot be replayed');
+    assert.equal(disk(p),afterDisk);
+});
+for(const action of ['keepBlock','revertBlock']) test(`ISSUE-114 Ctrl+Z refuses a different latest file or newer review`,async()=>{
+    const p=file('first.txt'),q=file('second.txt');
+    for(const f of [p,q]){seed(f,'base\n','current\n');await scan(f);}
+    const previous=await tracker[action](p,tracker.getChangeBlocks(p)[0].blockId,tracker.getReviewToken(p));
+    assert.equal(previous.status,'success',previous.reason);
+    const second=await tracker[action](q,tracker.getChangeBlocks(q)[0].blockId,tracker.getReviewToken(q));
+    assert.equal(second.status,'success',second.reason);
+    const beforeP=disk(p),beforeQ=disk(q);
+    assert.notEqual((await tracker.undoWebviewBlock(webviewUndoReceipt(previous,action))).status,'success');
+    assert.equal(disk(p),beforeP);assert.equal(disk(q),beforeQ);
+    const doc=document(q);doc.text='externally edited';doc.isDirty=true;doc.version++;
+    tracker.processDocumentChange(doc);
+    assert.notEqual((await tracker.undoWebviewBlock(webviewUndoReceipt(second,action))).status,'success');
+    assert.equal(doc.getText(),'externally edited');assert.equal(disk(q),beforeQ);
+});
+
 if(process.env.DT_TEST_FILTER) {const selected=tests.filter(t=>t.name.includes(process.env.DT_TEST_FILTER));tests.splice(0,tests.length,...selected);}
 if(process.env.DT_EXPECT_LEGACY_REJECTION==='1') { const selected=tests.filter(t=>t.name.startsWith('SCHEMA-DOWNGRADE '));tests.splice(0,tests.length,...selected); }
 if(process.env.DT_PARENT_ONLY==='1') { const selected=tests.filter(t=>t.name.startsWith('PARENT '));tests.splice(0,tests.length,...selected); }

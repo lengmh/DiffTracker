@@ -11,7 +11,7 @@ const ACTION = 'Open Native Review Snapshot';
 const TIMEOUT = 20_000;
 const OPERATIONS = new Set([
     'quick-diff-state', 'click-quick-diff', 'multi-diff-state', 'focus-multi-diff', 'pick-native-file',
-    'click-native-action', 'undo-in-editor', 'webview-keyboard-review'
+    'click-native-action', 'undo-in-editor', 'webview-keyboard-review', 'webview-keyboard-undo'
 ]);
 const NATIVE_ACTIONS = new Set([
     'Keep Selected Whole Block', 'Revert Selected Whole Block', 'Keep Reviewed File', 'Revert Reviewed File'
@@ -350,7 +350,7 @@ export async function runNativeUiDriver(portText, operation, argument) {
         throw new Error('A numeric loopback CDP port (1–65535) is required');
     }
     if (!OPERATIONS.has(operation)) { throw new Error(`Unknown native UI operation: ${operation}`); }
-    if (operation === 'webview-keyboard-review' && argument !== 'native-webview-keys.txt') {
+    if (['webview-keyboard-review', 'webview-keyboard-undo'].includes(operation) && argument !== 'native-webview-keys.txt') {
         throw new Error('Webview keyboard review requires its dedicated disposable fixture');
     }
     if (operation === 'focus-multi-diff' && (!argument || /[/\\]/.test(argument))) {
@@ -418,8 +418,8 @@ export async function runNativeUiDriver(portText, operation, argument) {
             await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point,
                 button: 'left', buttons: 0, clickCount: 1 });
         };
-        if (operation === 'webview-keyboard-review') {
-            return await driveWebviewKeyboardReview(cdp, until, argument);
+        if (['webview-keyboard-review', 'webview-keyboard-undo'].includes(operation)) {
+            return await driveWebviewKeyboardReview(cdp, until, argument, operation === 'webview-keyboard-undo' ? 'undo' : 'review');
         }
         if (operation === 'quick-diff-state' || operation === 'multi-diff-state') {
             return { operation, state: await inspect('state') };

@@ -2,7 +2,7 @@ import { displayFileName } from './utils/displayPath';
 import { pendingReviewPaths } from './utils/reviewOrder';
 import * as vscode from 'vscode';
 import { webviewLanguage, webviewText, webviewReason, webviewDictionary } from './utils/webviewL10n';
-import { ActionResult, ChangeBlock, CurrentTextEdit, DiffTracker, LargeFileReminderToken, OpaqueReviewToken, ReviewToken, TrackChangesEvent } from './diffTracker';
+import { ActionResult, BlockReviewUndoReceipt, ChangeBlock, CurrentTextEdit, DiffTracker, LargeFileReminderToken, OpaqueReviewToken, ReviewToken, TrackChangesEvent } from './diffTracker';
 
 type WebviewChangeBlockPayload = {
     blockId: string;
@@ -19,6 +19,7 @@ type WebviewChangeBlockPayload = {
 type WebviewInboundMessage = {
     command: string;
     requestId?: string;
+    undoActionId?: string;
     filePath?: string;
     direction?: 'previous' | 'next';
     targetPath?: string;
@@ -57,6 +58,7 @@ export class WebviewDiffPanel {
     private viewGeneration = 0;
     private seenRequests = new Set<string>();
     private activeRequest: string | undefined;
+    private lastBlockUndo?: {actionId:string;receipt:BlockReviewUndoReceipt};
     private currentEdit?: { id: string; draft: CurrentTextEdit };
 
     private constructor(
@@ -76,6 +78,9 @@ export class WebviewDiffPanel {
 
         // Listen for panel disposal
         this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
+        this.panel.onDidChangeViewState?.(event=>{
+            if (!event.webviewPanel.active) { this.lastBlockUndo=undefined; }
+        },null,this.disposables);
 
         // Listen for theme changes
         this.disposables.push(
@@ -190,6 +195,7 @@ export class WebviewDiffPanel {
             this.navigationAnchor = undefined;
             this.seenRequests.clear();
             this.activeRequest = undefined;
+            this.lastBlockUndo = undefined;
         }
         this.filePath = filePath;
         const fileName = displayFileName(filePath);
@@ -302,6 +308,32 @@ export class WebviewDiffPanel {
             this.update(target);
             return;
         }
+        if (message.command === 'undoBlockReview') {
+            const generation=this.viewGeneration;
+            if(message.viewGeneration!==generation||message.filePath!==this.filePath||!message.requestId||
+                this.seenRequests.has(message.requestId)){return;}
+            this.seenRequests.add(message.requestId);
+            const undo=this.lastBlockUndo;
+            if(this.activeRequest||this.currentEdit||this.panel.active===false||!undo||undo.actionId!==message.undoActionId){
+                this.postActionAck(message.requestId,false,'This review is no longer available to undo');
+                this.sendDataUpdate();
+                return;
+            }
+            this.lastBlockUndo=undefined;
+            this.activeRequest=message.requestId;
+            const current=()=>!this.disposed&&generation===this.viewGeneration&&this.filePath===undo.receipt.token.filePath&&this.panel.active!==false;
+            try{
+                const result=await this.diffTracker.undoWebviewBlock(undo.receipt,current);
+                if(this.disposed||generation!==this.viewGeneration){return;}
+                this.postActionAck(message.requestId,result.status==='success',result.reason??'Action did not complete',result);
+                if(result.status!=='success'&&result.reason){void vscode.window.showWarningMessage(webviewReason(result.reason));}
+            }catch(error){
+                if(!this.disposed&&generation===this.viewGeneration){this.postActionAck(message.requestId,false,error);}
+            }finally{
+                if(!this.disposed&&generation===this.viewGeneration){this.activeRequest=undefined;this.sendDataUpdate();}
+            }
+            return;
+        }
         const mutationCommands: Record<string, string> = {
             revertBlock: 'diffTracker.revertBlock',
             keepBlock: 'diffTracker.keepBlock',
@@ -333,12 +365,21 @@ export class WebviewDiffPanel {
                 this.sendDataUpdate();
                 return;
             }
+            this.lastBlockUndo = undefined;
             this.activeRequest = message.requestId;
             try {
                 const result = await vscode.commands.executeCommand<ActionResult>(
                     actionCommand, this.filePath, ...(isBlock ? [blockRef] : []), actionToken, ...(isBlock ? ['webview'] : [])
                 );
                 if (this.disposed || generation !== this.viewGeneration) { return; }
+                if (isBlock && result?.status==='success' && result.completedReviewToken?.filePath===this.filePath &&
+                    result.completedScopeRevision && (message.command==='keepBlock'||result.completedRevertRecordId) && this.panel.active!==false) {
+                    this.lastBlockUndo={actionId:message.requestId,receipt:{
+                        kind:message.command==='keepBlock'?'keepBlock':'revertBlock',
+                        token:result.completedReviewToken,scopeRevision:result.completedScopeRevision,
+                        revertRecordId:result.completedRevertRecordId
+                    }};
+                }
                 this.postActionAck(message.requestId, result?.status === 'success', result?.reason ?? 'Action did not complete', result);
             } catch (error) {
                 if (this.disposed || generation !== this.viewGeneration) { return; }
@@ -385,6 +426,7 @@ export class WebviewDiffPanel {
         }
         if (!requestId || this.seenRequests.has(requestId)) { return; }
         this.seenRequests.add(requestId);
+        this.lastBlockUndo=undefined;
         const refuse = (reason: string) => {
             if (samePanel()) {
                 void this.panel.webview.postMessage({ command: 'editError', requestId, editId,
@@ -450,6 +492,8 @@ export class WebviewDiffPanel {
             status: result?.status ?? (ok ? 'success' : 'failed'),
             bufferChanged: result?.bufferChanged ?? false,
             completedReviewToken: ok ? result?.completedReviewToken : undefined,
+            undoAvailable: ok && this.lastBlockUndo?.actionId===requestId,
+            bufferNeedsSave: ok && result?.bufferNeedsSave === true,
             error: ok ? undefined : webviewReason(error instanceof Error ? error.message : String(error ?? 'Unknown error'))
         });
     }
@@ -896,6 +940,7 @@ export class WebviewDiffPanel {
         let renderedReviewIdentity;
         let selectedBlockId;
         let pendingAutoAdvance;
+        let lastUndoReceipt;
         let focusEpoch = 0;
         // The Webview runs on the client, even when the extension host is remote.
         const clientPlatform = typeof navigator !== 'undefined' ? navigator.userAgentData?.platform || navigator.platform || '' : '';
@@ -1043,6 +1088,7 @@ export class WebviewDiffPanel {
                 return;
             }
             if (btnEdit.hidden || btnEdit.disabled || isMutationLocked()) { return; }
+            lastUndoReceipt=undefined;
             editPosition = position;
             editRequest = createRequestId('beginEdit');
             editStatus.textContent = '';
@@ -1160,6 +1206,7 @@ export class WebviewDiffPanel {
         window.addEventListener('blur', () => {
             focusEpoch++;
             pendingAutoAdvance = undefined;
+            lastUndoReceipt = undefined;
         });
         function refreshEditedLines(event) {
             if (!draft || editor.readOnly || event?.isComposing) { return; }
@@ -1214,6 +1261,8 @@ export class WebviewDiffPanel {
         }
 
         function beginMutation(requestId, meta) {
+            lastUndoReceipt=undefined;
+            editStatus.textContent='';
             pendingMutationRequestId = requestId;
             pendingRequests.set(requestId, meta);
             if (meta.scope === 'block' && meta.blockId) {
@@ -1486,12 +1535,25 @@ export class WebviewDiffPanel {
         }
 
         function handleReviewKeydown(event) {
-            if (event.defaultPrevented || event.isComposing || !event.altKey || event.ctrlKey ||
-                event.metaKey || event.shiftKey || event.getModifierState?.('AltGraph') ||
+            if (event.defaultPrevented || event.isComposing || event.shiftKey || event.getModifierState?.('AltGraph') ||
                 document.hasFocus?.() === false || draft || editRequest) { return; }
             const path = event.composedPath?.() ?? [event.target];
             if (path.some(node => node && (['INPUT', 'TEXTAREA', 'SELECT'].includes(node.tagName) ||
                 node.isContentEditable || node.getAttribute?.('role') === 'textbox'))) { return; }
+            const undoModifier = shortcutModifier === '⌥' ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+            if (!event.altKey && undoModifier && event.key?.toLowerCase() === 'z') {
+                // Do not forward Undo to an unrelated workbench editor.
+                event.preventDefault();
+                event.stopPropagation();
+                if (event.repeat || isMutationLocked() || !lastUndoReceipt) { return; }
+                const previous=lastUndoReceipt;
+                const requestId=createRequestId('undoBlockReview');
+                selectedBlockId=undefined;
+                beginMutation(requestId,{scope:'global',command:'undoBlockReview'});
+                vscode.postMessage({command:'undoBlockReview',requestId,undoActionId:previous.actionId,filePath,viewGeneration});
+                return;
+            }
+            if (!event.altKey || event.ctrlKey || event.metaKey) { return; }
             // Use the logical key on Windows/Linux (e.g. QWERTZ Alt+Z
             // must never become Keep merely because its physical code is KeyY).
             // macOS Option+Y/N may produce a symbol or dead key instead.
@@ -1946,6 +2008,13 @@ export class WebviewDiffPanel {
                     return;
                 }
 
+                if (requestMeta.scope==='block' && message.undoAvailable===true && message.completedReviewToken &&
+                    requestMeta.focusEpoch===focusEpoch){
+                    lastUndoReceipt={actionId:requestId,token:message.completedReviewToken};
+                }
+                if (requestMeta.command==='undoBlockReview' && message.bufferNeedsSave===true){
+                    editStatus.textContent=t('Text restored in the source editor. Save the file to persist Undo.');
+                }
                 if (requestMeta.scope === 'block' && requestMeta.autoAdvance && autoRevealNextChange &&
                     requestMeta.focusEpoch === focusEpoch && message.completedReviewToken) {
                     pendingAutoAdvance = {...requestMeta,completedReviewToken:message.completedReviewToken};
@@ -1959,6 +2028,7 @@ export class WebviewDiffPanel {
                 if (switchedView) {
                     selectedBlockId = undefined;
                     pendingAutoAdvance = undefined;
+                    lastUndoReceipt = undefined;
                     draft = null;
                     editRequest = null;
                     editPosition = undefined;
@@ -2027,7 +2097,14 @@ export class WebviewDiffPanel {
                     pendingBlockActions.clear();
                 }
                 renderDiff(currentStyle, true);
-                if (!serverMutationBusy) { finishAutoAdvance(); }
+                if (!serverMutationBusy) {
+                    if (lastUndoReceipt && hasFileChange && (!reviewToken ||
+                        ['filePath','epoch','baselineRevision','currentRevision','keepGitContextSignature']
+                            .some(key=>reviewToken[key]!==lastUndoReceipt.token[key]))) {
+                        lastUndoReceipt=undefined;
+                    }
+                    finishAutoAdvance();
+                }
             }
         });
 

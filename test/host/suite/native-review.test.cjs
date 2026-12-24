@@ -165,11 +165,41 @@ module.exports = async function nativeReviewCheckpoint() {
         await cleared(KEYS);
         assert.equal(read(KEYS), KEPT_KEYS, 'only selected beta is kept; gamma and alpha revert');
         assert.equal(await original(KEYS), KEPT_KEYS, 'keyboard Keep advances only the explicitly selected baseline');
-        await config.update('autoRevealNextChange', previousReveal, vscode.ConfigurationTarget.Workspace);
-        // Switch back to the default split style for the existing Save tests.
         const { WebviewDiffPanel: KeyPanel } = require('../../../out/webviewDiffPanel.js');
         KeyPanel.currentPanel?.dispose();
         console.log('PASS HOST-WEBVIEW keyboard input, split/unified, manual bounds, Keep/Revert and successful auto advance', JSON.stringify(keyboard.observations));
+
+        // The real Webview Undo is intentionally distinct from a global
+        // Recovery command: Keep restores the baseline, Revert restores the
+        // source buffer, leaving the previous disk save untouched.
+        assert.equal(vscode.workspace.getConfiguration('files', keyDoc.uri).get('autoSave'), 'off');
+        const replaceKeyText = async content => {
+            const edit = new vscode.WorkspaceEdit();
+            edit.replace(keyDoc.uri, new vscode.Range(keyDoc.positionAt(0), keyDoc.positionAt(keyDoc.getText().length)), content);
+            assert.equal(await vscode.workspace.applyEdit(edit), true);
+        };
+        await replaceKeyText(CURRENT_KEYS);
+        await saveRealDocument(KEYS, CURRENT_KEYS);
+        await review(KEYS, CURRENT_KEYS);
+        await vscode.commands.executeCommand('diffTracker.openDiffDefault', uri(KEYS));
+        await until('Webview keyboard Undo tab', () => vscode.window.tabGroups.activeTabGroup.activeTab?.input instanceof vscode.TabInputWebview);
+        const keyboardUndo = await ui('webview-keyboard-undo', KEYS);
+        assert.equal(keyboardUndo.completed, true);
+        assert.deepEqual(keyboardUndo.observations.filter(item => item.action).map(item => [item.action, item.count]),
+            [['Undo Keep',2],['Undo Revert',2]]);
+        assert.equal(await original(KEYS), KEPT_KEYS, 'Undo Keep restored the exact baseline');
+        assert.equal(keyDoc.getText(), CURRENT_KEYS, 'Undo Revert restored the exact source buffer');
+        assert.equal(keyDoc.isDirty, true, 'Webview Undo Revert matches native editor Undo and does not save');
+        assert.equal(read(KEYS), CURRENT_KEYS.replace('alpha=NEW','alpha=old'),
+            'Undo Revert leaves the previous disk save untouched');
+        await review(KEYS, CURRENT_KEYS);
+        console.log('PASS HOST-WEBVIEW Ctrl+Z exact Keep baseline and Revert dirty source buffer, one-step Undo', JSON.stringify(keyboardUndo.observations));
+        // Restore the keyboard fixture and settings for the existing scenarios.
+        KeyPanel.currentPanel?.dispose();
+        await replaceKeyText(KEPT_KEYS);
+        await saveRealDocument(KEYS, KEPT_KEYS);
+        await cleared(KEYS);
+        await config.update('autoRevealNextChange', previousReveal, vscode.ConfigurationTarget.Workspace);
 
         // Native UI acceptance needs two acknowledged working-document edits.
         // Unopened native notification delivery is exercised by its dedicated

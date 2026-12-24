@@ -41,7 +41,8 @@ function inspectReviewFrame() {
             block.querySelector('.btn-keep')?.disabled || block.querySelector('.btn-revert')?.disabled),
         unified: !unified?.classList.contains('secondary'),
         filenamePoint: point(name), unifiedPoint: point(unified),
-        noChanges: !!container.querySelector('.no-changes')
+        noChanges: !!container.querySelector('.no-changes'),
+        editStatus: doc.getElementById('edit-status')?.textContent
     };
 }
 
@@ -75,7 +76,7 @@ async function reviewFrameContext(cdp, src) {
     return { sessionId: attached.sessionId };
 }
 
-export async function driveWebviewKeyboardReview(cdp, until, filename) {
+export async function driveWebviewKeyboardReview(cdp, until, filename, mode = 'review') {
     const evaluate = async (func, context = {}, args = []) => {
         const { sessionId, contextId } = context;
         const response = await cdp.send('Runtime.evaluate', {
@@ -115,17 +116,18 @@ export async function driveWebviewKeyboardReview(cdp, until, filename) {
         await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point,
             button: 'left', buttons: 0, clickCount: 1 });
     };
-    const key = async (key, code, windowsVirtualKeyCode) => {
+    const key = async (key, code, windowsVirtualKeyCode, modifiers = 1) => {
         const state = await inspect();
         if (state?.name !== filename || !state.hasFocus) { throw new Error('Review lost keyboard focus before ' + key); }
         for (const type of ['keyDown', 'keyUp']) {
-            await cdp.send('Input.dispatchKeyEvent', { type, modifiers: 1, key, code, windowsVirtualKeyCode });
+            await cdp.send('Input.dispatchKeyEvent', { type, modifiers, key, code, windowsVirtualKeyCode });
         }
     };
     const next = () => key('ArrowDown', 'ArrowDown', 40);
     const previous = () => key('ArrowUp', 'ArrowUp', 38);
     const keep = () => key('y', 'KeyY', 89);
     const revert = () => key('n', 'KeyN', 78);
+    const undo = () => key('z', 'KeyZ', 90, process.platform === 'darwin' ? 4 : 2);
     const selected = async (position, count) => {
         const state = await waitFor(`selected Change ${position} of ${count}`, s =>
             s.count === count && s.hasFocus && !s.busy && s.selected === 1 &&
@@ -138,6 +140,35 @@ export async function driveWebviewKeyboardReview(cdp, until, filename) {
             return state?.count === 1 ? state : undefined;
         });
         context = await until('the review Webview CDP frame', () => reviewFrameContext(cdp, outer.src));
+        if (mode === 'undo') {
+            await waitFor('two rendered review blocks', s => s.count === 2 && !s.busy && !s.selected);
+            await click('filenamePoint');
+            await waitFor('focused Webview', s => s.hasFocus);
+            await next(); await selected(1, 2);
+            await keep(); await selected(1, 1);
+            await undo();
+            const keptUndo = await waitFor('Keep undone, two review blocks restored', s =>
+                s.count === 2 && s.hasFocus && !s.busy && !s.selected);
+            observations.push({ action: 'Undo Keep', count: keptUndo.count, selection: keptUndo.selection });
+            await click('unifiedPoint');
+            await waitFor('unified review for Revert', s => s.unified && s.hasFocus);
+            await next(); await selected(1, 2);
+            await revert(); await selected(1, 1);
+            await undo();
+            const revertedUndo = await waitFor('Revert undone in source buffer', s =>
+                s.count === 2 && s.hasFocus && !s.busy && !s.selected &&
+                s.editStatus?.includes('Save the file'));
+            observations.push({ action: 'Undo Revert', count: revertedUndo.count, selection: revertedUndo.selection,
+                editStatus: revertedUndo.editStatus });
+            // A second Ctrl+Z cannot undo an older action or the source's
+            // independent editor history while this Webview is focused.
+            await undo();
+            const final = await inspect();
+            if (final.count !== 2 || final.selected || final.busy) {
+                throw new Error('A second Undo changed the Webview review');
+            }
+            return { operation: 'webview-keyboard-undo', observations, completed: true };
+        }
         await waitFor('three rendered review blocks', s => s.count === 3 && !s.busy && !s.selected);
         await click('filenamePoint');
         await waitFor('focused Webview', s => s.hasFocus);
