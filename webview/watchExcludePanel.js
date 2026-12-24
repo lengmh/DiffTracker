@@ -29,6 +29,66 @@
   let busy = false;
   let leaseId;
   let lifecycle;
+  let operationProgress;
+  let progressVersion=-1;
+  let progressReceivedAt=Date.now();
+  const progressBox=document.getElementById('scope-progress');
+  const progressBar=document.getElementById('scope-progress-bar');
+  const progressPhase=document.getElementById('scope-progress-phase');
+  const progressDetails=document.getElementById('scope-progress-details');
+  const phaseLabels={
+    'validating':'Validating the requested scope',
+    'waiting-confirmation':'Waiting for your confirmation',
+    'saving-settings':'Writing and verifying Workspace settings',
+    'waiting-policy':'Waiting for existing ignore-policy refresh',
+    'preflight':'Checking candidate scope and paths',
+    'draining-events':'Settling existing file events',
+    'preparing-rules':'Preparing monitoring rules and ignore policy',
+    'installing-watchers':'Preparing observation watchers',
+    'classifying-reviews':'Checking retained reviews and baselines',
+    'capturing-baselines':'Scanning and capturing newly included baselines',
+    'persisting':'Preparing durable review state',
+    'committing':'Committing the effective monitoring scope',
+    'checking-coverage':'Verifying observation coverage',
+    'rolling-back':'Restoring prior scope or settings'
+  };
+  const elapsedText=ms=>{
+    const seconds=Math.floor(Math.max(0,ms)/1000);
+    const minutes=Math.floor(seconds/60);
+    return minutes+':'+String(seconds%60).padStart(2,'0');
+  };
+  const renderProgress=()=>{
+    const active=operationProgress?.active;
+    const last=operationProgress?.last;
+    progressBox.hidden=!active&&!last;
+    // The progress indicator is deliberately indeterminate: coverage and
+    // directory discovery can change the work set. Never invent percentages.
+    progressBar.hidden=!active;
+    if(active){
+      progressPhase.textContent=t(phaseLabels[active.phase]||'Monitoring-scope action in progress…');
+      const details=[];
+      if(Number.isFinite(active.inspected))details.push(t('Inspected')+' '+active.inspected);
+      if(Number.isFinite(active.captured))details.push(t('Captured baselines')+' '+active.captured);
+      const delta=Math.max(0,Date.now()-progressReceivedAt);
+      details.push(t('Elapsed')+' '+elapsedText(active.elapsedMs+delta));
+      details.push(t('Current stage')+' '+elapsedText(active.phaseElapsedMs+delta));
+      progressDetails.textContent=details.join(' · ');
+    }else{
+      progressPhase.textContent=last?t('Last scope operation'):'';
+      progressDetails.textContent=last?t('Elapsed')+' '+elapsedText(last.elapsedMs):'';
+    }
+  };
+  const receiveProgress=value=>{
+    if(!value||!Number.isSafeInteger(value.version)||value.version<progressVersion)return;
+    progressVersion=value.version;
+    operationProgress=value;
+    progressReceivedAt=Date.now();
+    renderProgress();
+  };
+  // The elapsed clock is local to the Webview and never polls the filesystem
+  // or extension host. Display the real last phase even while the host waits.
+  if(typeof setInterval==='function')setInterval(()=>{if(operationProgress?.active)renderProgress();},1000);
+
   const updateLifecycleControls = () => {
     const blocked=!!(lifecycle?.blocker || lifecycle?.settingsWritePending || lifecycle?.scopeActionPending || lifecycle?.controllerDisposed);
     for(const id of ['save-apply','apply'])document.getElementById(id).disabled=busy || blocked;
@@ -215,7 +275,11 @@
       }
       leaseId=undefined;setBusy(false);publishDraft();
     }
+    if (message.command === 'scopeProgress') {
+      receiveProgress(message.progress);
+    }
     if (message.command === 'scopeStatus') {
+      receiveProgress(message.operationProgress);
       const cacheNames = message.ignoredCacheDirectories || [];
       document.getElementById('cache-directories').textContent = cacheNames.length
         ? cacheNames.map(name => name + '/').join('  ·  ') : t('No cache defaults enabled');
@@ -246,6 +310,7 @@
       publishDraft();
       status.textContent = JSON.stringify({
         lifecycle: message.lifecycle,
+        operationProgress: operationProgress,
         migration: message.migration,
         requested: message.requested,
         effective: message.effective,

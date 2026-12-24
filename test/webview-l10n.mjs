@@ -176,6 +176,9 @@ for (const language of ['en','zh-cn','zh-Hans','fr']) test('WebView locale ' + l
     assert.equal(scopeUI.sent.at(-1).mode,'rules');
     assert.equal(scopeUI.sent.at(-1).excludes[0].pattern,'**/*.md');
     assert.ok(scopeUI.element('draft-state').textContent.includes(zh?'正在执行':'in progress'));
+    scopeUI.receive({command:'scopeProgress',progress:{version:1,active:{id:1,phase:'preparing-rules',elapsedMs:9000,phaseElapsedMs:8000}}});
+    assert.equal(scopeUI.element('scope-progress-phase').textContent,zh?'正在准备监控规则和忽略策略':'Preparing monitoring rules and ignore policy');
+    assert.match(scopeUI.element('scope-progress-details').textContent,zh?/已用时 0:09/:/Elapsed 0:09/);
     scopeUI.receive({command:'testResult',reason:dangerous,ignored:false});
     assert.equal(scopeUI.element('test-result').textContent,dangerous);
 
