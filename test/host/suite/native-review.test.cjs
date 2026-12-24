@@ -183,8 +183,26 @@ module.exports = async function nativeReviewCheckpoint() {
         await review(KEYS, CURRENT_KEYS);
         await vscode.commands.executeCommand('diffTracker.openDiffDefault', uri(KEYS));
         await until('Webview keyboard Undo tab', () => vscode.window.tabGroups.activeTabGroup.activeTab?.input instanceof vscode.TabInputWebview);
-        const keyboardUndo = await ui('webview-keyboard-undo', KEYS);
+        const undoTracker = KeyPanel.currentPanel.diffTracker;
+        const originalUndo = undoTracker.undoWebviewBlock;
+        const undoResults = [];
+        // Observation only: run the exact production dispatch and mutation,
+        // record its result and source/disk evidence independently of DOM.
+        undoTracker.undoWebviewBlock = async function(receipt, stillOpen) {
+            const result = await originalUndo.apply(this, [receipt, stillOpen]);
+            undoResults.push({ kind: receipt.kind, status: result.status, reason: result.reason,
+                bufferChanged: result.bufferChanged, bufferNeedsSave: result.bufferNeedsSave,
+                sourceDirty: keyDoc.isDirty, sourceRestored: keyDoc.getText()===CURRENT_KEYS,
+                diskMatchesRevert: read(KEYS)===CURRENT_KEYS.replace('alpha=NEW','alpha=old') });
+            console.log('Native Webview Undo real core result:', JSON.stringify(undoResults.at(-1)));
+            return result;
+        };
+        let keyboardUndo;
+        try { keyboardUndo = await ui('webview-keyboard-undo', KEYS); }
+        finally { undoTracker.undoWebviewBlock=originalUndo; }
         assert.equal(keyboardUndo.completed, true);
+        assert.deepEqual(undoResults.map(item=>[item.kind,item.status]),
+            [['keepBlock','success'],['revertBlock','success']], 'native keys reach two and only two successful production Undo actions');
         assert.deepEqual(keyboardUndo.observations.filter(item => item.action).map(item => [item.action, item.count]),
             [['Undo Keep',2],['Undo Revert',2]]);
         assert.equal(await original(KEYS), KEPT_KEYS, 'Undo Keep restored the exact baseline');

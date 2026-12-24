@@ -40,6 +40,20 @@ type WebviewInboundMessage = {
     save?: boolean;
 };
 
+type WebviewActionAck = {
+    command: 'actionAck';
+    requestId: string;
+    filePath: string;
+    viewGeneration: number;
+    ok: boolean;
+    status: ActionResult['status'];
+    bufferChanged: boolean;
+    completedReviewToken?: ReviewToken;
+    undoAvailable: boolean;
+    bufferNeedsSave: boolean;
+    error?: string;
+};
+
 /**
  * Manages a WebviewPanel for displaying diffs using @pierre/diffs library
  */
@@ -58,6 +72,7 @@ export class WebviewDiffPanel {
     private viewGeneration = 0;
     private seenRequests = new Set<string>();
     private activeRequest: string | undefined;
+    private settledActionAck?: WebviewActionAck;
     private lastBlockUndo?: {actionId:string;receipt:BlockReviewUndoReceipt};
     private undoFocusGeneration = 0;
     private currentEdit?: { id: string; draft: CurrentTextEdit };
@@ -199,6 +214,7 @@ export class WebviewDiffPanel {
             this.navigationAnchor = undefined;
             this.seenRequests.clear();
             this.activeRequest = undefined;
+            this.settledActionAck = undefined;
             this.lastBlockUndo = undefined;
         }
         this.filePath = filePath;
@@ -270,6 +286,7 @@ export class WebviewDiffPanel {
             largeFileReminder,
             largeFileReminderToken: largeFileReminder ? this.diffTracker.getLargeFileReminderToken(this.filePath) : undefined,
             mutationBusy: !!this.activeRequest,
+            settledActionAck: this.activeRequest ? undefined : this.settledActionAck,
             editingEnabled: !!vscode.workspace.isTrusted && this.diffTracker.getIsRecording(),
             autoRevealNextChange: vscode.workspace.getConfiguration('diffTracker').get<boolean>('autoRevealNextChange', false),
             fileName,
@@ -492,7 +509,7 @@ export class WebviewDiffPanel {
             return;
         }
 
-        this.panel.webview.postMessage({
+        const ack: WebviewActionAck = {
             command: 'actionAck',
             requestId,
             filePath: this.filePath,
@@ -504,7 +521,12 @@ export class WebviewDiffPanel {
             undoAvailable: ok && this.lastBlockUndo?.actionId===requestId,
             bufferNeedsSave: ok && result?.bufferNeedsSave === true,
             error: ok ? undefined : webviewReason(error instanceof Error ? error.message : String(error ?? 'Unknown error'))
-        });
+        };
+        // The final snapshot can recover an ACK that was delayed or missed.
+        // An earlier idle snapshot does not prove that a newly sent request
+        // settled; only this exact request receipt can unlock it.
+        this.settledActionAck = ack;
+        void this.panel.webview.postMessage(ack);
     }
 
     private updateTheme(): void {
@@ -995,7 +1017,7 @@ export class WebviewDiffPanel {
         let fileDiffMeta = null;
         let pendingMutationRequestId = null;
         let pendingGlobalActionRequestId = null;
-        let waitingForRefresh = false;
+        let waitingForRefresh = null;
         let serverMutationBusy = false;
         let editingEnabled = ${!!vscode.workspace.isTrusted && this.diffTracker.getIsRecording()};
         let autoRevealNextChange = ${vscode.workspace.getConfiguration('diffTracker').get<boolean>('autoRevealNextChange', false)};
@@ -1031,7 +1053,7 @@ export class WebviewDiffPanel {
         }
 
         function isMutationLocked() {
-            return !!draft || !!editRequest || pendingMutationRequestId !== null || waitingForRefresh || serverMutationBusy;
+            return !!draft || !!editRequest || pendingMutationRequestId !== null || waitingForRefresh !== null || serverMutationBusy;
         }
 
         function setToolbarButtonsDisabled(disabled) {
@@ -1950,6 +1972,64 @@ export class WebviewDiffPanel {
             sendGlobalMutation('revertAll');
         });
 
+        function acceptActionAck(message) {
+            if (message.filePath !== filePath || message.viewGeneration !== viewGeneration) { return; }
+            const requestId = typeof message.requestId === 'string' ? message.requestId : undefined;
+            if (!requestId) {
+                return;
+            }
+
+            const requestMeta = pendingRequests.get(requestId);
+            if (!requestMeta) {
+                debugActionFlow('ack-stale', { requestId });
+                return;
+            }
+
+            pendingRequests.delete(requestId);
+            if (pendingMutationRequestId === requestId) {
+                pendingMutationRequestId = null;
+            }
+            if (requestMeta.scope === 'block' && requestMeta.blockId) {
+                pendingBlockActions.delete(requestMeta.blockId);
+            }
+            if (requestMeta.scope === 'global' && pendingGlobalActionRequestId === requestId) {
+                pendingGlobalActionRequestId = null;
+            }
+
+            const ok = message.ok === true;
+            debugActionFlow('ack', {
+                requestId,
+                ok,
+                requestMeta,
+                error: message.error
+            });
+
+            if (!ok) {
+                pendingAutoAdvance = undefined;
+                waitingForRefresh = null;
+                updateToolbarMutationState();
+                const errorMessage = typeof message.error === 'string' ? message.error : t('Unknown error');
+                console.warn('[diff-tracker] action failed', { requestId, error: errorMessage });
+                renderDiff(currentStyle, true);
+                return;
+            }
+
+            if (requestMeta.scope==='block' && message.undoAvailable===true && message.completedReviewToken &&
+                requestMeta.focusEpoch===focusEpoch){
+                lastUndoReceipt={actionId:requestId,token:message.completedReviewToken};
+            }
+            if (requestMeta.command==='undoBlockReview' && message.bufferNeedsSave===true){
+                editStatus.textContent=t('Text restored in the source editor. Save the file to persist Undo.');
+            }
+            if (requestMeta.scope === 'block' && requestMeta.autoAdvance && autoRevealNextChange &&
+                requestMeta.focusEpoch === focusEpoch && message.completedReviewToken) {
+                pendingAutoAdvance = {...requestMeta,completedReviewToken:message.completedReviewToken};
+            }
+            // Keep controls locked until updateData arrives so stale actions cannot fire.
+            waitingForRefresh = requestId;
+            updateToolbarMutationState();
+        }
+
         // Handle messages from extension
         window.addEventListener('message', event => {
             const message = event.data;
@@ -1976,61 +2056,7 @@ export class WebviewDiffPanel {
                 navigation = message.navigation;
                 updateNavigation();
             } else if (message.command === 'actionAck') {
-                if (message.filePath !== filePath || message.viewGeneration !== viewGeneration) { return; }
-                const requestId = typeof message.requestId === 'string' ? message.requestId : undefined;
-                if (!requestId) {
-                    return;
-                }
-
-                const requestMeta = pendingRequests.get(requestId);
-                if (!requestMeta) {
-                    debugActionFlow('ack-stale', { requestId });
-                    return;
-                }
-
-                pendingRequests.delete(requestId);
-                if (pendingMutationRequestId === requestId) {
-                    pendingMutationRequestId = null;
-                }
-                if (requestMeta.scope === 'block' && requestMeta.blockId) {
-                    pendingBlockActions.delete(requestMeta.blockId);
-                }
-                if (requestMeta.scope === 'global' && pendingGlobalActionRequestId === requestId) {
-                    pendingGlobalActionRequestId = null;
-                }
-
-                const ok = message.ok === true;
-                debugActionFlow('ack', {
-                    requestId,
-                    ok,
-                    requestMeta,
-                    error: message.error
-                });
-
-                if (!ok) {
-                    pendingAutoAdvance = undefined;
-                    waitingForRefresh = false;
-                    updateToolbarMutationState();
-                    const errorMessage = typeof message.error === 'string' ? message.error : t('Unknown error');
-                    console.warn('[diff-tracker] action failed', { requestId, error: errorMessage });
-                    renderDiff(currentStyle, true);
-                    return;
-                }
-
-                if (requestMeta.scope==='block' && message.undoAvailable===true && message.completedReviewToken &&
-                    requestMeta.focusEpoch===focusEpoch){
-                    lastUndoReceipt={actionId:requestId,token:message.completedReviewToken};
-                }
-                if (requestMeta.command==='undoBlockReview' && message.bufferNeedsSave===true){
-                    editStatus.textContent=t('Text restored in the source editor. Save the file to persist Undo.');
-                }
-                if (requestMeta.scope === 'block' && requestMeta.autoAdvance && autoRevealNextChange &&
-                    requestMeta.focusEpoch === focusEpoch && message.completedReviewToken) {
-                    pendingAutoAdvance = {...requestMeta,completedReviewToken:message.completedReviewToken};
-                }
-                // Keep controls locked until updateData arrives so stale actions cannot fire.
-                waitingForRefresh = true;
-                updateToolbarMutationState();
+                acceptActionAck(message);
             } else if (message.command === 'updateData') {
                 if (typeof message.viewGeneration !== 'number' || message.viewGeneration < viewGeneration) { return; }
                 const switchedView = message.viewGeneration !== viewGeneration;
@@ -2046,6 +2072,10 @@ export class WebviewDiffPanel {
                     editStatus.textContent = '';
                 }
                 viewGeneration = message.viewGeneration;
+                const settled = message.mutationBusy === true ? undefined : message.settledActionAck;
+                if (!switchedView && settled?.filePath === filePath && settled.viewGeneration === viewGeneration) {
+                    acceptActionAck(settled);
+                }
                 navigation = message.navigation || {};
                 if (switchedView) { container.scrollTop = 0; container.scrollLeft = 0; }
                 reviewToken = message.reviewToken;
@@ -2098,15 +2128,17 @@ export class WebviewDiffPanel {
                 if (typeof message.expandAll === 'boolean') {
                     currentExpandAll = message.expandAll;
                 }
-                waitingForRefresh = false;
-                if (switchedView || !serverMutationBusy) {
+                if (switchedView) {
+                    waitingForRefresh = null;
                     pendingMutationRequestId = null;
                     pendingGlobalActionRequestId = null;
                     pendingRequests.clear();
                     pendingBlockActions.clear();
+                } else if (!serverMutationBusy && settled?.requestId === waitingForRefresh) {
+                    waitingForRefresh = null;
                 }
                 renderDiff(currentStyle, true);
-                if (!serverMutationBusy) {
+                if (!serverMutationBusy && pendingMutationRequestId===null && waitingForRefresh===null) {
                     if (lastUndoReceipt && hasFileChange && (!reviewToken ||
                         ['filePath','epoch','baselineRevision','currentRevision','keepGitContextSignature']
                             .some(key=>reviewToken[key]!==lastUndoReceipt.token[key]))) {

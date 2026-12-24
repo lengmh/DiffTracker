@@ -885,8 +885,9 @@ for (const scenario of ['failed','blurred','disabled','switched','other-revision
             h.state.configuration.autoRevealNextChange=false;
         }
         const completedReviewToken=revert?{...token,currentRevision:'reverted-first'}:{...token,baselineRevision:'kept-first'};
-        ui.receive({command:'actionAck',requestId:req.requestId,filePath,viewGeneration:0,ok:scenario!=='failed',
-            completedReviewToken:scenario==='missing-receipt'?undefined:completedReviewToken});
+        const ack={command:'actionAck',requestId:req.requestId,filePath,viewGeneration:0,ok:scenario!=='failed',
+            completedReviewToken:scenario==='missing-receipt'?undefined:completedReviewToken};
+        ui.receive(ack);
         lines=[3];
         if(revert){
             change.currentContent='a\nb\nexternal content\n';
@@ -896,7 +897,7 @@ for (const scenario of ['failed','blurred','disabled','switched','other-revision
             token={...token,baselineRevision:'kept-first',...(scenario==='other-revision'?{currentRevision:'new-external-edit'}:{})};
         }
         h.panel.sendDataUpdate();
-        const final=h.messages.at(-1);
+        const final={...h.messages.at(-1),settledActionAck:ack};
         if(scenario==='switched'){final.viewGeneration=1;}
         ui.receive(final);
         const row=ui.elements.get('diff-container').children[0];
@@ -933,6 +934,13 @@ for (const [platform,action] of [['Win32','keepBlock'],['MacIntel','revertBlock'
         undoChord({});
         const undo=ui.sent.at(-1);
         assert.equal(undo.command,'undoBlockReview');assert.equal(undo.undoActionId,actionRequest.requestId);
+        // A snapshot issued before the host receives the new Undo request
+        // may arrive after the client sent it. It cannot settle that request.
+        panel.sendDataUpdate();const oldIdle=h.messages.at(-1);
+        assert.equal(oldIdle.viewGeneration,undo.viewGeneration);assert.equal(oldIdle.mutationBusy,false);
+        ui.receive(oldIdle);
+        assert.equal(ui.elements.get('btn-keep-all').disabled,true,'old idle snapshot cannot drop the new Undo request');
+
         let calls=0;
         h.tracker.undoWebviewBlock=async(receipt,stillOpen)=>{
             calls++;assert.equal(stillOpen(),true);assert.equal(receipt.kind,action);
@@ -945,7 +953,10 @@ for (const [platform,action] of [['Win32','keepBlock'],['MacIntel','revertBlock'
         };
         const previous=h.messages.length;
         await panel.handleMessage(undo);
-        for(const message of h.messages.slice(previous))ui.receive(message);
+        for(const msg of h.messages.slice(previous)) {
+            if(action==='revertBlock' && msg.command==='actionAck'){continue;}
+            ui.receive(msg);
+        }
         assert.equal(calls,1);
         assert.equal(ui.elements.get('btn-keep-all').disabled,false);
         if(action==='revertBlock')assert.match(ui.elements.get('edit-status').textContent,/Save the file/);
@@ -1080,9 +1091,10 @@ for (const isDeleted of [false, true]) {
         assert.equal(request.command, 'keepAll');
         assert.equal(ui.elements.get('btn-keep-all').disabled, true);
         assert.deepEqual(JSON.parse(JSON.stringify(request.reviewToken)),reviewToken);
-        ui.receive({ command: 'actionAck', requestId: request.requestId, ok: true,filePath,viewGeneration:0 });
+        const ack={ command: 'actionAck', requestId: request.requestId, ok: true,filePath,viewGeneration:0 };
+        ui.receive(ack);
         assert.equal(ui.elements.get('btn-keep-all').disabled, true, 'wait for refreshed state after success');
-        ui.receive({ ...payload, hasFileChange: false });
+        ui.receive({ ...payload, hasFileChange: false, settledActionAck:ack });
         assert.match(ui.elements.get('diff-container').innerHTML, /No changes detected/);
         assert.equal(ui.elements.get('btn-keep-all').disabled, true, 'review completed, no pending target');
     });
@@ -2496,11 +2508,12 @@ await test('large-file reminder success preserves the retained review notice and
     const ui = runInline(h.panel.getHtmlContent());
     ui.click('btn-keep-all');
     const request = ui.sent[0];
-    ui.receive({ command: 'actionAck', requestId: request.requestId, ok: true, filePath, viewGeneration: 0 });
+    const ack={ command: 'actionAck', requestId: request.requestId, ok: true, filePath, viewGeneration: 0 };
+    ui.receive(ack);
     assert.equal(ui.elements.get('btn-keep-all').disabled, true, 'wait for authoritative refresh');
     h.state.changes[0].largeFileReminder.pending = false;
     h.panel.sendDataUpdate();
-    ui.receive(h.messages.at(-1));
+    ui.receive({...h.messages.at(-1),settledActionAck:ack});
     assert.match(ui.notice(), /reminder acknowledged/i);
     assert.match(ui.notice(), /prior review remains pending/i);
     assert.equal(ui.elements.get('btn-keep-all').hidden, true);
@@ -2781,11 +2794,20 @@ await test('old acknowledgement cannot unlock a new DOM request',()=>{
     ui.receive({command:'actionAck',requestId:ui.sent[0].requestId,ok:false,filePath,viewGeneration:0});
     assert.equal(ui.elements.get('btn-keep-all').disabled,false);
 });
-await test('mid-action authoritative update keeps DOM busy until completion update',()=>{
+await test('mid-action and uncorrelated idle snapshots stay locked until the matching completion',()=>{
     const h=harness(),ui=runInline(h.panel.getHtmlContent());ui.click('btn-keep-all');
-    h.panel.activeRequest='active';h.panel.sendDataUpdate();ui.receive(h.messages[0]);
+    const requestId=ui.sent[0].requestId;
+    h.panel.activeRequest=requestId;h.panel.sendDataUpdate();ui.receive(h.messages[0]);
     assert.equal(ui.elements.get('btn-keep-all').disabled,true);
-    ui.receive({...h.messages[0],mutationBusy:false});assert.equal(ui.elements.get('btn-keep-all').disabled,false);
+    ui.receive({...h.messages[0],mutationBusy:false});
+    assert.equal(ui.elements.get('btn-keep-all').disabled,true,'idle alone is not proof of completion');
+    const ack={command:'actionAck',filePath,viewGeneration:0,requestId,ok:true};
+    ui.receive(ack);
+    assert.equal(ui.elements.get('btn-keep-all').disabled,true);
+    ui.receive({...h.messages[0],mutationBusy:false});
+    assert.equal(ui.elements.get('btn-keep-all').disabled,true,'a queued idle snapshot is not the final result');
+    ui.receive({...h.messages[0],mutationBusy:false,settledActionAck:ack});
+    assert.equal(ui.elements.get('btn-keep-all').disabled,false);
 });
 await test('CodeLens and tree carry captured review tokens for block/file/batch actions',async()=>{
     const h=harness();h.tracker.getChangeBlocks=()=>[{blockId:'block',startLine:1,endLine:1}];
