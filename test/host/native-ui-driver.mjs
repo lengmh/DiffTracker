@@ -11,7 +11,7 @@ const ACTION = 'Open Native Review Snapshot';
 const TIMEOUT = 20_000;
 const OPERATIONS = new Set([
     'quick-diff-state', 'click-quick-diff', 'multi-diff-state', 'focus-multi-diff', 'pick-native-file',
-    'click-native-action', 'undo-in-editor', 'webview-keyboard-review', 'webview-keyboard-undo', 'click-monitoring-notice', 'native-localization'
+    'click-native-action', 'undo-in-editor', 'webview-keyboard-review', 'webview-keyboard-undo', 'click-monitoring-notice', 'native-localization', 'rendered-diff-hover'
 ]);
 const NATIVE_ACTIONS = new Set([
     'Keep Selected Whole Block', 'Revert Selected Whole Block', 'Keep Reviewed File', 'Revert Reviewed File'
@@ -293,6 +293,38 @@ function inspectWorkbench(request) {
         result.nativeMoreReview = all('.monaco-menu .action-label').filter(visible).map(label)
             .filter(value => value.includes(reviewTitle));
     }
+    if (request.kind === 'rendered-diff-hover') {
+        const workbenches=all('.monaco-workbench').filter(visible);
+        result.hoverWorkbenchThemes=workbenches.map(element=>[...element.classList].filter(name=>
+            ['vs','vs-dark','hc-black','hc-light'].includes(name)));
+        // VS Code's syntax renderer emits real spans separated by BR nodes.
+        // Read the rendered source, not the provider's Markdown string.
+        const blocks=all('.monaco-hover .monaco-tokenized-source, .workbench-hover-container .monaco-tokenized-source')
+            .filter(visible);
+        result.hoverCodeBlocks=blocks.map(block=>{
+            const rows=[{text:'',tokens:[]}];
+            for(const node of block.childNodes){
+                if(node.nodeName==='BR'){rows.push({text:'',tokens:[]});continue;}
+                const row=rows.at(-1), value=node.textContent||'';
+                row.text+=value;
+                if(node.nodeType===1&&visible(node)){
+                    row.tokens.push({text:value,color:getComputedStyle(node).color,
+                        tokenClass:String(node.className)});
+                }
+            }
+            while(rows.length>1&&!rows.at(-1).text){rows.pop();}
+            return rows;
+        });
+        const matches=result.hoverCodeBlocks.filter(rows=>rows.length===2&&rows[0].text==='- alpha=old'&&rows[1].text==='+ alpha=NEW');
+        result.hoverMatches=matches.length;
+        if(matches.length===1){
+            const rows=matches[0];
+            const removed=rows[0].tokens.find(token=>token.text.includes('alpha=old'));
+            const added=rows[1].tokens.find(token=>token.text.includes('alpha=NEW'));
+            result.renderedDiff={rows:rows.map(row=>row.text),removedColor:removed?.color,addedColor:added?.color,
+                removedToken:removed?.tokenClass,addedToken:added?.tokenClass};
+        }
+    }
     if (request.kind === 'monitoring-notice') {
         const allButtons = all('.notification-toast .notification-list-item-buttons-container .monaco-button, .notification-toast .notification-list-item-buttons-container button')
             .filter(visible);
@@ -396,6 +428,9 @@ export async function runNativeUiDriver(portText, operation, argument) {
     }
     if (operation === 'native-localization' && !/^(en|zh-cn):(stopped|recording)$/.test(argument ?? '')) {
         throw new Error('native-localization requires an exact locale and recording mode');
+    }
+    if (operation === 'rendered-diff-hover' && !['vs','vs-dark','hc-black'].includes(argument)) {
+        throw new Error('rendered-diff-hover accepts only the three dedicated built-in theme fixtures');
     }
     if (operation === 'click-monitoring-notice' && !MONITORING_ACTIONS.has(argument)) {
         throw new Error('click-monitoring-notice requires an exact safe monitoring action title');
@@ -503,6 +538,15 @@ export async function runNativeUiDriver(portText, operation, argument) {
                 await cdp.send('Input.dispatchKeyEvent',{type,key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
             }
             return {operation,locale,mode,title:before.nativeHeading,toolbar:before.nativeToolbar,tooltip,menu};
+        }
+        if (operation === 'rendered-diff-hover') {
+            const state=await until('visible sequential removed and added hover lines with actual theme token colors',async()=>{
+                const value=await inspect('rendered-diff-hover');
+                const diff=value.renderedDiff;
+                return value.hoverWorkbenchThemes.some(themes=>themes.includes(argument))&&value.hoverMatches===1&&
+                    diff?.removedColor&&diff.addedColor&&diff.removedColor!==diff.addedColor?value:undefined;
+            });
+            return {operation,theme:argument,...state.renderedDiff};
         }
         if (operation === 'click-monitoring-notice') {
             const before = await until('one stable rendered monitoring notification button', async () => {

@@ -95,6 +95,49 @@ exports.run = async()=>{
         assert.match(markdown.value,/- alpha=old\n\+ alpha=NEW/);
         assert.notEqual(markdown.isTrusted,true);
         results.push({sourceNavigation:lenses.map(lens=>lens.command.title),hover:true});
+        // The provider assertion above cannot prove that the workbench
+        // actually tokenizes and displays the Markdown diff. Drive the
+        // existing editor Hover command in the real installed profile.
+        if(!zh){
+            const themes=[
+                {id:'Light+',kind:vscode.ColorThemeKind.Light,css:'vs'},
+                {id:'Dark+',kind:vscode.ColorThemeKind.Dark,css:'vs-dark'},
+                {id:'Default High Contrast',kind:vscode.ColorThemeKind.HighContrast,css:'hc-black'}
+            ];
+            const builtIn=vscode.extensions.getExtension('vscode.theme-defaults');
+            assert.ok(builtIn,'VS Code built-in themes are installed');
+            const workbench=vscode.workspace.getConfiguration('workbench');
+            const previousTheme=workbench.inspect('colorTheme').globalValue;
+            const rendered=[];
+            try{
+                for(const theme of themes){
+                    assert.ok(builtIn.packageJSON.contributes.themes.some(item=>item.id===theme.id),theme.id);
+                    await vscode.commands.executeCommand('editor.action.hideHover');
+                    await workbench.update('colorTheme',theme.id,vscode.ConfigurationTarget.Global);
+                    await until('actual active theme '+theme.id,()=>vscode.window.activeColorTheme.kind===theme.kind);
+                    const active=await vscode.window.showTextDocument(document,{preview:false});
+                    active.selection=new vscode.Selection(1,0,1,0);
+                    active.revealRange(new vscode.Range(1,0,1,0));
+                    await vscode.commands.executeCommand('editor.action.showHover');
+                    const {stdout}=await promisify(execFile)(process.env.DT_NATIVE_NODE,[
+                        process.env.DT_NATIVE_UI_DRIVER,process.env.DT_NATIVE_CDP_PORT,'rendered-diff-hover',theme.css
+                    ],{timeout:25_000,maxBuffer:1024*1024});
+                    const evidence=JSON.parse(stdout);
+                    assert.deepEqual(evidence.rows,['- alpha=old','+ alpha=NEW']);
+                    assert.ok(evidence.removedColor&&evidence.addedColor&&evidence.removedColor!==evidence.addedColor);
+                    assert.equal(evidence.theme,theme.css);
+                    rendered.push({id:theme.id,...evidence});
+                    await vscode.commands.executeCommand('editor.action.hideHover');
+                }
+            }finally{
+                await vscode.commands.executeCommand('editor.action.hideHover');
+                await workbench.update('colorTheme',previousTheme,vscode.ConfigurationTarget.Global);
+            }
+            assert.equal(document.getText(),after);
+            assert.equal(fs.readFileSync(uri.fsPath,'utf8'),after);
+            results.push({renderedDiffHover:rendered});
+            console.log('PASS HOST ISSUE-107 visible syntax-highlighted diff Hover in light/dark/high contrast themes',JSON.stringify(rendered));
+        }
     }finally{await vscode.commands.executeCommand('diffTracker.stopRecording');}
     // The localized Manage button is exercised in the actual production
     // notification after an invalid, disposable scope request.
