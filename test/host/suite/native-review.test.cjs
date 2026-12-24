@@ -6,6 +6,10 @@ const { promisify } = require('node:util');
 const vscode = require('vscode');
 
 const A = 'native-a.txt', B = 'native-b.txt';
+const KEYS = 'native-webview-keys.txt';
+const BASE_KEYS = 'header\nalpha=old\nseparator one\nbeta=old\nseparator two\ngamma=old\nfooter\n';
+const CURRENT_KEYS = BASE_KEYS.replace(/=old/g,'=NEW');
+const KEPT_KEYS = BASE_KEYS.replace('beta=old','beta=NEW');
 const BASE_A = 'header\nalpha value=old\nseparator\nbeta value=old\nfooter\n';
 const BASE_B = 'b header\nbeta value=old\nb footer\n';
 const CURRENT_A = 'header\nalpha value=NEW\nseparator\nbeta value=NEW\nfooter\n';
@@ -141,6 +145,80 @@ module.exports = async function nativeReviewCheckpoint() {
 
     let scenarioFailure;
     try {
+        // Actual Webview keyboard acceptance runs before the Native snapshot
+        // scenarios, on its own captured fixture. The CDP driver observes UI
+        // state and sends trusted key presses, never backend commands/tokens.
+        assert.equal(await original(KEYS), BASE_KEYS);
+        const keyDoc = await vscode.workspace.openTextDocument(uri(KEYS));
+        const keyEdit = new vscode.WorkspaceEdit();
+        keyEdit.replace(keyDoc.uri, new vscode.Range(keyDoc.positionAt(0), keyDoc.positionAt(BASE_KEYS.length)), CURRENT_KEYS);
+        assert.equal(await vscode.workspace.applyEdit(keyEdit), true);
+        await saveRealDocument(KEYS, CURRENT_KEYS);
+        await review(KEYS, CURRENT_KEYS);
+        await config.update('autoRevealNextChange', true, vscode.ConfigurationTarget.Workspace);
+        await vscode.commands.executeCommand('diffTracker.openDiffDefault', uri(KEYS));
+        await until('Webview keyboard review tab', () => vscode.window.tabGroups.activeTabGroup.activeTab?.input instanceof vscode.TabInputWebview);
+        const keyboard = await ui('webview-keyboard-review', KEYS);
+        assert.equal(keyboard.completed, true);
+        assert.deepEqual(keyboard.observations.map(item=>item.selection),
+            ['Change 1 of 3','Change 2 of 3','Change 3 of 3','Change 3 of 3','Change 2 of 3','Change 2 of 2','Change 1 of 1']);
+        await cleared(KEYS);
+        assert.equal(read(KEYS), KEPT_KEYS, 'only selected beta is kept; gamma and alpha revert');
+        assert.equal(await original(KEYS), KEPT_KEYS, 'keyboard Keep advances only the explicitly selected baseline');
+        const { WebviewDiffPanel: KeyPanel } = require('../../../out/webviewDiffPanel.js');
+        KeyPanel.currentPanel?.dispose();
+        console.log('PASS HOST-WEBVIEW keyboard input, split/unified, manual bounds, Keep/Revert and successful auto advance', JSON.stringify(keyboard.observations));
+
+        // The real Webview Undo is intentionally distinct from a global
+        // Recovery command: Keep restores the baseline, Revert restores the
+        // source buffer, leaving the previous disk save untouched.
+        assert.equal(vscode.workspace.getConfiguration('files', keyDoc.uri).get('autoSave'), 'off');
+        const replaceKeyText = async content => {
+            const edit = new vscode.WorkspaceEdit();
+            edit.replace(keyDoc.uri, new vscode.Range(keyDoc.positionAt(0), keyDoc.positionAt(keyDoc.getText().length)), content);
+            assert.equal(await vscode.workspace.applyEdit(edit), true);
+        };
+        await replaceKeyText(CURRENT_KEYS);
+        await saveRealDocument(KEYS, CURRENT_KEYS);
+        await review(KEYS, CURRENT_KEYS);
+        await vscode.commands.executeCommand('diffTracker.openDiffDefault', uri(KEYS));
+        await until('Webview keyboard Undo tab', () => vscode.window.tabGroups.activeTabGroup.activeTab?.input instanceof vscode.TabInputWebview);
+        const undoTracker = KeyPanel.currentPanel.diffTracker;
+        const originalUndo = undoTracker.undoWebviewBlock;
+        const undoResults = [];
+        // Observation only: run the exact production dispatch and mutation,
+        // record its result and source/disk evidence independently of DOM.
+        undoTracker.undoWebviewBlock = async function(receipt, stillOpen) {
+            const result = await originalUndo.apply(this, [receipt, stillOpen]);
+            undoResults.push({ kind: receipt.kind, status: result.status, reason: result.reason,
+                bufferChanged: result.bufferChanged, bufferNeedsSave: result.bufferNeedsSave,
+                sourceDirty: keyDoc.isDirty, sourceRestored: keyDoc.getText()===CURRENT_KEYS,
+                diskMatchesRevert: read(KEYS)===CURRENT_KEYS.replace('alpha=NEW','alpha=old') });
+            console.log('Native Webview Undo real core result:', JSON.stringify(undoResults.at(-1)));
+            return result;
+        };
+        let keyboardUndo;
+        try { keyboardUndo = await ui('webview-keyboard-undo', KEYS); }
+        finally { undoTracker.undoWebviewBlock=originalUndo; }
+        assert.equal(keyboardUndo.completed, true);
+        assert.deepEqual(undoResults.map(item=>[item.kind,item.status]),
+            [['keepBlock','success'],['revertBlock','success']], 'native keys reach two and only two successful production Undo actions');
+        assert.deepEqual(keyboardUndo.observations.filter(item => item.action).map(item => [item.action, item.count]),
+            [['Undo Keep',2],['Undo Revert',2]]);
+        assert.equal(await original(KEYS), KEPT_KEYS, 'Undo Keep restored the exact baseline');
+        assert.equal(keyDoc.getText(), CURRENT_KEYS, 'Undo Revert restored the exact source buffer');
+        assert.equal(keyDoc.isDirty, true, 'Webview Undo Revert matches native editor Undo and does not save');
+        assert.equal(read(KEYS), CURRENT_KEYS.replace('alpha=NEW','alpha=old'),
+            'Undo Revert leaves the previous disk save untouched');
+        await review(KEYS, CURRENT_KEYS);
+        console.log('PASS HOST-WEBVIEW Ctrl+Z exact Keep baseline and Revert dirty source buffer, one-step Undo', JSON.stringify(keyboardUndo.observations));
+        // Restore the keyboard fixture and settings for the existing scenarios.
+        KeyPanel.currentPanel?.dispose();
+        await replaceKeyText(KEPT_KEYS);
+        await saveRealDocument(KEYS, KEPT_KEYS);
+        await cleared(KEYS);
+        await config.update('autoRevealNextChange', previousReveal, vscode.ConfigurationTarget.Workspace);
+
         // Native UI acceptance needs two acknowledged working-document edits.
         // Unopened native notification delivery is exercised by its dedicated
         // Host contracts; a raw setup write has no watcher-registration fence.
@@ -597,7 +675,7 @@ module.exports = async function nativeReviewCheckpoint() {
             // exit before starting the main suite's untouched fresh profile.
             await vscode.commands.executeCommand('workbench.action.closeQuickOpen');
             await vscode.commands.executeCommand('diffTracker.stopRecording');
-            for (const [name, content] of [[A, BASE_A], [B, BASE_B]]) {
+            for (const [name, content] of [[A, BASE_A], [B, BASE_B], [KEYS, BASE_KEYS]]) {
                 const document = vscode.workspace.textDocuments.find(candidate => candidate.uri.scheme === 'file' &&
                     candidate.uri.fsPath === uri(name).fsPath && !candidate.isClosed);
                 if (document) {

@@ -86,6 +86,8 @@ Code Diff Tracker 是一个 VS Code 扩展，用来记录本地工作区文件�
 
 `Code Diff Tracker: Recheck Observation Coverage` 可从命令面板或 Settings → Tools 执行。它适用于正在录制、基线已就绪的已配置范围：重装失效监听，并按原审阅基线进行一次有界核对，保留文本、不透明和未知待审状态。停止录制、存在待处理范围或恢复操作、编辑器有未保存修改时会拒绝执行。核对期间有文件活动、覆盖不受支持或资源超限时，覆盖缺口继续可见；解决原因后可重试。范围操作会自动完成本次必要核对；未解决的观察故障仍可通过 Recheck 按原基线重试：没有变化的文件不再作为 Unknown 显示；真正缺少原始内容的文件仍须在覆盖验证成功后单独确认 Reset。该命令不接受修改、不重建基线，也不写回工作区文件。
 
+**Webview 快捷键审阅：** 点击变更行或块旁的按钮区域，也可以按 **Alt+↑ / Alt+↓**（macOS 为 **⌥↑ / ⌥↓**）选中待审变更块。选中后，块旁按钮显示边框，工具栏显示当前位置。按 **Alt+Y** 保留、**Alt+N** 撤销（macOS 为 **⌥Y / ⌥N**）。快捷键只在当前聚焦的 Webview 审阅中生效；未选中变更块、正在输入或编辑草稿时，不会保留或撤销。开启 `diffTracker.autoRevealNextChange` 后，单块审阅成功时自动选中本文件下一处待审变更。 在同一个聚焦的 Webview 中按 **Ctrl+Z**（macOS 为 **⌘Z**），可以撤回最近一次成功的单块审阅：撤回保留恢复之前的审阅基线，不修改源码；撤回撤销将之前的文本恢复到源码编辑器缓冲区，需保存才能写入磁盘（自动保存也可能完成保存）。只支持一步，切换文件或审阅上下文失效后不可用，不影响其他文本编辑或批量操作。
+
 ### 在 Webview 内编辑当前文本
 
 记录期间，在受信任的本地工作区打开已保存、可写的文本修改。双击当前版本中的文字即可原地编辑，也可以点 **编辑当前文本**。并排视图在右侧编辑，左侧原文只读。合并视图使用整行宽度编辑当前文本，删除行不能编辑。编辑时行号和差异底色随输入更新。点 **预览** 可查看完整差异，点 **继续编辑** 可回到输入处。
@@ -287,7 +289,7 @@ code --install-extension lengmh.code-diff-tracker
 | `diffTracker.ignoredCacheDirectories` | `["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"]` | 规则模式下默认忽略的缓存目录名 |
 | `diffTracker.onlyRecordReviewableText` | `true` | 新文件默认只记录由文本编辑器打开、可写且可安全审阅的文本 |
 | `diffTracker.reviewableTextExtensions` | `[]` | 仅文本模式下额外允许的文本后缀，例如 `.svg` |
-| `diffTracker.autoRevealNextChange` | `false` | 行内保留或撤销一块后，定位到本文件下一处待审修改 |
+| `diffTracker.autoRevealNextChange` | `false` | 行内或 Webview 保留或撤销一块后，定位到本文件下一处待审修改 |
 | `diffTracker.autoOpenNextPendingFile` | `false` | 单文件审阅成功且无剩余待审内容后，自动打开下一个待审文件 |
 | `diffTracker.enableSourceTracking` | `false` | 为 Vibe Coding Only 开启实验性来源提示；关闭时仍保留基线未知和观察覆盖警告 |
 | `diffTracker.onlyTrackAutomatedChanges` | `false` | 记录外部及显式自动化改动；来源不明的编辑保留待审，不自动接受 |

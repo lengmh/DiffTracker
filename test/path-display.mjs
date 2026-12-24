@@ -24,6 +24,7 @@ function runtime(style) {
         workspace: {
             workspaceFolders: folders,
             textDocuments: [],
+            getConfiguration: () => ({ get: (_key, fallback) => fallback }),
             getWorkspaceFolder(uri) {
                 return folders.find(folder => uri.fsPath.startsWith(folder.uri.fsPath + path[style].sep));
             }

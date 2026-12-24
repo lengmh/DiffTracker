@@ -97,6 +97,8 @@ Code Diff Tracker uses the VS Code display language. Choose Simplified Chinese (
 7. Use **Revert File** / **Revert Text Changes** for eligible text, or **Acknowledge Read-only Change** for eligible opaque changes.
 8. Stop recording when you no longer want to track changes. Existing pending reviews keep the last captured content, including after reload; later edits, deletions and new files are not added. Keep/Revert still verify the actual file and editor, and refuse stale review without overwriting newer edits or refreshing the stopped snapshot. Start explicitly captures a new baseline and resumes recording.
 
+**Webview keyboard review:** Click a changed line or block controls, or use **Alt+↑ / Alt+↓** (**⌥↑ / ⌥↓** on macOS), to select a pending block. The selected controls are outlined and the toolbar shows its position. Then press **Alt+Y** to Keep or **Alt+N** to Revert (**⌥Y / ⌥N** on macOS). These shortcuts work only in the focused Webview review, not in text inputs or while editing a draft. No block is accepted or reverted without selection. Enable `diffTracker.autoRevealNextChange` to select the next pending block in the same file after a successful single-block review. Press **Ctrl+Z** (**⌘Z** on macOS) in the same focused Webview to undo the last successful single-block review: Undo Keep restores the prior review baseline without changing the source; Undo Revert restores the earlier text in the source editor buffer, which must be saved to persist (Auto Save may do so). This is one-step, unavailable after switching file or losing the review context, and never undoes unrelated text or batch actions.
+
 When stopped, opening Side-by-Side Diff uses a read-only Review Snapshot. Already-open **Live File** diffs remain normal VS Code views of working files; reopen **Native Review Snapshot** from the changed file’s context menu to see the stopped capture.
 
 **Clear Pending Diffs** (command ID `diffTracker.clearDiffs`) resets the baseline to the current workspace while recording. When recording is stopped, it clears saved pending diffs, review evidence and Undo history and remains stopped, including after reload. It does not modify workspace files, dirty buffers or observation coverage.
@@ -322,7 +324,7 @@ code --install-extension lengmh.code-diff-tracker
 | `diffTracker.ignoredCacheDirectories` | `["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"]` | Directory names ignored by default in Rules mode |
 | `diffTracker.onlyRecordReviewableText` | `true` | Record new writable, supported text files that normally open in the text editor |
 | `diffTracker.reviewableTextExtensions` | `[]` | Allow additional text suffixes such as `.svg` in text-only mode |
-| `diffTracker.autoRevealNextChange` | `false` | After a single inline Keep or Revert, reveal the next pending block in this file |
+| `diffTracker.autoRevealNextChange` | `false` | After a single inline or Webview Keep or Revert, reveal the next pending block in this file |
 | `diffTracker.autoOpenNextPendingFile` | `false` | Open the next pending file after successful single-file review, only when the current file has no remaining review |
 | `diffTracker.enableSourceTracking` | `false` | Opt in to experimental source hints for Vibe Coding Only; baseline and coverage warnings remain visible when off |
 | `diffTracker.onlyTrackAutomatedChanges` | `false` | Track external/tagged automation edits while retaining uncertain editor edits for explicit review |

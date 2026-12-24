@@ -500,6 +500,7 @@
   "Only supported UTF-8 text up to 5 MiB can be applied": "只能应用 5 MiB 以内受支持的 UTF-8 文本",
   "The edit could not be completed. Check the source editor and copy your draft.": "编辑未完成，请检查源码编辑器并复制草稿。",
   "Cannot undo Keep because the file, baseline or session changed": "文件、基线或会话已变化，无法撤回保留操作",
+  "This review is no longer available to undo": "该审阅操作已无法撤回",
   "Could not restore the review; the accepted baseline was retained": "未能恢复待审修改，已保留接受后的基线",
   "Editor buffer changed but saving failed; pending review retained": "编辑器缓冲区已改变，但保存失败；待审变化已保留",
   "Session changed during revert": "撤销期间会话发生变化",
