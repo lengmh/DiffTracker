@@ -7014,6 +7014,40 @@ test('ISSUE-66 text filter preserves historical and dirty Unknown evidence',asyn
     assert.equal(pending(dirty)?.reviewKind,'unknown');
 });
 
+for(const action of ['keep','revert','keep-external']) test(`ISSUE-114 exact block receipt ${action}`,async()=>{
+    const p=file();seed(p,'a\nseparator\nb\n','A\nseparator\nB\n');await scan(p);
+    const before=tracker.getReviewToken(p),block=tracker.getChangeBlocks(p)[0];
+    assert.equal(tracker.getChangeBlocks(p).length,2);
+    if(action==='keep-external'){
+        const originalRefresh=tracker.refreshAfterKeep.bind(tracker);
+        tracker.refreshAfterKeep=async(...args)=>{
+            fs.writeFileSync(p,'A\nseparator\nexternal\n');
+            return originalRefresh(...args);
+        };
+    }
+    const result=action==='revert'?await tracker.revertBlock(p,block.blockId,before):
+        await tracker.keepBlock(p,block.blockId,before);
+    assert.equal(result.status,'success',result.reason);
+    const receipt=result.completedReviewToken;
+    assert.equal(receipt.filePath,p);
+    assert.equal(receipt.epoch,before.epoch);
+    if(action==='revert'){
+        assert.equal(receipt.baselineRevision,before.baselineRevision);
+        assert.equal(receipt.currentRevision,tracker.getReviewToken(p).currentRevision);
+        assert.notEqual(receipt.currentRevision,before.currentRevision);
+        assert.equal(disk(p),'a\nseparator\nB\n');
+    }else{
+        assert.equal(receipt.currentRevision,before.currentRevision);
+        assert.notEqual(receipt.baselineRevision,before.baselineRevision);
+        assert.equal(receipt.baselineRevision,tracker.getReviewToken(p).baselineRevision);
+        if(action==='keep-external'){
+            assert.notEqual(receipt.currentRevision,tracker.getReviewToken(p).currentRevision,
+                'receipt describes the reviewed current content, never a same-side later refresh');
+            assert.equal(disk(p),'A\nseparator\nexternal\n');
+        }else assert.deepEqual(receipt,tracker.getReviewToken(p));
+    }
+});
+
 if(process.env.DT_TEST_FILTER) {const selected=tests.filter(t=>t.name.includes(process.env.DT_TEST_FILTER));tests.splice(0,tests.length,...selected);}
 if(process.env.DT_EXPECT_LEGACY_REJECTION==='1') { const selected=tests.filter(t=>t.name.startsWith('SCHEMA-DOWNGRADE '));tests.splice(0,tests.length,...selected); }
 if(process.env.DT_PARENT_ONLY==='1') { const selected=tests.filter(t=>t.name.startsWith('PARENT '));tests.splice(0,tests.length,...selected); }

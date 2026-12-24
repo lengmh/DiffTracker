@@ -845,6 +845,7 @@ for (const action of ['keepBlock','revertBlock']) for (const enabled of [false,t
                 token={...token,currentRevision:'reverted-last'};
                 lines=[1,3];
             }
+            h.state.result={status:'success',filePath,completedReviewToken:token};
             h.state.trackListeners[0]({changedFiles:[filePath],removedFiles:[]});
             ui.receive(h.messages.at(-1));
             assert.equal(rows().some(row=>row.classList.contains('is-selected')),false,
@@ -864,7 +865,7 @@ for (const action of ['keepBlock','revertBlock']) for (const enabled of [false,t
     });
 }
  
-for (const scenario of ['failed','blurred','disabled','switched','other-revision']) {
+for (const scenario of ['failed','blurred','disabled','switched','other-revision','extra-revert','missing-receipt']) {
     await test(`ISSUE-114 auto advance refuses ${scenario} review state`, () => {
         const change={filePath,fileName:'empty.m',originalContent:'a\nb\nc\n',currentContent:'A\nb\nC\n',reviewKind:'text'};
         const h=harness(change);
@@ -873,17 +874,26 @@ for (const scenario of ['failed','blurred','disabled','switched','other-revision
         h.tracker.getReviewToken=()=>token;
         h.state.configuration.autoRevealNextChange=true;
         const ui=runInline(h.panel.getHtmlContent());
+        const revert=scenario==='extra-revert';
         pressReviewKey(ui,'ArrowDown');
-        pressReviewKey(ui,'KeyY');
+        pressReviewKey(ui,revert?'KeyN':'KeyY');
         const req=ui.sent.at(-1);
         if(scenario==='blurred'){ui.listeners.blur();}
         if(scenario==='disabled'){
             ui.receive({command:'updateReviewPreferences',autoRevealNextChange:false});
             h.state.configuration.autoRevealNextChange=false;
         }
-        ui.receive({command:'actionAck',requestId:req.requestId,filePath,viewGeneration:0,ok:scenario!=='failed'});
-        lines=[3];change.originalContent='A\nb\nc\n';
-        token={...token,baselineRevision:'kept-first',...(scenario==='other-revision'?{currentRevision:'new-external-edit'}:{})};
+        const completedReviewToken=revert?{...token,currentRevision:'reverted-first'}:{...token,baselineRevision:'kept-first'};
+        ui.receive({command:'actionAck',requestId:req.requestId,filePath,viewGeneration:0,ok:scenario!=='failed',
+            completedReviewToken:scenario==='missing-receipt'?undefined:completedReviewToken});
+        lines=[3];
+        if(revert){
+            change.currentContent='a\nb\nexternal content\n';
+            token={...token,currentRevision:'new-external-edit'};
+        }else{
+            change.originalContent='A\nb\nc\n';
+            token={...token,baselineRevision:'kept-first',...(scenario==='other-revision'?{currentRevision:'new-external-edit'}:{})};
+        }
         h.panel.sendDataUpdate();
         const final=h.messages.at(-1);
         if(scenario==='switched'){final.viewGeneration=1;}

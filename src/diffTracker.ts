@@ -488,6 +488,9 @@ export interface ActionResult {
     filePath: string;
     reason?: string;
     bufferChanged?: boolean;
+    /** Exact intended successful block result, not a later observed refresh.
+     * It is only a navigation receipt, never authorization for a mutation. */
+    completedReviewToken?: ReviewToken;
 }
 
 export interface BatchActionResult {
@@ -15309,7 +15312,8 @@ export class DiffTracker {
             this.pendingWriteFiles.delete(filePath);
             this.updateTrackedDiff(filePath, nextText);
             this.schedulePersistState();
-            return this.actionResult(filePath, 'success', undefined, true);
+            return {...this.actionResult(filePath, 'success', undefined, true),
+                completedReviewToken:{...review,currentRevision:this.revision(nextText,true)}};
         } catch {
             const bufferChanged = !!editedDocument && beforeText !== undefined && editedDocument.getText() !== beforeText;
             if (!this.isCurrentEpoch(review.epoch)) { return this.actionResult(filePath, 'cancelled', 'Session changed during block edit', bufferChanged); }
@@ -15720,14 +15724,16 @@ export class DiffTracker {
         // Persistence awaits may admit newer editor/disk changes; never clear them
         // using the content reviewed before the write began.
         if (!this.isCurrentEpoch(keepEpoch)) { return this.actionResult(filePath, 'success', 'Keep saved before the session changed'); }
+        const completedReviewToken = {...review,baselineRevision:this.revision(newSnapshot,true)};
         if (!this.isRecording) {
             // Only the selected block was accepted. Re-project the remaining
             // frozen bytes against that new baseline, without observing disk.
             this.updateTrackedDiff(filePath, currentText, { baselineChanged: true, currentExists: true });
             this.schedulePersistState();
-            return this.actionResult(filePath, 'success');
+            return {...this.actionResult(filePath, 'success'),completedReviewToken};
         }
-        return this.refreshAfterKeep(filePath, keepEpoch);
+        const result=await this.refreshAfterKeep(filePath, keepEpoch);
+        return result.status==='success' ? {...result,completedReviewToken} : result;
     }
 
     /**

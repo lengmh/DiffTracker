@@ -449,6 +449,7 @@ export class WebviewDiffPanel {
             ok,
             status: result?.status ?? (ok ? 'success' : 'failed'),
             bufferChanged: result?.bufferChanged ?? false,
+            completedReviewToken: ok ? result?.completedReviewToken : undefined,
             error: ok ? undefined : webviewReason(error instanceof Error ? error.message : String(error ?? 'Unknown error'))
         });
     }
@@ -1526,7 +1527,14 @@ export class WebviewDiffPanel {
                 currentRender.positions.has(pending.blockId)) { return; }
             const before = pending.beforeToken;
             const after = currentRender.reviewToken;
-            if (!before || before.filePath !== after.filePath || before.epoch !== after.epoch ||
+            const expected = pending.completedReviewToken;
+            // Revision inequality only shows that some edit happened. Bind
+            // auto-selection to the exact version the completed action intended,
+            // even if a second same-sided edit arrived before the final update.
+            if (!before || !expected ||
+                ['filePath','epoch','baselineRevision','currentRevision','keepGitContextSignature']
+                    .some(key => expected[key] !== after[key]) ||
+                before.filePath !== after.filePath || before.epoch !== after.epoch ||
                 before.keepGitContextSignature !== after.keepGitContextSignature) { return; }
             const baselineChanged = before.baselineRevision !== after.baselineRevision;
             const currentChanged = before.currentRevision !== after.currentRevision;
@@ -1939,8 +1947,8 @@ export class WebviewDiffPanel {
                 }
 
                 if (requestMeta.scope === 'block' && requestMeta.autoAdvance && autoRevealNextChange &&
-                    requestMeta.focusEpoch === focusEpoch) {
-                    pendingAutoAdvance = requestMeta;
+                    requestMeta.focusEpoch === focusEpoch && message.completedReviewToken) {
+                    pendingAutoAdvance = {...requestMeta,completedReviewToken:message.completedReviewToken};
                 }
                 // Keep controls locked until updateData arrives so stale actions cannot fire.
                 waitingForRefresh = true;
