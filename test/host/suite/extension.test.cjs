@@ -89,10 +89,13 @@ async function verifyBranchSwitch() {
     let paused;
     try {
         paused = await until('Git branch safety pause', async () => {
-            // VS Code defers automatic status until focus returns. Only request
-            // it once for a background Windows Host still reporting the old HEAD.
+            // VS Code's Git repository.whenIdleAndFocused() defers automatic
+            // status until focus returns on every OS (including 1.80/Xvfb).
+            // Only request it once when the real background Host still has
+            // the stale HEAD. The production disk guard above has already
+            // proved Revert fails closed before this explicit status request.
             // Poll its completion too: a stuck Git operation must not extend 45s.
-            if (process.platform === 'win32' && backgroundStatus === 'unused' &&
+            if (backgroundStatus === 'unused' &&
                 !vscode.window.state.focused && repository.state.HEAD?.name === 'main') {
                 backgroundStatus = 'pending';
                 repository.status().then(

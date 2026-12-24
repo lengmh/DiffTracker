@@ -111,6 +111,24 @@ test('traced Host failures retain the assertion or timeout call site, never the 
     assert.doesNotMatch(JSON.stringify(output), /SECRET|private-name/);
 });
 
+test('traced Git branch publication preserves only safe focus, fixture HEAD and status evidence', () => {
+    const output=[];
+    const collector=trace.createLogCollector({workspaceFile:path.resolve('fixture.code-workspace'),roots:[],
+        emit:(label,value)=>output.push([label,value])});
+    const label='HOST-GIT branch publication';
+    collector.stdout.write(label+' '+JSON.stringify({focused:false,initialHead:'main',backgroundStatus:'completed',
+        head:'host-feature',paused:true,elapsedMs:1234,privatePath:'SECRET_PATH'})+'\n');
+    collector.stdout.write(label+' '+JSON.stringify({focused:'SECRET_FOCUS',initialHead:'SECRET_BRANCH',
+        backgroundStatus:'SECRET_STATUS',head:'SECRET_HEAD',paused:false,elapsedMs:999})+'\n');
+    collector.finish(path.resolve('absent-test-profile'));
+    const entries=output.filter(([key])=>key===label).map(([,value])=>JSON.parse(value));
+    assert.deepEqual(entries,[
+        {focused:false,initialHead:'main',backgroundStatus:'completed',head:'host-feature',paused:true,elapsedMs:1234},
+        {focused:null,initialHead:'other',backgroundStatus:'other',head:'other',paused:false,elapsedMs:999}
+    ]);
+    assert.doesNotMatch(JSON.stringify(output),/SECRET/);
+});
+
 test('#90 distinguishes a transient publication from a cleared or unreadable settings file and a dirty buffer', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'settings-trace-'));
     const file = path.join(directory, 'settings.json');

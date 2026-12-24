@@ -114,6 +114,25 @@ exports.createLogCollector = ({ workspaceFile, roots, emit = console.log }) => {
     };
     const consume = (line, channel) => {
         line = line.replace(/\x1b\[[0-9;]*m/g, '');
+        const gitBranchPrefix = 'HOST-GIT branch publication ';
+        if (channel === 'stdout' && line.startsWith(gitBranchPrefix)) {
+            try {
+                const detail = JSON.parse(line.slice(gitBranchPrefix.length));
+                // Only fixed fixture branch enums and scalar diagnostics.
+                // Never forward arbitrary branch names, paths or exception text.
+                const branch = value => value == null ? 'missing'
+                    : ['main', 'host-feature'].includes(value) ? value : 'other';
+                const boolean = value => typeof value === 'boolean' ? value : null;
+                emit(gitBranchPrefix.trimEnd(), JSON.stringify({
+                    focused: boolean(detail.focused), initialHead: branch(detail.initialHead),
+                    backgroundStatus: ['unused','pending','completed','failed'].includes(detail.backgroundStatus)
+                        ? detail.backgroundStatus : 'other',
+                    head: branch(detail.head), paused: boolean(detail.paused),
+                    elapsedMs: Number.isSafeInteger(detail.elapsedMs) && detail.elapsedMs >= 0 ? detail.elapsedMs : null
+                }));
+            } catch { increment('git-branch-observation-decode-error'); }
+            return;
+        }
         const own = channel === 'stdout' && /HOST-WORKSPACE-(?:OBSERVATION|FAILURE|S4D) /.exec(line);
         if (own) {
             try { emit(own[0].trimEnd(), JSON.stringify(safe(JSON.parse(line.slice(own.index + own[0].length))))); }
