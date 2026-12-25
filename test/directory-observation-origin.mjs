@@ -86,6 +86,33 @@ export function registerDirectoryObservationOrigin(h,fixture) {
         assert.deepEqual(fs.readFileSync(pdf),pdfBytes);
     },mode));
 
+
+    for(const mode of ['rules','wholeWorkspace'])
+    test(`ISSUE-123 ${mode} coarse observation reclassifies a fresh generated placeholder but not prior Unknown`,()=>fixture(async({tracker,dir,scope})=>{
+        h.setVsCodeExcludes({onlyRecordReviewableText:true});
+        const root=path.join(dir,'generator');
+        const known=path.join(root,'existing.tex'),target=path.join(root,'pptA5C5.tmp'),prior=path.join(root,'prior.tmp');
+        fs.mkdirSync(root);fs.writeFileSync(known,'captured text');
+        h.setListedFiles([Uri.file(known)]);
+        assert.equal((await tracker.applyConfiguredMonitoringScope(scope)).status,'applied');
+        tracker.stopRecording();assert.equal(tracker.startRecording(),true);
+        await h.waitUntil(()=>tracker.getBaselineState()==='ready');
+        fs.writeFileSync(target,'');fs.writeFileSync(prior,'historical text');
+        tracker.recordUnresolvedBaseline(prior,'Directory observation discovered a file without proven creation; before-image is unknown');
+        h.setListedFiles([known,target,prior].map(Uri.file));
+        await tracker.onExternalFileChanged(Uri.file(root));
+        assert.equal(tracker.getTrackedChange(target)?.reviewKind,'unknown','coarse observation never proves absence');
+        const bytes=Buffer.from([0x50,0x4b,3,4,0,255]);
+        fs.writeFileSync(target,bytes);fs.writeFileSync(prior,bytes);
+        await tracker.onExternalFileChanged(Uri.file(root));
+        assert.equal(tracker.getTrackedChange(target),undefined,'temporary new observation should be retired after stable non-text classification');
+        assert.equal(tracker.getOriginalContent(target),undefined);
+        assert.equal(tracker.getTrackedChange(prior)?.reviewKind,'unknown','historical uncertainty is not an admission candidate');
+        assert.equal(tracker.getOriginalContent(known),'captured text');
+        assert.deepEqual(fs.readFileSync(target),bytes);
+        assert.equal(await tracker.flushPendingPersistence(),true);
+    },mode));
+
     test('ISSUE-120 stale directory binary observation cannot suppress same-size replacement text',()=>fixture(async({tracker,dir,scope})=>{
         h.setVsCodeExcludes({onlyRecordReviewableText:true});
         const root=path.join(dir,'generated');

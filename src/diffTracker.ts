@@ -400,6 +400,15 @@ class RestoreEventQueue extends Map<string, QueuedExternalEvent> {
     }
 }
 
+// Live observation provenance only. A restored or opted-out mixed review
+// cannot acquire this eligibility merely because its diagnostic looks similar.
+interface FreshTextOnlyAdmission {
+    current: () => boolean;
+    exactCreation: boolean;
+    unknown?: UnknownReviewToken;
+    deferredAfter?: BaselineTransaction;
+}
+
 interface RuntimeCreationPublication {
     filePath: string;
     snapshots: Map<string,string>;
@@ -408,6 +417,7 @@ interface RuntimeCreationPublication {
     committed: boolean;
     batch?: DirectoryCreationBatch;
     preserveUnresolved?: boolean;
+    textAdmission?: FreshTextOnlyAdmission;
 }
 
 interface DirectoryCreationBatch {
@@ -672,6 +682,9 @@ export class DiffTracker {
     // Only same-session post-baseline notifications can be resolved by a later
     // create event. Restored or scan-time uncertainty still requires a rebuild.
     private postBaselineUnknownFiles = new Set<string>();
+    // A newly observed text-looking resource may be a generator's temporary
+    // shell. Do not attach this eligibility to an existing/restored baseline.
+    private readonly freshTextOnlyAdmissions = new Map<string, FreshTextOnlyAdmission>();
     // Never serialized: a directory-only observation is not absence proof.
     // Preserve its exact live file identity only so a delayed independent
     // creation of that same stable file can complete the proof.
@@ -822,6 +835,7 @@ export class DiffTracker {
 
     private advanceEpoch(): number {
         this.setUndoKeep(undefined);
+        this.freshTextOnlyAdmissions.clear();
         for (const batch of new Set([...this.runtimeCreationPublications.values()].map(item=>item.batch))) {
             if (batch) { this.retainDirectoryPublicationUncertainty(batch.root); }
         }
@@ -1296,6 +1310,10 @@ export class DiffTracker {
             vscode.workspace.onDidChangeConfiguration(e => {
                 if (e.affectsConfiguration('workbench.editorAssociations') || e.affectsConfiguration('files.readonlyInclude') ||
                     e.affectsConfiguration('files.readonlyExclude')) { this.textEditors.invalidate(); }
+                if (e.affectsConfiguration('diffTracker.onlyRecordReviewableText')) {
+                    // Changing policy must not retroactively classify old reviews.
+                    this.freshTextOnlyAdmissions.clear();
+                }
                 if (e.affectsConfiguration('diffTracker.enableSourceTracking')) {
                     // Presentation only: retain reviews, baselines, Undo and
                     // the sessions used by archive-restore concurrency guards.
@@ -3126,7 +3144,7 @@ export class DiffTracker {
         const unchangedAncestor=(current?: (ancestor?: string)=>boolean) =>
             existingDirectory && !!current?.(deletedPath);
         for(const [target,item] of this.runtimeCreationPublications){
-            if(this.pathBelongsToRoot(target,deletedPath) && !unchangedAncestor(item.current)){this.rejectRuntimeCreationPublication(item);}
+            if(this.pathBelongsToRoot(target,deletedPath) && !unchangedAncestor(item.current)){this.rejectRuntimeCreationPublication(item,false,true);}
         }
         for (const [target,event] of this.restoreEvents) {
             if (target !== deletedPath && this.pathBelongsToRoot(target,deletedPath) && event.kind === 'create' && !unchangedAncestor(event.creationCurrent)) {
@@ -5801,6 +5819,7 @@ export class DiffTracker {
     }
 
     private releaseScopeBaselineData(filePath: string, preserveCoverage = false): void {
+        this.freshTextOnlyAdmissions.delete(filePath);
         this.largeFileReminders.delete(filePath);
         this.fileSnapshots.delete(filePath);
         this.fileModes.delete(filePath);
@@ -10364,11 +10383,11 @@ export class DiffTracker {
     private invalidateRuntimeCreationPublications(root?: string, force = false): void {
         for (const [filePath, item] of this.runtimeCreationPublications) {
             if ((root && !this.pathBelongsToRoot(filePath,root)) || (!force && item.current())) { continue; }
-            this.rejectRuntimeCreationPublication(item);
+            this.rejectRuntimeCreationPublication(item, false, !force);
         }
     }
 
-    private rejectRuntimeCreationPublication(item: RuntimeCreationPublication, restoreMissing = false): void {
+    private rejectRuntimeCreationPublication(item: RuntimeCreationPublication, restoreMissing = false, retireTransient = false): void {
         if (item.committed) { return; }
         const filePath=item.filePath,owner=this.runtimeCreationPublications.get(filePath);
         item.revoked = true;
@@ -10380,12 +10399,33 @@ export class DiffTracker {
             const missing = restoreMissing && !this.fileSnapshots.has(filePath) && !this.unresolvedBaselineFiles.has(filePath) &&
                 !this.opaqueBaselineFiles.has(filePath) && !this.largeFileReminders.has(filePath);
             if (provisional || missing) {
+                const admission = item.textAdmission;
+                // A fresh text-only creation disappearing under its unchanged
+                // owner is not an actionable review. Retain the skipped-path
+                // marker (not absence proof) so later text cannot be silently
+                // accepted. Never use this when a batch/older Unknown, scope
+                // change, forced cancellation or storage failure revoked proof.
+                const fresh = provisional && retireTransient && !restoreMissing && !item.batch &&
+                    !item.preserveUnresolved && admission?.exactCreation &&
+                    this.canRetireFreshAdmission(filePath, admission, true) &&
+                    !admission.unknown && !this.trackedChanges.has(filePath) &&
+                    !this.unresolvedBaselineFiles.has(filePath);
                 this.fileSnapshots.delete(filePath);
                 this.fileModes.delete(filePath);
-                this.recordUnresolvedBaseline(filePath,'File creation changed before its baseline was durably accepted; before-image is unknown');
-                // This is a rejected provisional baseline, not historical
-                // Unknown. A genuinely new exact creation can establish proof.
-                if (!item.preserveUnresolved) { this.postBaselineUnknownFiles.add(filePath); }
+                if (fresh && !this.baselineTransaction && this.confirmFreshAdmissionMissing(filePath, admission)) {
+                    this.finishFreshAdmissionSuppression(filePath);
+                } else {
+                    this.recordUnresolvedBaseline(filePath,'File creation changed before its baseline was durably accepted; before-image is unknown');
+                    // This is a rejected provisional baseline, not historical
+                    // Unknown. A genuinely new exact creation can establish proof.
+                    if (!item.preserveUnresolved) { this.postBaselineUnknownFiles.add(filePath); }
+                    if (fresh) {
+                        this.bindFreshAdmissionUnknown(filePath, admission);
+                        if (this.baselineTransaction) {
+                            this.deferFreshAdmissionRecheck(filePath, admission, this.baselineTransaction);
+                        }
+                    } else { this.freshTextOnlyAdmissions.delete(filePath); }
+                }
                 ++this.baselineCompletionVersion;
             }
         }
@@ -10848,6 +10888,137 @@ export class DiffTracker {
         return this.onlyRecordReviewableText() && !this.fileSnapshots.has(filePath) && !this.opaqueBaselineFiles.has(filePath) &&
             !this.largeFileReminders.has(filePath) && !this.hasDirtyDocument(filePath) &&
             !this.hasScanUncertainty(filePath);
+    }
+
+    private rememberFreshTextOnlyAdmission(
+        filePath: string, uri: vscode.Uri, state: CurrentFileState, exactCreation: boolean
+    ): FreshTextOnlyAdmission | undefined {
+        if (state.kind !== 'text' || !this.snapshotInitialized || !this.isRecording ||
+            this.restoringEpoch !== undefined || this.baselineTransaction ||
+            !this.canEvaluateTextOnlyResource(filePath) || this.trackedChanges.has(filePath) ||
+            this.unresolvedBaselineFiles.has(filePath) || this.retainedReviewPaths.has(filePath) ||
+            this.hasOpenAdmissionDocument(filePath) ||
+            this.freshTextOnlyAdmissions.size >= this.maxPersistedSnapshots) { return undefined; }
+        return this.captureFreshTextOnlyAdmission(filePath, uri, exactCreation);
+    }
+
+    private captureFreshTextOnlyAdmission(
+        filePath: string, uri: vscode.Uri, exactCreation: boolean
+    ): FreshTextOnlyAdmission | undefined {
+        // Capture the physical ancestor chain, not a guessed filename or a
+        // timer. Only a verified exact creation can later retire a missing leaf.
+        const context = this.captureFileCreationContext(uri, { allowMissing: exactCreation });
+        if (!context?.()) { return undefined; }
+        const snapshots = this.fileSnapshots;
+        const ledger = this.unresolvedBaselineFiles;
+        const admission: FreshTextOnlyAdmission = {
+            exactCreation,
+            current: () => this.isRecording && this.snapshotInitialized && this.restoringEpoch === undefined &&
+                this.onlyRecordReviewableText() && this.fileSnapshots === snapshots &&
+                this.unresolvedBaselineFiles === ledger && context()
+        };
+        this.freshTextOnlyAdmissions.set(filePath, admission);
+        return admission;
+    }
+
+    private hasOpenAdmissionDocument(filePath: string): boolean {
+        return vscode.workspace.textDocuments.some(document =>
+            document.uri.scheme === 'file' && this.canonicalTrackingPath(document.uri.fsPath) === filePath);
+    }
+
+    private bindFreshAdmissionUnknown(filePath: string, admission: FreshTextOnlyAdmission | undefined): void {
+        if (!admission || this.freshTextOnlyAdmissions.get(filePath) !== admission) { return; }
+        admission.unknown = this.getUnknownReviewToken(filePath);
+        if (!admission.unknown) { this.freshTextOnlyAdmissions.delete(filePath); }
+    }
+
+    private canRetireFreshAdmission(filePath: string, admission: FreshTextOnlyAdmission, allowDeferred = false): boolean {
+        // A real historical/captured baseline, interactive document, retained
+        // review, pending recovery, operation, or ownership/coverage problem
+        // must remain visible, however non-text the current bytes may look.
+        return this.freshTextOnlyAdmissions.get(filePath) === admission && admission.current() &&
+            (allowDeferred || !this.baselineTransaction) && !this.persistenceFailed && !this.recoveryBlocked &&
+            !this.baselineExistingFiles.has(filePath) && !this.opaqueBaselineFiles.has(filePath) &&
+            !this.largeFileReminders.has(filePath) && !this.retainedReviewPaths.has(filePath) &&
+            !this.hasScanUncertainty(filePath) && !this.hasOpenAdmissionDocument(filePath) &&
+            !this.activeWriteFiles.has(filePath) && !this.pendingWriteFiles.has(filePath) &&
+            this.activeKeep?.filePath !== filePath && !this.revertHistory.some(record => record.items.some(item => item.filePath === filePath)) &&
+            !this.validateLiveGitTarget(filePath) && !this.validateSnapshotTarget(filePath);
+    }
+
+    private currentFreshUnknownAdmission(filePath: string): FreshTextOnlyAdmission | undefined {
+        const admission = this.freshTextOnlyAdmissions.get(filePath);
+        return admission?.unknown && !this.hasCapturedBaseline(filePath) &&
+            this.matchesUnknownReview(admission.unknown) && this.canRetireFreshAdmission(filePath, admission, true)
+            ? admission : undefined;
+    }
+
+    private confirmFreshAdmissionMissing(filePath: string, admission: FreshTextOnlyAdmission): boolean {
+        if (!admission.exactCreation || !admission.current()) { return false; }
+        try { fs.lstatSync(filePath); return false; }
+        catch (error) { return this.isFileNotFound(error) && admission.current(); }
+    }
+
+    private finishFreshAdmissionSuppression(filePath: string): void {
+        this.freshTextOnlyAdmissions.delete(filePath);
+        this.fileSnapshots.delete(filePath);
+        this.fileModes.delete(filePath);
+        this.unresolvedBaselineFiles.delete(filePath);
+        this.postBaselineUnknownFiles.delete(filePath);
+        this.directoryUnknownCandidates.delete(filePath);
+        this.noteSuppressedResource(filePath);
+        this.clearFileReview(filePath, true);
+        this.schedulePersistState();
+    }
+
+    private deferFreshAdmissionRecheck(
+        filePath: string, admission: FreshTextOnlyAdmission, transaction: BaselineTransaction
+    ): void {
+        if (admission.deferredAfter === transaction) { return; }
+        admission.deferredAfter = transaction;
+        const epoch = this.sessionEpoch;
+        const current = () => this.isCurrentEpoch(epoch) && this.isRecording;
+        // One fresh disk observation after this transaction; do not retain a
+        // stale binary snapshot or repeatedly poll. If policy/scope/review
+        // changed, the ordinary reader applies its current guards instead.
+        void transaction.done.then(async () => {
+            if (admission.deferredAfter !== transaction) { return; }
+            admission.deferredAfter = undefined;
+            if (current()) { await this.readFileAndUpdate(filePath, vscode.Uri.file(filePath), current); }
+        }).catch(error => console.warn('Could not recheck a deferred text-only resource observation.', error));
+    }
+
+    private retireFreshTextOnlyAdmission(
+        filePath: string, state: CurrentFileState, identity?: fs.BigIntStats
+    ): boolean {
+        const admission = this.freshTextOnlyAdmissions.get(filePath);
+        if (!admission || (!this.isLargeFileState(state) && !this.isStableUnsupportedState(state) &&
+            state.kind !== 'missing')) { return false; }
+        if (this.runtimeCreationPublications.has(filePath) || !this.canRetireFreshAdmission(filePath, admission, true)) { return false; }
+        // Never classify from a stale read, including same-size/same-mtime
+        // replacements. Missing is eligible only for a fresh exact Unknown,
+        // not for a normal durably accepted absent-file sentinel.
+        if (state.kind === 'missing') {
+            if (!admission.unknown || !this.confirmFreshAdmissionMissing(filePath, admission)) { return false; }
+        } else if (!identity || !this.sameStableObservedFileIdentity(filePath, identity)) { return false; }
+        const review = this.trackedChanges.get(filePath);
+        if (admission.unknown) {
+            if (this.hasCapturedBaseline(filePath) || !this.matchesUnknownReview(admission.unknown)) { return false; }
+        } else if (this.fileSnapshots.get(filePath) !== '' || this.unresolvedBaselineFiles.has(filePath) ||
+            (review && (review.reviewKind !== 'text' || review.baselineExists !== false || review.originalContent !== ''))) {
+            return false;
+        }
+        if (this.baselineTransaction) {
+            // Never mutate a different user's in-flight baseline transaction.
+            // Handle this event after it settles instead of converting the
+            // current candidate into opaque/large/Unknown prematurely.
+            this.deferFreshAdmissionRecheck(filePath, admission, this.baselineTransaction);
+            return true;
+        }
+        this.finishFreshAdmissionSuppression(filePath);
+        // Concurrent runtime baseline publications must observe the removal.
+        ++this.baselineCompletionVersion;
+        return true;
     }
 
     private suppressUnsupportedResource(filePath: string, state: CurrentFileState): boolean {
@@ -11892,6 +12063,7 @@ export class DiffTracker {
     }
 
     private onDocumentOpened(doc: vscode.TextDocument): void {
+        if (doc.uri.scheme === 'file') { this.freshTextOnlyAdmissions.delete(this.canonicalTrackingPath(doc.uri.fsPath)); }
         this.ensureSnapshotForDocument(doc);
     }
 
@@ -12516,7 +12688,8 @@ export class DiffTracker {
             // Preserve prior Unknown, captured content, dirty buffers and scan
             // uncertainty verbatim; do not use classification to invent absence.
             const canClassifyFreshObservation = () => this.canEvaluateTextOnlyResource(filePath) &&
-                !this.unresolvedBaselineFiles.has(filePath) && !this.trackedChanges.has(filePath);
+                ((!this.unresolvedBaselineFiles.has(filePath) && !this.trackedChanges.has(filePath)) ||
+                    !!this.currentFreshUnknownAdmission(filePath));
             const preserveExistingUncertainty = () => {
                 if (!creationIsUnproven() || canClassifyFreshObservation()) { return false; }
                 retainUnprovenCreation();
@@ -12524,7 +12697,8 @@ export class DiffTracker {
             };
             if (preserveExistingUncertainty()) { return; }
             let unprovenProbe = !!creationIsUnproven();
-            let probedIdentity = unprovenProbe ? this.captureStableObservedFileIdentity(filePath) : undefined;
+            let probedIdentity = unprovenProbe || this.freshTextOnlyAdmissions.has(filePath)
+                ? this.captureStableObservedFileIdentity(filePath) : undefined;
             let state = await this.readFileSnapshot(uri);
             if (!creationIsCurrent() || preserveExistingUncertainty()) { return; }
             if (this.onlyRecordReviewableText() && !this.hasCapturedBaseline(filePath) &&
@@ -12533,7 +12707,8 @@ export class DiffTracker {
                 // written without replacing directory provenance or accepting
                 // any unverified absence baseline.
                 unprovenProbe = !!creationIsUnproven();
-                probedIdentity = unprovenProbe ? this.captureStableObservedFileIdentity(filePath) : undefined;
+                probedIdentity = unprovenProbe || this.freshTextOnlyAdmissions.has(filePath)
+                    ? this.captureStableObservedFileIdentity(filePath) : undefined;
                 state = await this.readFileSnapshot(uri);
                 if (!creationIsCurrent() || preserveExistingUncertainty()) { return; }
                 if (state.kind === 'unavailable' && state.reason === readRaceReason) {
@@ -12551,10 +12726,21 @@ export class DiffTracker {
                 retainUnprovenCreation();
                 return;
             }
-            if (this.suppressUnsupportedResource(filePath, state)) { return; }
-            if (creationIsUnproven()) { retainUnprovenCreation(); return; }
+            if (this.retireFreshTextOnlyAdmission(filePath, state, probedIdentity) ||
+                this.suppressUnsupportedResource(filePath, state)) { return; }
+            const freshAdmission = !scanEvent && !observeStopped
+                ? this.rememberFreshTextOnlyAdmission(filePath, uri, state,
+                    !directoryObservation && !!creationEvidenceCurrent?.())
+                : undefined;
+            const continuingAdmission = freshAdmission ?? this.currentFreshUnknownAdmission(filePath);
+            if (creationIsUnproven()) {
+                retainUnprovenCreation();
+                this.bindFreshAdmissionUnknown(filePath, continuingAdmission);
+                return;
+            }
             if (!this.hasCapturedBaseline(filePath) && this.mayHaveSuppressedResource(filePath)) {
                 this.recordUnresolvedBaseline(filePath, 'Earlier content was not recorded; explicitly reset the baseline to current disk state before text review');
+                this.bindFreshAdmissionUnknown(filePath, continuingAdmission);
                 return;
             }
             const delayed = !directoryObservation && !scanEvent && !observeStopped && creationEvidenceCurrent?.() && state.kind === 'text'
@@ -12586,13 +12772,30 @@ export class DiffTracker {
                 const observedCreationCurrent = !directoryObservation ? undefined : fileProof?.creationCurrent
                     ? (ancestor?:string)=>!fileProof.revoked && !!fileProof.creationCurrent?.(ancestor)
                     : ()=>this.hasObservedCreation(filePath);
+                // A later exact create can upgrade this same fresh text-only
+                // observation, but never prior/reloaded Unknown just because
+                // their diagnostic strings match. Transfer only the live token
+                // to its newly provisional absence sentinel.
+                let textAdmission = continuingAdmission;
+                if (textAdmission?.unknown) {
+                    if (state.kind === 'text') {
+                        if (!directoryObservation && creationEvidenceCurrent?.()) {
+                            textAdmission = this.captureFreshTextOnlyAdmission(filePath, uri, true) ?? textAdmission;
+                        }
+                        textAdmission.unknown = undefined;
+                    } else {
+                        this.freshTextOnlyAdmissions.delete(filePath);
+                        textAdmission = undefined;
+                    }
+                }
                 const publication: RuntimeCreationPublication | undefined = creationEvidenceCurrent || persistenceBudget
                     ? {filePath,snapshots:this.fileSnapshots,
                         current:(ancestor?: string) => this.isCurrentEpoch(epoch) && !creation.cancelled && (creationEvidenceCurrent?.(ancestor) ?? true) &&
                             (!observedCreationCurrent || observedCreationCurrent(ancestor)) &&
                             (!canPromoteDirectoryUnknown || stableDelayedIdentity()) &&
                             (!persistenceBudget || (!!budgetFileContext?.(ancestor) && !!persistenceBudget.creationCurrent?.())),
-                        revoked:false,committed:false,batch:persistenceBudget?.creationBatch,preserveUnresolved:canPromoteDirectoryUnknown} : undefined;
+                        revoked:false,committed:false,batch:persistenceBudget?.creationBatch,preserveUnresolved:canPromoteDirectoryUnknown,
+                        textAdmission} : undefined;
                 if (publication) {
                     this.runtimeCreationPublications.set(filePath,publication);
                     if(persistenceBudget){(persistenceBudget.creationPublications ??= new Set()).add(publication);}
@@ -12813,7 +13016,11 @@ export class DiffTracker {
                 change?.reviewKind, change?.unavailableReason];
         };
         const beforeRead = observation();
-        const probedIdentity = unprovenBeforeImage ? this.captureStableObservedFileIdentity(filePath) : undefined;
+        const mayObserveFreshText = this.canEvaluateTextOnlyResource(filePath) &&
+            !this.unresolvedBaselineFiles.has(filePath) && !this.trackedChanges.has(filePath);
+        const previousFreshUnknown = this.currentFreshUnknownAdmission(filePath);
+        const probedIdentity = unprovenBeforeImage || mayObserveFreshText || this.freshTextOnlyAdmissions.has(filePath)
+            ? this.captureStableObservedFileIdentity(filePath) : undefined;
         // A stable snapshot can still arrive out of order: its final stat may
         // have completed before a later mutation while its promise is delayed.
         // Only the newest read for this path may publish into the review.
@@ -12832,15 +13039,26 @@ export class DiffTracker {
         if (!latestRead || !this.isCurrentEpoch(epoch) || (operationCurrent && !operationCurrent()) || this.isPathIgnored(uri)) { return; }
         const afterRead = observation();
         if (!beforeRead.every((value, index) => value === afterRead[index])) { return; }
-        if ((!unprovenBeforeImage || (probedIdentity &&
-            this.sameStableObservedFileIdentity(filePath, probedIdentity))) &&
-            this.suppressUnsupportedResource(filePath, state)) { return; }
+        if (this.retireFreshTextOnlyAdmission(filePath, state, probedIdentity) ||
+            ((!unprovenBeforeImage || (probedIdentity &&
+                this.sameStableObservedFileIdentity(filePath, probedIdentity))) &&
+                this.suppressUnsupportedResource(filePath, state))) { return; }
+        // Change-first and coarse observations may be the first glimpse of a
+        // generator's temporary text-looking file. Keep their real Unknown
+        // while it remains text, but remember just this observation for a
+        // subsequent verified non-text classification. Never establish absence.
+        const freshUnknown = state.kind === 'text' && probedIdentity &&
+            this.sameStableObservedFileIdentity(filePath, probedIdentity)
+            ? (previousFreshUnknown === this.currentFreshUnknownAdmission(filePath) && previousFreshUnknown) ||
+                (mayObserveFreshText ? this.rememberFreshTextOnlyAdmission(filePath, uri, state, false) : undefined)
+            : undefined;
         if (unprovenBeforeImage && !this.hasCapturedBaseline(filePath) && !this.largeFileReminders.has(filePath)) {
             // A clean document opened on an uncovered path is not a creation
             // event. If the bounded read cannot suppress it, retain the
             // original before-image uncertainty instead of adopting content.
             if (!this.unresolvedBaselineFiles.has(filePath)) {
                 this.recordUnresolvedBaseline(filePath, unprovenBeforeImage);
+                this.bindFreshAdmissionUnknown(filePath, freshUnknown);
             }
             return;
         }
@@ -12885,6 +13103,7 @@ export class DiffTracker {
             }
         } else if (state.kind === 'text') {
             this.updateTrackedDiff(filePath, state.content);
+            this.bindFreshAdmissionUnknown(filePath, freshUnknown);
         } else if (this.fileSnapshots.has(filePath)) {
             this.updateTrackedDiff(filePath, '', { currentExists: false });
         }
@@ -14118,6 +14337,7 @@ export class DiffTracker {
         kind: 'opaque' | 'unknown' = 'opaque',
         targetGuard: () => boolean = () => !this.validateLiveGitTarget(filePath) && !this.validateSnapshotTarget(filePath)
     ): BaselineTransaction {
+        this.freshTextOnlyAdmissions.delete(filePath);
         const recovery = this.captureBaselineAcceptanceRecovery(!!this.storageUri);
         const approvedChange = this.trackedChanges.get(filePath);
         const stopped = !this.isRecording;
@@ -15564,6 +15784,7 @@ export class DiffTracker {
         action: () => Promise<ActionResult>): Promise<ActionResult> {
         this.setUndoKeep(undefined);
         const { filePath } = review;
+        this.freshTextOnlyAdmissions.delete(filePath);
         const change = this.trackedChanges.get(filePath);
         const previous = remember && change ? { ...change } : undefined;
         const existed = this.baselineExistingFiles.has(filePath);
@@ -16257,7 +16478,9 @@ export class DiffTracker {
 
     private onDocumentChanged(event: vscode.TextDocumentChangeEvent) {
         if (event.document.uri.scheme === 'file') {
-            this.pendingSnapshotReads.delete(this.canonicalTrackingPath(event.document.uri.fsPath));
+            const target = this.canonicalTrackingPath(event.document.uri.fsPath);
+            this.pendingSnapshotReads.delete(target);
+            this.freshTextOnlyAdmissions.delete(target);
         }
         if (this.deferArchiveRestoreEvent(event.document.uri, 'change')) { return; }
         const epoch = this.sessionEpoch;

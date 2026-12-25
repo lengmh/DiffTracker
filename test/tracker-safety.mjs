@@ -6758,6 +6758,218 @@ test('ISSUE-120 generated PDF and gzip empty/prefix stages do not create text ba
         assert.equal(pending(plain)?.reviewKind,'text');
     }finally{vscode.extensions=previousExtensions;}
 });
+
+test('ISSUE-123 fresh text-only generated resources are reclassified when stable non-text appears',async()=>{
+    mixedResourceFixture=false;
+    vscodeExcludes={onlyRecordReviewableText:true};
+    for(const [name,prefix,contents] of [
+        ['ppt4545.tmp','',Buffer.from([0x50,0x4b,0x03,0x04,0,255])],
+        ['generated.unknown','short textual prefix',Buffer.from([0xff,0xfe,0x41,0])],
+        ['generated.txt','',Buffer.from([0,1,2])],
+        ['generated.dat','readable prefix',require('node:zlib').gzipSync('binary payload')]
+    ]){
+        const p=file(name);
+        fs.writeFileSync(p,prefix);
+        await tracker.onExternalFileCreatedEvent(Uri.file(p));
+        assert.equal(pending(p)?.reviewKind,'text',name+': empty and ordinary new text cannot be globally prohibited');
+        assert.equal(tracker.getOriginalContent(p),'');
+        fs.writeFileSync(p,contents);
+        await scan(p);
+        assert.equal(pending(p),undefined,name+': stable non-text must not retain an unaccepted fresh text candidate');
+        assert.equal(tracker.getOriginalContent(p),undefined);
+        assert.equal(tracker.unresolvedBaselineFiles.has(p),false);
+        assert.ok(tracker.mayHaveSuppressedResource(p));
+        assert.deepEqual(fs.readFileSync(p),contents,'filtering may never change actual files');
+        fs.writeFileSync(p,'later readable text');
+        await scan(p);
+        assert.equal(pending(p)?.reviewKind,'unknown','skipping a prior resource must not invent an empty baseline');
+        assert.equal(tracker.getOriginalContent(p),undefined);
+    }
+});
+
+test('ISSUE-123 vanished creation before durable acceptance leaves no temporary-file ghost and survives restart',async()=>{
+    mixedResourceFixture=false;vscodeExcludes={onlyRecordReviewableText:true};
+    const storage=Uri.file(file('transient-admission-storage'));
+    tracker.storageUri=storage;await tracker.flushPendingPersistence();
+    const p=file('pptA5C5.tmp');
+    fs.writeFileSync(p,'');
+    const gate=pause(path.join(storage.fsPath,'session-state.tmp.json'),'write');
+    const creating=tracker.onExternalFileCreatedEvent(Uri.file(p));
+    let timeout;
+    try{
+        await Promise.race([gate.entered,new Promise((_,reject)=>{timeout=setTimeout(()=>reject(new Error('Creation durability gate not reached')),5000);})]);
+        assert.equal(tracker.getOriginalContent(p),'');
+        assert.equal(tracker.getReviewToken(p),undefined,'provisional absence must not grant an action');
+        fs.unlinkSync(p);
+    }finally{clearTimeout(timeout);gate.release();await creating;}
+    assert.equal(pending(p),undefined,'a fresh unaccepted creation that vanished under the same verified parent is not a real review object');
+    assert.equal(tracker.getOriginalContent(p),undefined);
+    assert.equal(tracker.unresolvedBaselineFiles.has(p),false);
+    assert.ok(tracker.mayHaveSuppressedResource(p));
+    const binary=Buffer.from([0x50,0x4b,0x03,0x04,0,255]);
+    fs.writeFileSync(p,binary);await scan(p);
+    assert.equal(pending(p),undefined,'stable binary reappearance remains outside text review');
+    // Reused names may begin with another text-looking placeholder.
+    fs.writeFileSync(p,'');await tracker.onExternalFileCreatedEvent(Uri.file(p));
+    assert.equal(tracker.getReviewToken(p),undefined,'known skipped history must not grant a new absence baseline');
+    fs.writeFileSync(p,binary);await scan(p);
+    assert.equal(pending(p),undefined,'later stable non-text must retire the same fresh placeholder observation');
+    assert.equal(await tracker.flushPendingPersistence(),true);
+    for(const name of ['session-state.json','session-state.last-good.json']){
+        const saved=JSON.parse(fs.readFileSync(path.join(storage.fsPath,name),'utf8'));
+        assert.equal(saved.fileSnapshots.some(([key])=>key===p),false);
+        assert.equal(saved.unresolvedBaselineFiles.some(([key])=>key===p),false);
+    }
+    await tracker.dispose();tracker=new DiffTracker(storage);listedFiles=[Uri.file(p)];
+    assert.equal(await tracker.restorePersistedState(),'restored');
+    assert.equal(pending(p),undefined);
+    assert.equal(tracker.getOriginalContent(p),undefined);
+    fs.writeFileSync(p,'unverified new text');await scan(p);
+    assert.equal(pending(p)?.reviewKind,'unknown');
+});
+
+
+test('ISSUE-123 change-first placeholder becomes non-text without erasing genuinely unknown text',async()=>{
+    mixedResourceFixture=false;vscodeExcludes={onlyRecordReviewableText:true};
+    const p=file('generated.no-known-suffix');fs.writeFileSync(p,'');
+    // Only change/scan is delivered. No before-image or exact creation may be invented.
+    await scan(p);assert.equal(pending(p)?.reviewKind,'unknown');
+    assert.equal(tracker.getOriginalContent(p),undefined);
+    fs.writeFileSync(p,'text that remains reviewable');await scan(p);
+    assert.equal(pending(p)?.reviewKind,'unknown');
+    assert.equal(tracker.getOriginalContent(p),undefined);
+    fs.writeFileSync(p,Buffer.from([0,255,41]));await scan(p);
+    assert.equal(pending(p),undefined,'fresh unverified observation is not historical captured text');
+    assert.ok(tracker.mayHaveSuppressedResource(p));
+    fs.writeFileSync(p,'text after skipping');await scan(p);
+    assert.equal(pending(p)?.reviewKind,'unknown');
+    assert.equal(tracker.getOriginalContent(p),undefined);
+});
+
+
+
+for(const final of ['binary','text','mixed']) test(`ISSUE-123 generator settles while an independent Keep transaction is durably committing (${final})`,async()=>{
+    mixedResourceFixture=false;vscodeExcludes={onlyRecordReviewableText:true};
+    tracker.storageUri=Uri.file(file('concurrent-admission-storage'));await tracker.flushPendingPersistence();
+    const target=file('generated.tmp');fs.writeFileSync(target,'');await tracker.onExternalFileCreatedEvent(Uri.file(target));
+    const other=file('independent.tex');seed(other,'old','accepted edit');await scan(other);
+    const gate=pause(path.join(tracker.storageUri.fsPath,'session-state.tmp.json'),'write');
+    const keeping=tracker.keepAllChangesInFile(other);
+    let timer;
+    try{
+        await Promise.race([gate.entered,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Keep commit gate not reached')),5000);})]);
+        assert.ok(tracker.baselineTransaction,'real independent baseline acceptance is active');
+        fs.writeFileSync(target,Buffer.from([0,255,42]));
+        await scan(target);
+        // Do not deliver another watcher event. The deferred observation must
+        // read the actual current bytes and eligibility after Keep settles.
+        if(final==='text'){fs.writeFileSync(target,'later genuine text');}
+        if(final==='mixed'){
+            vscodeExcludes.onlyRecordReviewableText=false;
+            configurationChanged({affectsConfiguration:key=>key==='diffTracker.onlyRecordReviewableText'});
+        }
+    }finally{clearTimeout(timer);gate.release();}
+    assert.ok(succeeded(await keeping));
+    assert.equal(tracker.getOriginalContent(other),'accepted edit');
+    if(final==='binary'){
+        await waitUntil(()=>!pending(target),3000);
+        assert.equal(tracker.getOriginalContent(target),undefined);
+        assert.ok(tracker.mayHaveSuppressedResource(target),'recheck after independent acceptance must not strand a proven non-text generator');
+    }else if(final==='text'){
+        await waitUntil(()=>pending(target)?.currentContent==='later genuine text',3000);
+        assert.equal(pending(target)?.reviewKind,'text');
+        assert.equal(tracker.mayHaveSuppressedResource(target),false,'never reuse the pre-commit binary classification');
+    }else{
+        await waitUntil(()=>pending(target)?.reviewKind==='opaque',3000);
+        assert.equal(tracker.getOriginalContent(target),'');
+        assert.equal(tracker.mayHaveSuppressedResource(target),false,'changing to mixed mode preserves the pending resource');
+    }
+});
+
+test('ISSUE-123 delayed exact creation and repeated placeholder notifications retain fresh admission provenance',async()=>{
+    mixedResourceFixture=false;vscodeExcludes={onlyRecordReviewableText:true};
+    const p=file('late-created.tmp');
+    fs.writeFileSync(p,'');await scan(p);
+    assert.equal(pending(p)?.reviewKind,'unknown');
+    await tracker.onExternalFileCreatedEvent(Uri.file(p));
+    assert.equal(pending(p)?.reviewKind,'text','a valid delayed create may establish absence');
+    const binary=Buffer.from([0,255,41]);fs.writeFileSync(p,binary);await scan(p);
+    assert.equal(pending(p),undefined,'promotion must not drop the eligibility of a fresh candidate');
+    // Previously suppressed resource: repeat both a coarse and an exact
+    // placeholder observation before the final bytes are written.
+    fs.writeFileSync(p,'');await tracker.onExternalFileCreatedEvent(Uri.file(p));
+    assert.equal(pending(p)?.reviewKind,'unknown');
+    await tracker.onExternalFileCreatedEvent(Uri.file(p));
+    assert.equal(pending(p)?.reviewKind,'unknown');
+    fs.writeFileSync(p,binary);await scan(p);
+    assert.equal(pending(p),undefined,'duplicate create cannot strand a fresh Unknown behind a prior skipped marker');
+});
+
+test('ISSUE-123 parent replacement during publication still preserves actual lost creation proof',async()=>{
+    mixedResourceFixture=false;vscodeExcludes={onlyRecordReviewableText:true};
+    const storage=Uri.file(file('lost-parent-storage'));tracker.storageUri=storage;await tracker.flushPendingPersistence();
+    const parent=file('original-parent');fs.mkdirSync(parent);
+    const p=path.join(parent,'text.tmp');fs.writeFileSync(p,'');
+    const gate=pause(path.join(storage.fsPath,'session-state.tmp.json'),'write');
+    const creating=tracker.onExternalFileCreatedEvent(Uri.file(p));
+    try{
+        await gate.entered;
+        // Renaming the old parent keeps the old filesystem object alive.
+        fs.renameSync(parent,file('retired-parent'));fs.mkdirSync(parent);
+        fs.writeFileSync(p,'unproven replacement text');
+    }finally{gate.release();await creating;}
+    assert.equal(pending(p)?.reviewKind,'unknown');
+    assert.equal(tracker.getOriginalContent(p),undefined);
+    assert.equal(tracker.getReviewToken(p),undefined);
+    fs.writeFileSync(p,Buffer.from([0,255,41]));await scan(p);
+    assert.equal(pending(p)?.reviewKind,'unknown','invalid owner context cannot be discarded under text-only policy');
+});
+
+test('ISSUE-123 new resource filtering never retires accepted, prior mixed-session, dirty or historical uncertain evidence',async()=>{
+    mixedResourceFixture=false;vscodeExcludes={onlyRecordReviewableText:true};
+    const binary=Buffer.from([0,65,66,255]);
+    const accepted=file('accepted.unknown');fs.writeFileSync(accepted,'accepted source');
+    await tracker.onExternalFileCreatedEvent(Uri.file(accepted));
+    assert.ok(succeeded(await tracker.keepAllChangesInFile(accepted)));
+    fs.writeFileSync(accepted,binary);await scan(accepted);
+    assert.equal(tracker.getOriginalContent(accepted),'accepted source');
+    assert.ok(pending(accepted));
+    const mixed=file('explicit-mixed.tmp');vscodeExcludes.onlyRecordReviewableText=false;
+    fs.writeFileSync(mixed,'text under mixed mode');await tracker.onExternalFileCreatedEvent(Uri.file(mixed));
+    vscodeExcludes.onlyRecordReviewableText=true;fs.writeFileSync(mixed,binary);await scan(mixed);
+    assert.equal(pending(mixed)?.reviewKind,'opaque','new resources from old mixed mode remain pending');
+    const historical=file('historical.tmp');fs.writeFileSync(historical,binary);
+    tracker.recordUnresolvedBaseline(historical,'File creation changed before its baseline was durably accepted; before-image is unknown');
+    await scan(historical);
+    assert.equal(pending(historical)?.reviewKind,'unknown','identical diagnostic text is not proof of a fresh observation');
+    const dirty=file('dirty.tmp');fs.writeFileSync(dirty,'');await tracker.onExternalFileCreatedEvent(Uri.file(dirty));
+    const editor=document(dirty);editor.isDirty=true;fs.writeFileSync(dirty,binary);await scan(dirty);
+    assert.ok(pending(dirty),'dirty visible editor content is not disposable');
+    assert.equal(tracker.getOriginalContent(dirty),'');
+    for(const name of ['empty.tex','LICENSE','explicit.safe']){
+        const p=file(name);fs.writeFileSync(p,'');await tracker.onExternalFileCreatedEvent(Uri.file(p));
+        assert.equal(pending(p)?.reviewKind,'text',name);
+    }
+});
+
+test('ISSUE-123 stale non-text bytes cannot suppress a replaced fresh text file',async()=>{
+    mixedResourceFixture=false;vscodeExcludes={onlyRecordReviewableText:true};
+    const p=file('fresh.replacement');
+    fs.writeFileSync(p,'');await tracker.onExternalFileCreatedEvent(Uri.file(p));
+    const time=new Date('2026-01-01T12:00:00Z');fs.writeFileSync(p,Buffer.from([65,0,66,67]));
+    fs.utimesSync(p,time,time);
+    const gate=pause(p,'read');const observing=scan(p);
+    try{
+        await gate.entered;
+        fs.renameSync(p,file('old-binary'));
+        fs.writeFileSync(p,'text');fs.utimesSync(p,time,time);
+    }finally{gate.release();await observing;}
+    assert.equal(tracker.mayHaveSuppressedResource(p),false,'retirement requires current physical identity');
+    assert.equal(tracker.getOriginalContent(p),'');
+    await scan(p);
+    assert.equal(pending(p)?.currentContent,'text');
+});
+
 test('ISSUE-102 a user opt-out and a saved mixed session retain their old pending reviews after upgrade', async () => {
     mixedResourceFixture = false;
     vscodeExcludes = { onlyRecordReviewableText: false, editorAssociations: { '*.data': 'special' } };
