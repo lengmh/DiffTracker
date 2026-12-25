@@ -80,7 +80,7 @@ The project retains the MIT license and upstream attribution. The Marketplace ex
 
 ## Interface language
 
-Code Diff Tracker uses the VS Code display language. Choose Simplified Chinese (`zh-cn`) and reload VS Code to use the localized interface. English remains the default.
+Code Diff Tracker uses the VS Code display language. Choose Simplified Chinese (`zh-cn`) and reload VS Code to use the localized interface. English remains the default. If the native view or toolbar still shows the previous language immediately after changing the display language or updating the extension, reload the VS Code window before retrying. Do not clear the review baseline to change its language.
 
 ## Usage
 
@@ -104,6 +104,8 @@ When stopped, opening Side-by-Side Diff uses a read-only Review Snapshot. Alread
 **Clear Pending Diffs** (command ID `diffTracker.clearDiffs`) resets the baseline to the current workspace while recording. When recording is stopped, it clears saved pending diffs, review evidence and Undo history and remains stopped, including after reload. It does not modify workspace files, dirty buffers or observation coverage.
 
 **Check Observation Coverage** (the `diffTracker.recheckObservationCoverage` command, also called Recheck) is available in the Command Palette and Settings → Tools. For an active, ready configured scope, it checks existing observation owners and performs one bounded comparison against the original review baselines. Pending text/opaque reviews and unknown before-images are preserved. It refuses while recording is stopped, scope changes or recovery are pending, or editors have unsaved changes. Activity, unsupported coverage or resource limits may leave a visible coverage gap; retry after resolving the cause. It does not accept changes, rebuild the baseline or modify workspace files.
+
+Coverage or scope warnings can offer **Check Observation Coverage**, **Rebuild Observation Coverage**, or **Manage Monitoring Scope** directly, depending on the current state. These buttons revalidate the current scope and coverage before acting; dismissing the notification changes nothing. They do not clear or rebuild the review baseline.
 
 **Rebuild Observation Coverage** is the explicit watcher-recovery action in the same tools group. It uses the same active configured-scope, recording, persistence, Git and dirty-editor guards, then tears down and reinstalls host and supplemental observation owners before replaying one bounded comparison. It preserves original baselines, pending diffs, unknown before-images and Undo history. It is not **Clear Pending Diffs**, **Archive and Rebuild Paused Git Baseline**, or a request to treat ordinary `.gitignore` rules as explicit exclusions.
 
@@ -340,6 +342,8 @@ When `diffTracker.openWebviewBeside` is enabled, WebView diff opens in a side ed
 When enabling the filter from the settings sidebar, choose whether to keep existing reviews or stop tracking verified unsupported items. Only the approved reviews and their Undo history are removed. Dirty editors, read failures and coverage gaps remain unresolved. A previously skipped resource needs **Reset Unknown Baseline (Current Disk State)** before review. Changing the allowance cannot recover missed history. A bounded, conservative membership record protects this rule across restart and may require a baseline reset for another untracked path.
 
 Use **Stop Recording This File or Folder** from Explorer or a pending file/folder context menu to exclude that exact path. If it has pending reviews, confirmation lists those reviews **before** any settings or review state changes; Cancel leaves the scope and review unchanged. Confirmation removes only the selected path’s active review, baselines and Undo entries, without modifying workspace files or rebuilding the workspace baseline. A path with no pending review needs no discard dialog. Resolve existing pending scope requests or legacy migration in **Manage Monitoring Scope** first, and close unsaved scope drafts. Concurrent scope/review changes require a fresh confirmation; failure restores the quick action’s own request where it is still current, never overwriting newer user settings. Workspace roots, ambiguous folder names and paths that cannot be represented exactly by the restricted exclusion grammar are refused without changing settings.
+
+Hover over a tracked source change for a short `diff` preview: removed lines start with `-`, added lines with `+`, and the current VS Code theme provides syntax colors. Open the full review when the preview is shortened.
 
 In the source editor, the **↑ Previous / ↓ Next** CodeLens links move to adjacent blocks in the same file. Enable **Recording → Reveal next change in file** to move after a successful block Keep or Revert in the source editor or Inline Diff. The inline document remains read-only. Its CodeLens actions apply to the reviewed source file. Navigation uses the refreshed line positions and wraps to the first pending block when needed. Webview block navigation stays manual.
 

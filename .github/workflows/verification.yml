@@ -121,6 +121,8 @@ jobs:
         run: xvfb-run -a node test/installed/run.mjs "$RC_ARTIFACTS" --final "$FINAL_VSIX" "$VERSION" "$FINAL_VSIX_SHA256" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
       - name: Validate final artifact evidence
         run: node test/installed/final-artifact.mjs "$RC_ARTIFACTS/installed-summary.json" "$FINAL_VSIX" "$VERSION" "$FINAL_VSIX_SHA256" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+      - name: Real native English and Simplified Chinese installed localization
+        run: xvfb-run -a node test/installed/localization.mjs "$FINAL_VSIX" "$VERSION" "$FINAL_VSIX_SHA256" "$RC_ARTIFACTS"
       - name: Keep PR acceptance evidence (DO NOT PUBLISH)
         if: always()
         uses: actions/upload-artifact@v4

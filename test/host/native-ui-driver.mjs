@@ -11,11 +11,12 @@ const ACTION = 'Open Native Review Snapshot';
 const TIMEOUT = 20_000;
 const OPERATIONS = new Set([
     'quick-diff-state', 'click-quick-diff', 'multi-diff-state', 'focus-multi-diff', 'pick-native-file',
-    'click-native-action', 'undo-in-editor', 'webview-keyboard-review', 'webview-keyboard-undo'
+    'click-native-action', 'undo-in-editor', 'webview-keyboard-review', 'webview-keyboard-undo', 'click-monitoring-notice', 'native-localization', 'rendered-diff-hover'
 ]);
 const NATIVE_ACTIONS = new Set([
     'Keep Selected Whole Block', 'Revert Selected Whole Block', 'Keep Reviewed File', 'Revert Reviewed File'
 ]);
+const MONITORING_ACTIONS = new Set(['Check Observation Coverage','Rebuild Observation Coverage','Manage Monitoring Scope','检查监听覆盖','重建监听覆盖','管理监控范围']);
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
 export async function clickStableQuickDiffAction(cdp, inspect, until) {
@@ -267,6 +268,72 @@ function inspectWorkbench(request) {
             }
         }
     }
+    if (request.kind === 'native-localization') {
+        const zh = request.locale === 'zh-cn';
+        const title = zh ? '更改记录' : 'Change Recording';
+        const clear = zh ? '清除待审差异' : 'Clear Pending Diffs';
+        const headers = all('.pane-header').filter(header => visible(header) &&
+            text(header.querySelector('h3.title')).toLowerCase() === title.toLowerCase());
+        result.nativeHeaderMatches = headers.length;
+        result.visiblePaneTitles = all('.pane-header h3.title').filter(visible).map(text);
+        if (headers.length === 1) {
+            const header = headers[0];
+            const actions = all('.actions .action-label, .actions-container .action-label', header).filter(visible);
+            result.nativeHeading = text(header.querySelector('h3.title'));
+            result.nativeToolbar = actions.map(label);
+            const clearActions = actions.filter(element => label(element).includes(clear));
+            if (clearActions.length === 1) { result.nativeClearPoint = point(clearActions[0]); }
+            const more = actions.filter(element => element.classList.contains('codicon-ellipsis') || element.classList.contains('codicon-more') ||
+                element.querySelector('.codicon-ellipsis, .codicon-more') || /^(More Actions|更多操作)(?:\.{3}|…)?$/i.test(label(element)));
+            if (more.length === 1) { result.nativeMorePoint = point(more[0]); }
+        }
+        result.nativeTooltip = all('.monaco-hover, .workbench-hover-container').filter(visible)
+            .map(text).filter(value => value.includes(clear));
+        const reviewTitle = zh ? '用原生视图审阅文本更改' : 'Review Text Changes Natively';
+        result.nativeMoreReview = all('.monaco-menu .action-label').filter(visible).map(label)
+            .filter(value => value.includes(reviewTitle));
+    }
+    if (request.kind === 'rendered-diff-hover') {
+        const workbenches=all('.monaco-workbench').filter(visible);
+        result.hoverWorkbenchThemes=workbenches.map(element=>[...element.classList].filter(name=>
+            ['vs','vs-dark','hc-black','hc-light'].includes(name)));
+        // VS Code's syntax renderer emits real spans separated by BR nodes.
+        // Read the rendered source, not the provider's Markdown string.
+        const blocks=all('.monaco-hover .monaco-tokenized-source, .workbench-hover-container .monaco-tokenized-source')
+            .filter(visible);
+        result.hoverCodeBlocks=blocks.map(block=>{
+            const rows=[{text:'',tokens:[]}];
+            for(const node of block.childNodes){
+                if(node.nodeName==='BR'){rows.push({text:'',tokens:[]});continue;}
+                const row=rows.at(-1), value=node.textContent||'';
+                row.text+=value;
+                if(node.nodeType===1&&visible(node)){
+                    row.tokens.push({text:value,color:getComputedStyle(node).color,
+                        tokenClass:String(node.className)});
+                }
+            }
+            while(rows.length>1&&!rows.at(-1).text){rows.pop();}
+            return rows;
+        });
+        const matches=result.hoverCodeBlocks.filter(rows=>rows.length===2&&rows[0].text==='- alpha=old'&&rows[1].text==='+ alpha=NEW');
+        result.hoverMatches=matches.length;
+        if(matches.length===1){
+            const rows=matches[0];
+            const removed=rows[0].tokens.find(token=>token.text.includes('alpha=old'));
+            const added=rows[1].tokens.find(token=>token.text.includes('alpha=NEW'));
+            result.renderedDiff={rows:rows.map(row=>row.text),removedColor:removed?.color,addedColor:added?.color,
+                removedToken:removed?.tokenClass,addedToken:added?.tokenClass};
+        }
+    }
+    if (request.kind === 'monitoring-notice') {
+        const allButtons = all('.notification-toast .notification-list-item-buttons-container .monaco-button, .notification-toast .notification-list-item-buttons-container button')
+            .filter(visible);
+        const buttons = allButtons.filter(element => enabled(element) && text(element) === request.action);
+        result.monitoringToasts = all('.notification-toast .notification-list-item-message').filter(visible).map(element=>text(element).slice(0,220));
+        result.monitoringVisibleButtons = allButtons.map(element=>({title:text(element),enabled:enabled(element)}));
+        result.monitoringMatches = buttons.length;
+        if (buttons.length === 1) { result.monitoringPoint = point(buttons[0]); }
+    }
     if (request.kind === 'picker') {
         const matches = pickers.filter(picker => picker.querySelector('.quick-input-box input')?.getAttribute('placeholder') ===
             'Choose a text change for Native Review');
@@ -359,6 +426,15 @@ export async function runNativeUiDriver(portText, operation, argument) {
     if (operation === 'pick-native-file' && argument && /[/\\]/.test(argument)) {
         throw new Error('pick-native-file accepts only a unique fixture basename');
     }
+    if (operation === 'native-localization' && !/^(en|zh-cn):(stopped|recording)$/.test(argument ?? '')) {
+        throw new Error('native-localization requires an exact locale and recording mode');
+    }
+    if (operation === 'rendered-diff-hover' && !['vs','vs-dark','hc-black'].includes(argument)) {
+        throw new Error('rendered-diff-hover accepts only the three dedicated built-in theme fixtures');
+    }
+    if (operation === 'click-monitoring-notice' && !MONITORING_ACTIONS.has(argument)) {
+        throw new Error('click-monitoring-notice requires an exact safe monitoring action title');
+    }
     if (operation === 'click-native-action' && !NATIVE_ACTIONS.has(argument)) {
         throw new Error('click-native-action requires an exact Native Review action title');
     }
@@ -401,7 +477,8 @@ export async function runNativeUiDriver(portText, operation, argument) {
             const response = await cdp.send('Runtime.evaluate', {
                 expression: `(${inspectWorkbench.toString()})(${JSON.stringify({
                     kind, provider: PROVIDER,
-                    action: operation === 'click-native-action' ? argument : ACTION, filename: argument
+                    action: operation === 'click-native-action' || operation === 'click-monitoring-notice' ? argument : ACTION, filename: argument,
+                    locale: operation === 'native-localization' ? argument.split(':')[0] : undefined
                 })})`,
                 returnByValue: true
             });
@@ -432,6 +509,61 @@ export async function runNativeUiDriver(portText, operation, argument) {
                     key: 'z', code: 'KeyZ', windowsVirtualKeyCode: 90 });
             }
             return { operation };
+        }
+        if (operation === 'native-localization') {
+            const [locale, mode] = argument.split(':');
+            const zh = locale === 'zh-cn';
+            const expected = zh ? [mode === 'recording' ? '停止记录' : '开始记录','清除待审差异','恢复上次撤销','归档并重建已暂停的 Git 审阅基线']
+                : [mode === 'recording' ? 'Stop Recording' : 'Start Recording','Clear Pending Diffs','Undo Last Revert','Archive and Rebuild Paused Git Baseline'];
+            if (mode === 'recording') { expected.push(zh ? '重建监听覆盖' : 'Rebuild Observation Coverage'); }
+            const before = await until('localized installed native view and action labels',async()=>{
+                const value=await inspect('native-localization');
+                return value.nativeHeaderMatches===1 && value.nativeClearPoint && value.nativeMorePoint &&
+                    expected.every(title=>value.nativeToolbar.some(label=>label.includes(title))) ? value : undefined;
+            });
+            await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',...before.nativeClearPoint});
+            const tooltip=await until('localized native Clear Pending Diffs hover',async()=>{
+                const value=await inspect('native-localization');
+                return value.nativeTooltip.length ? value.nativeTooltip[0] : undefined;
+            });
+            // Actual overflow menu is part of the contributed title toolbar.
+            const settled=await inspect('native-localization');
+            if (!settled.nativeMorePoint) { throw new Error('The native view overflow control moved'); }
+            await click(settled.nativeMorePoint);
+            const menu=await until('localized native review overflow action',async()=>{
+                const value=await inspect('native-localization');
+                return value.nativeMoreReview.length ? value.nativeMoreReview : undefined;
+            });
+            for (const type of ['keyDown','keyUp']) {
+                await cdp.send('Input.dispatchKeyEvent',{type,key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+            }
+            return {operation,locale,mode,title:before.nativeHeading,toolbar:before.nativeToolbar,tooltip,menu};
+        }
+        if (operation === 'rendered-diff-hover') {
+            const state=await until('visible sequential removed and added hover lines with actual theme token colors',async()=>{
+                const value=await inspect('rendered-diff-hover');
+                const diff=value.renderedDiff;
+                return value.hoverWorkbenchThemes.some(themes=>themes.includes(argument))&&value.hoverMatches===1&&
+                    diff?.removedColor&&diff.addedColor&&diff.removedColor!==diff.addedColor?value:undefined;
+            });
+            return {operation,theme:argument,...state.renderedDiff};
+        }
+        if (operation === 'click-monitoring-notice') {
+            const before = await until('one stable rendered monitoring notification button', async () => {
+                const state = await inspect('monitoring-notice');
+                if (state.monitoringMatches !== 1 || !state.monitoringPoint) { return undefined; }
+                await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',...state.monitoringPoint});
+                // A new toast may animate into place or expand on pointer
+                // hover. Use a real hit-tested point after rendered frames.
+                await cdp.send('Runtime.evaluate',{expression:'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))',
+                    awaitPromise:true,returnByValue:true});
+                const settled=await inspect('monitoring-notice');
+                return settled.monitoringMatches===1&&settled.monitoringPoint&&
+                    settled.monitoringPoint.x===state.monitoringPoint.x&&settled.monitoringPoint.y===state.monitoringPoint.y?settled:undefined;
+            });
+            await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',...before.monitoringPoint,button:'left',buttons:1,clickCount:1});
+            await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',...before.monitoringPoint,button:'left',buttons:0,clickCount:1});
+            return { operation, clicked: true, title: argument };
         }
         if (operation === 'click-native-action') {
             const focused = await inspect('state');

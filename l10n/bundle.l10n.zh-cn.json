@@ -1,4 +1,7 @@
 {
+  "Change Recording": "更改记录",
+  "Monitoring state changed. Review the current scope before retrying.": "监控状态已变化。请检查当前监控范围后再试。",
+  "Preview shortened. Open the full diff to review all changes.": "预览已截短。打开完整差异以审阅所有改动。",
   "Open": "待处理",
   "Discuss": "待讨论",
   "Review": "待审阅",

@@ -170,6 +170,28 @@ try {
     rmSync(nativeOpaquePath);
     assert.equal(existsSync(nativeOpaquePath), false, 'Native-only opaque fixture must not enter the main Host');
 
+    // Real right-bottom notification actions use an isolated profile and
+    // ordinary working file; no activity from this phase leaks into scope tests.
+    const notificationWorkspace = path.join(tempRoot,'monitoring-notifications-workspace');
+    const notificationWorkspaceFile = path.join(tempRoot,'monitoring-notifications.code-workspace');
+    const notificationUserData = path.join(tempRoot,'monitoring-notifications-user-data');
+    mkdirSync(notificationWorkspace,{recursive:true});
+    mkdirSync(path.join(notificationUserData,'User'),{recursive:true});
+    // Save configuration outside the watched root, so the fixture does not
+    // introduce incidental .vscode/settings.json events during recheck.
+    writeFileSync(notificationWorkspaceFile,JSON.stringify({folders:[{path:notificationWorkspace}]}));
+    writeFileSync(path.join(notificationUserData,'User','settings.json'),JSON.stringify({
+        'workbench.startupEditor':'none','workbench.enableExperiments':false,'chat.disableAIFeatures':true
+    }));
+    writeFileSync(path.join(notificationWorkspace,'observed.txt'),'baseline\n');
+    await runTests({
+        ...hostOptions,
+        launchArgs:hostOptions.launchArgs.map((argument,index)=>index===0?notificationWorkspaceFile:
+            argument.startsWith('--user-data-dir=')?`--user-data-dir=${notificationUserData}`:argument),
+        extensionTestsEnv:{...hostOptions.extensionTestsEnv,DIFF_TRACKER_HOST_WORKSPACE:notificationWorkspace,
+            DIFF_TRACKER_HOST_PHASE:'monitoring-notifications'}
+    });
+
     // A single-folder workspace stores Workspace configuration inside its
     // monitored root. Keep this real settings/notification checkpoint separate
     // from the original 150-second main scenario and its restart fixture.

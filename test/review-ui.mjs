@@ -2932,6 +2932,7 @@ function commandHarness(options={}) {
         },
         commands:{executeCommand:async(name,...args)=>{state.executed.push([name,...args]);return sandbox.callbacks[name]?.(...args);}}};
     const tracker={getTrackedChanges:()=>[{filePath,isDeleted:state.deleted}],getIsRecording:()=>state.recording,
+        notifyMonitoringIssue:(message)=>vscode.window.showWarningMessage(message),
         isRecoveryBlocked:()=>state.recoveryBlocked??false,getBaselineState:()=>state.baselineState??'ready',
         getMonitoringLifecycleStatus:()=>({disposed:state.lifecycleBlocker?.code==='disposed',recording:state.recording,sessionEpoch:state.sessionEpoch??1,recoveryBlocked:state.recoveryBlocked??false,recoveryRetryActive:false,baselineTransactionActive:state.baselineTransactionActive??false,persistenceIssue:state.persistenceIssue,blocker:state.lifecycleBlocker}),
         retrySavedSessionRecovery:async()=>{state.recoveryRetries=(state.recoveryRetries??0)+1;await state.recoveryRetryGate;if(state.retrySucceeds)state.recoveryBlocked=false;return state.retryOutcome??{status:state.retrySucceeds?'restored':'blocked',reason:'Synthetic recovery outcome'};},

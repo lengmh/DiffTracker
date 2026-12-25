@@ -191,6 +191,14 @@ test('S4 settings are seeded after Native exits and restores its files, before t
                 assert.equal(fs.existsSync(target), false, 'wait for Native exit before seeding the target');
                 assert.equal(fs.existsSync(path.join(workspace, 'native-opaque.bin')), true,
                     'wait for Native exit before removing its fixture');
+            } else if (phase === 'monitoring-notifications') {
+                assert.equal(path.basename(options.launchArgs[0]),'monitoring-notifications.code-workspace');
+                assert.notEqual(path.dirname(options.launchArgs[0]),workspace,
+                    'scope settings belong outside the monitored notification fixture');
+                assert.deepEqual(JSON.parse(fs.readFileSync(options.launchArgs[0],'utf8')).folders,[{path:workspace}]);
+                assert.deepEqual(fs.readdirSync(workspace),['observed.txt']);
+                assert.equal(fs.readFileSync(path.join(workspace,'observed.txt'),'utf8'),'baseline\\n');
+                assert.ok(options.launchArgs.some(value=>value.includes('monitoring-notifications-user-data')));
             } else if (phase === 'scope-settings') {
                 assert.equal(path.resolve(options.launchArgs[0]),path.resolve(workspace),
                     'the configuration checkpoint must use a real single-folder workspace');
@@ -311,7 +319,7 @@ test('S4 settings are seeded after Native exits and restores its files, before t
     const result = launch();
     assert.equal(result.status, 0, `${result.error ?? ''}\n${result.stdout}\n${result.stderr}`);
     assert.deepEqual(result.stdout.match(/FIXTURE-PHASE [\w-]+/g), [
-        'FIXTURE-PHASE native', 'FIXTURE-PHASE scope-settings', 'FIXTURE-PHASE reviewable-text', 'FIXTURE-PHASE lifecycle-diagnostics', 'FIXTURE-PHASE restore-recreate', 'FIXTURE-PHASE review-comments',
+        'FIXTURE-PHASE native', 'FIXTURE-PHASE monitoring-notifications', 'FIXTURE-PHASE scope-settings', 'FIXTURE-PHASE reviewable-text', 'FIXTURE-PHASE lifecycle-diagnostics', 'FIXTURE-PHASE restore-recreate', 'FIXTURE-PHASE review-comments',
         ...(separateCoverage ? ['FIXTURE-PHASE coverage'] : []),
         'FIXTURE-PHASE prepare', 'FIXTURE-PHASE restore'
     ]);

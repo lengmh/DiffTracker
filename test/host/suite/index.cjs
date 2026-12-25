@@ -60,6 +60,10 @@ async function run() {
         await bounded('Deleted directory coverage lifecycle',()=>require('./deleted-directory-coverage.test.cjs')(process.env.DIFF_TRACKER_HOST_WORKSPACE),60000);
         return;
     }
+    if (phase === 'monitoring-notifications') {
+        await bounded('Monitoring notification actions', require('./monitoring-notifications.test.cjs'), 70_000);
+        return;
+    }
     if (phase === 'scope-settings') {
         await bounded('Scope settings publication checkpoint', require('./scope-settings.test.cjs'), 60_000);
         return;

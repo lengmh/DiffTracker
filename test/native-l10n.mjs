@@ -71,6 +71,16 @@ test('all localized command, view, configuration and trust strings resolve in bo
     }
     assert.equal(english['command.resetUnknownBaseline'], 'Reset Unknown Baseline (Current Disk State)');
     assert.equal(chinese['view.changesView'], '更改记录');
+    // The runtime already accepts these two explicit Simplified Chinese
+    // locale variants. VS Code's static scanner needs an actual matching
+    // package catalog, not just the runtime fallback.
+    for (const alias of ['zh-hans','zh-sg']) {
+        assert.deepEqual(readJson('package.nls.'+alias+'.json'),chinese);
+    }
+    // Do not add a generic zh manifest catalog: the host's prefix fallback
+    // would otherwise translate unsupported Traditional Chinese locales.
+    assert.equal(existsSync(path.join(root,'package.nls.zh.json')),false);
+    assert.equal(chinese['command.clearDiffs'], '清除待审差异');
 });
 
 test('catalogs preserve interpolation data and do not translate unrecognized diagnostics', () => {
@@ -82,6 +92,9 @@ test('catalogs preserve interpolation data and do not translate unrecognized dia
         const { l10n: { t, localizeReason } } = loadRuntime(locale);
         const name = '/home/Original {0} <untouched>.tex';
         assert.equal(t('Review Snapshot: {0}', name), '审阅快照：' + name);
+        assert.equal(t('Change Recording'), '更改记录');
+        assert.equal(t('Check Observation Coverage'), '检查监听覆盖');
+        assert.equal(t('Rebuild Observation Coverage'), '重建监听覆盖');
         assert.equal(localizeReason(unknown), zhReasons[unknown]);
         assert.equal(localizeReason('Git branch changed from main to study'), 'Git 分支从 main 变更为 study');
         assert.equal(localizeReason('unmapped OS error: ' + name), 'unmapped OS error: ' + name);
