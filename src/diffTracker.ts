@@ -406,6 +406,7 @@ interface FreshTextOnlyAdmission {
     current: () => boolean;
     exactCreation: boolean;
     unknown?: UnknownReviewToken;
+    deferredAfter?: BaselineTransaction;
 }
 
 interface RuntimeCreationPublication {
@@ -10406,20 +10407,24 @@ export class DiffTracker {
                 // change, forced cancellation or storage failure revoked proof.
                 const fresh = provisional && retireTransient && !restoreMissing && !item.batch &&
                     !item.preserveUnresolved && admission?.exactCreation &&
-                    this.canRetireFreshAdmission(filePath, admission) &&
+                    this.canRetireFreshAdmission(filePath, admission, true) &&
                     !admission.unknown && !this.trackedChanges.has(filePath) &&
                     !this.unresolvedBaselineFiles.has(filePath);
                 this.fileSnapshots.delete(filePath);
                 this.fileModes.delete(filePath);
-                if (fresh && this.confirmFreshAdmissionMissing(filePath, admission)) {
+                if (fresh && !this.baselineTransaction && this.confirmFreshAdmissionMissing(filePath, admission)) {
                     this.finishFreshAdmissionSuppression(filePath);
                 } else {
                     this.recordUnresolvedBaseline(filePath,'File creation changed before its baseline was durably accepted; before-image is unknown');
                     // This is a rejected provisional baseline, not historical
                     // Unknown. A genuinely new exact creation can establish proof.
                     if (!item.preserveUnresolved) { this.postBaselineUnknownFiles.add(filePath); }
-                    if (fresh) { this.bindFreshAdmissionUnknown(filePath, admission); }
-                    else { this.freshTextOnlyAdmissions.delete(filePath); }
+                    if (fresh) {
+                        this.bindFreshAdmissionUnknown(filePath, admission);
+                        if (this.baselineTransaction) {
+                            this.deferFreshAdmissionRecheck(filePath, admission, this.baselineTransaction);
+                        }
+                    } else { this.freshTextOnlyAdmissions.delete(filePath); }
                 }
                 ++this.baselineCompletionVersion;
             }
@@ -10927,12 +10932,12 @@ export class DiffTracker {
         if (!admission.unknown) { this.freshTextOnlyAdmissions.delete(filePath); }
     }
 
-    private canRetireFreshAdmission(filePath: string, admission: FreshTextOnlyAdmission): boolean {
+    private canRetireFreshAdmission(filePath: string, admission: FreshTextOnlyAdmission, allowDeferred = false): boolean {
         // A real historical/captured baseline, interactive document, retained
         // review, pending recovery, operation, or ownership/coverage problem
         // must remain visible, however non-text the current bytes may look.
         return this.freshTextOnlyAdmissions.get(filePath) === admission && admission.current() &&
-            !this.baselineTransaction && !this.persistenceFailed && !this.recoveryBlocked &&
+            (allowDeferred || !this.baselineTransaction) && !this.persistenceFailed && !this.recoveryBlocked &&
             !this.baselineExistingFiles.has(filePath) && !this.opaqueBaselineFiles.has(filePath) &&
             !this.largeFileReminders.has(filePath) && !this.retainedReviewPaths.has(filePath) &&
             !this.hasScanUncertainty(filePath) && !this.hasOpenAdmissionDocument(filePath) &&
@@ -10944,7 +10949,7 @@ export class DiffTracker {
     private currentFreshUnknownAdmission(filePath: string): FreshTextOnlyAdmission | undefined {
         const admission = this.freshTextOnlyAdmissions.get(filePath);
         return admission?.unknown && !this.hasCapturedBaseline(filePath) &&
-            this.matchesUnknownReview(admission.unknown) && this.canRetireFreshAdmission(filePath, admission)
+            this.matchesUnknownReview(admission.unknown) && this.canRetireFreshAdmission(filePath, admission, true)
             ? admission : undefined;
     }
 
@@ -10966,13 +10971,30 @@ export class DiffTracker {
         this.schedulePersistState();
     }
 
+    private deferFreshAdmissionRecheck(
+        filePath: string, admission: FreshTextOnlyAdmission, transaction: BaselineTransaction
+    ): void {
+        if (admission.deferredAfter === transaction) { return; }
+        admission.deferredAfter = transaction;
+        const epoch = this.sessionEpoch;
+        const current = () => this.isCurrentEpoch(epoch) && this.isRecording;
+        // One fresh disk observation after this transaction; do not retain a
+        // stale binary snapshot or repeatedly poll. If policy/scope/review
+        // changed, the ordinary reader applies its current guards instead.
+        void transaction.done.then(async () => {
+            if (admission.deferredAfter !== transaction) { return; }
+            admission.deferredAfter = undefined;
+            if (current()) { await this.readFileAndUpdate(filePath, vscode.Uri.file(filePath), current); }
+        }).catch(error => console.warn('Could not recheck a deferred text-only resource observation.', error));
+    }
+
     private retireFreshTextOnlyAdmission(
         filePath: string, state: CurrentFileState, identity?: fs.BigIntStats
     ): boolean {
         const admission = this.freshTextOnlyAdmissions.get(filePath);
         if (!admission || (!this.isLargeFileState(state) && !this.isStableUnsupportedState(state) &&
             state.kind !== 'missing')) { return false; }
-        if (this.runtimeCreationPublications.has(filePath) || !this.canRetireFreshAdmission(filePath, admission)) { return false; }
+        if (this.runtimeCreationPublications.has(filePath) || !this.canRetireFreshAdmission(filePath, admission, true)) { return false; }
         // Never classify from a stale read, including same-size/same-mtime
         // replacements. Missing is eligible only for a fresh exact Unknown,
         // not for a normal durably accepted absent-file sentinel.
@@ -10985,6 +11007,13 @@ export class DiffTracker {
         } else if (this.fileSnapshots.get(filePath) !== '' || this.unresolvedBaselineFiles.has(filePath) ||
             (review && (review.reviewKind !== 'text' || review.baselineExists !== false || review.originalContent !== ''))) {
             return false;
+        }
+        if (this.baselineTransaction) {
+            // Never mutate a different user's in-flight baseline transaction.
+            // Handle this event after it settles instead of converting the
+            // current candidate into opaque/large/Unknown prematurely.
+            this.deferFreshAdmissionRecheck(filePath, admission, this.baselineTransaction);
+            return true;
         }
         this.finishFreshAdmissionSuppression(filePath);
         // Concurrent runtime baseline publications must observe the removal.

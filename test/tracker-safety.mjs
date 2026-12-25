@@ -6847,6 +6847,45 @@ test('ISSUE-123 change-first placeholder becomes non-text without erasing genuin
 });
 
 
+
+for(const final of ['binary','text','mixed']) test(`ISSUE-123 generator settles while an independent Keep transaction is durably committing (${final})`,async()=>{
+    mixedResourceFixture=false;vscodeExcludes={onlyRecordReviewableText:true};
+    tracker.storageUri=Uri.file(file('concurrent-admission-storage'));await tracker.flushPendingPersistence();
+    const target=file('generated.tmp');fs.writeFileSync(target,'');await tracker.onExternalFileCreatedEvent(Uri.file(target));
+    const other=file('independent.tex');seed(other,'old','accepted edit');await scan(other);
+    const gate=pause(path.join(tracker.storageUri.fsPath,'session-state.tmp.json'),'write');
+    const keeping=tracker.keepAllChangesInFile(other);
+    let timer;
+    try{
+        await Promise.race([gate.entered,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Keep commit gate not reached')),5000);})]);
+        assert.ok(tracker.baselineTransaction,'real independent baseline acceptance is active');
+        fs.writeFileSync(target,Buffer.from([0,255,42]));
+        await scan(target);
+        // Do not deliver another watcher event. The deferred observation must
+        // read the actual current bytes and eligibility after Keep settles.
+        if(final==='text'){fs.writeFileSync(target,'later genuine text');}
+        if(final==='mixed'){
+            vscodeExcludes.onlyRecordReviewableText=false;
+            configurationChanged({affectsConfiguration:key=>key==='diffTracker.onlyRecordReviewableText'});
+        }
+    }finally{clearTimeout(timer);gate.release();}
+    assert.ok(succeeded(await keeping));
+    assert.equal(tracker.getOriginalContent(other),'accepted edit');
+    if(final==='binary'){
+        await waitUntil(()=>!pending(target),3000);
+        assert.equal(tracker.getOriginalContent(target),undefined);
+        assert.ok(tracker.mayHaveSuppressedResource(target),'recheck after independent acceptance must not strand a proven non-text generator');
+    }else if(final==='text'){
+        await waitUntil(()=>pending(target)?.currentContent==='later genuine text',3000);
+        assert.equal(pending(target)?.reviewKind,'text');
+        assert.equal(tracker.mayHaveSuppressedResource(target),false,'never reuse the pre-commit binary classification');
+    }else{
+        await waitUntil(()=>pending(target)?.reviewKind==='opaque',3000);
+        assert.equal(tracker.getOriginalContent(target),'');
+        assert.equal(tracker.mayHaveSuppressedResource(target),false,'changing to mixed mode preserves the pending resource');
+    }
+});
+
 test('ISSUE-123 delayed exact creation and repeated placeholder notifications retain fresh admission provenance',async()=>{
     mixedResourceFixture=false;vscodeExcludes={onlyRecordReviewableText:true};
     const p=file('late-created.tmp');
