@@ -67,9 +67,9 @@ module.exports = async function monitoringLifecycleStatusHost(workspace) {
         const intent=path.join(storage,'session-state.keep-in-progress.json');
         fs.writeFileSync(path.join(storage,'session-state.pre-keep.json'),saved);
         fs.writeFileSync(intent,JSON.stringify({version:1,backupSha256:createHash('sha256').update(saved).digest('hex')}));
-        const remove=tracker.deletePersistedFile.bind(tracker);let cleanupEdit=false;
-        tracker.deletePersistedFile=async uri=>{
-            if(uri.fsPath===intent && !cleanupEdit){
+        const remove=tracker.sessionStore.clearIntent.bind(tracker.sessionStore);let cleanupEdit=false;
+        tracker.sessionStore.clearIntent=async kind=>{
+            if(kind==='keep' && !cleanupEdit){
                 cleanupEdit=true;fs.writeFileSync(file,'newer edit during intent cleanup');
                 const deadline=Date.now()+15000;
                 while(!tracker.restoreEvents.has(file)){
@@ -77,11 +77,13 @@ module.exports = async function monitoringLifecycleStatusHost(workspace) {
                     await new Promise(resolve=>setTimeout(resolve,25));
                 }
             }
-            return remove(uri);
+            assert.ok(fs.existsSync(intent),'intent must still protect the previous state during cleanup');
+            return remove(kind);
         };
         tracker.recoveryBlocked=true;
         assert.equal((await tracker.retrySavedSessionRecovery()).status,'recovered');
-        tracker.deletePersistedFile=remove;
+        tracker.sessionStore.clearIntent=remove;
+        assert.equal(fs.existsSync(intent),false,'recovery must clean up its own intent');
         assert.equal(cleanupEdit,true);assert.equal(tracker.getIsRecording(),false);
         assert.equal(tracker.getOriginalContent(file),'original lifecycle baseline');
         assert.equal(tracker.getTrackedChange(file)?.currentContent,'newer edit during intent cleanup');

@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import { isBuiltin } from 'node:module';
 import path from 'node:path';
 import { validateAndCanonicalizeScope } from '../out/monitoringScope.js';
 
@@ -19,7 +20,8 @@ export function registerArchivedGitReview(h) {
         waitUntil, watcherInstances, nativeDirectoryWatchers, setVsCodeExcludes, getTracker, setTracker, setListedFiles, setListedIgnores } = h;
 
     async function fixture(run, { compatible = true, unknown = false, configured = false, stoppedArchive = false,
-        ignoredBaseline = false, ignorePolicyFile = '.gitignore', blindDirectory = false, ignoredDirectory = false } = {}) {
+        ignoredBaseline = false, ignorePolicyFile = '.gitignore', blindDirectory = false, ignoredDirectory = false,
+        backend = 'json' } = {}) {
         await getTracker().dispose();
         const previousFolders = vscode.workspace.workspaceFolders;
         const previousGetFolder = vscode.workspace.getWorkspaceFolder;
@@ -57,8 +59,9 @@ export function registerArchivedGitReview(h) {
         }
         setListedFiles([Uri.file(target), Uri.file(opaque), ...(blindDirectory ? [Uri.file(blindFile)] : []), ...(stoppedArchive ? [Uri.file(deleted)] : []),
             ...(ignoredBaseline ? [Uri.file(ignoreFile), Uri.file(ignored)] : [])]);
-        let tracker = new DiffTracker(Uri.file(storage));
+        let tracker = new DiffTracker(Uri.file(storage), backend);
         setTracker(tracker);
+        if (backend === 'sqlite') { assert.equal(await tracker.restorePersistedState(), 'absent'); }
         tracker.isRecording = true;
         const main = { repoRoot: workspace, kind: 'repository', headName: 'main',
             headCommit: 'a'.repeat(40), detached: false, inProgress: false };
@@ -89,11 +92,11 @@ export function registerArchivedGitReview(h) {
             await tracker.readFileAndUpdate(target, Uri.file(target));
             if (compatible) { tracker.observeGitContext(main); }
             assert.equal(await tracker.flushPendingPersistence(), true);
-            const archive = fs.readFileSync(path.join(storage, ARCHIVE));
+            const archive = backend === 'sqlite' ? await tracker.sessionStore.readArchive() : fs.readFileSync(path.join(storage, ARCHIVE));
             const restart = async (beforeLoad) => {
                 await tracker.dispose();
                 await beforeLoad?.();
-                tracker = new DiffTracker(Uri.file(storage));
+                tracker = new DiffTracker(Uri.file(storage), backend);
                 setTracker(tracker);
                 const outcome = await tracker.restorePersistedState();
                 tracker.reconcileRestoredGitContexts([compatible ? main : feature]);
@@ -267,6 +270,48 @@ export function registerArchivedGitReview(h) {
     test('ARCHIVE-RESTORE refuses feature context without touching either session', () => fixture(async ctx => {
         await rejectWithoutMutation(ctx, 'refused');
     }, { compatible: false }));
+
+    if (isBuiltin('node:sqlite')) {
+        for (const stoppedArchive of [false, true]) {
+            test(`SESSION-SQLITE real Git rebuild and archive restore, stopped=${stoppedArchive}`, () => fixture(async ctx => {
+                assert.equal(ctx.archive.kind, 'valid');
+                const workspace = tree(ctx.workspace);
+                const preview = await ready(ctx.tracker);
+                const result = await ctx.tracker.restoreArchivedGitReview(preview.token);
+                assert.equal(result.status, 'restored', result.reason);
+                assert.equal(ctx.tracker.getOriginalContent(ctx.target), 'main before-image\n');
+                assert.equal(changeFor(ctx.tracker, ctx.target)?.currentContent, 'newer current review\n');
+                assert.equal(ctx.tracker.isRecording, !stoppedArchive);
+                assert.deepEqual(tree(ctx.workspace), workspace);
+                assert.equal(await ctx.restart(), 'restored', ctx.currentTracker().getPersistenceIssue());
+                assert.equal(ctx.currentTracker().getOriginalContent(ctx.target), 'main before-image\n');
+                assert.equal((await ctx.currentTracker().sessionStore.readArchive()).digest, ctx.archive.digest);
+                assert.equal(fs.existsSync(path.join(ctx.storage, PRIMARY)), false);
+                assert.equal(fs.existsSync(path.join(ctx.storage, INTENT)), false);
+            }, { backend: 'sqlite', configured: true, stoppedArchive }));
+        }
+        test('SESSION-SQLITE rejected archive authorization rolls back without consuming the saved archive', () => fixture(async ctx => {
+            const { tracker } = ctx;
+            const preview = await ready(tracker);
+            const worker = tracker.sessionStore.worker;
+            const request = worker.request.bind(worker);
+            let rejected = false;
+            worker.request = (message, authorize) => {
+                if (!rejected && message.type === 'save' && message.retainFailure) {
+                    rejected = true;
+                    return request(message, () => false);
+                }
+                return request(message, authorize);
+            };
+            const result = await tracker.restoreArchivedGitReview(preview.token);
+            assert.equal(rejected, true);
+            assert.equal(result.status, 'rolled-back', result.reason);
+            assert.equal(tracker.getOriginalContent(ctx.target), 'main pending review\n');
+            assert.equal((await tracker.sessionStore.readArchive()).digest, ctx.archive.digest);
+            assert.equal(await ctx.restart(), 'restored');
+            assert.equal(ctx.currentTracker().getOriginalContent(ctx.target), 'main pending review\n');
+        }, { backend: 'sqlite' }));
+    }
 
     test('ARCHIVE-RESTORE preview describes the whole latest archive and is read-only', () => fixture(async ctx => {
         const before = storageSnapshot(ctx.storage);

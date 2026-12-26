@@ -163,9 +163,9 @@ module.exports=async function restoredDirectoryRecreationHost(workspace){
                 }
                 return dispatch.call(this,uri,kind,epoch,...metadata);
             };
-            const remove=tracker.deletePersistedFile.bind(tracker);let reconstructed=false;
-            tracker.deletePersistedFile=async uri=>{
-                if(uri.fsPath===intent&&!reconstructed){
+            const remove=tracker.sessionStore.clearIntent.bind(tracker.sessionStore);let reconstructed=false;
+            tracker.sessionStore.clearIntent=async kind=>{
+                if(kind===operation&&!reconstructed){
                     reconstructed=true;assert.equal(tracker.missingDirectoryRetirement,undefined);
                     // Move an already populated tree under a real watcher-excluded
                     // root. No installed child owner can see individual creations.
@@ -184,10 +184,12 @@ module.exports=async function restoredDirectoryRecreationHost(workspace){
                     }
                     await until('real parent notification must arrive during intent cleanup',()=>tracker.restoreEvents.has(root));
                 }
-                return remove(uri);
+                assert.ok(fs.existsSync(intent),'intent must still protect the previous state during cleanup');
+                return remove(kind);
             };
             const result=retry?await tracker.retrySavedSessionRecovery():await tracker.restorePersistedState();
-            tracker.deletePersistedFile=remove;
+            tracker.sessionStore.clearIntent=remove;
+            assert.equal(fs.existsSync(intent),false,'recovery must clean up its own intent');
             assert.equal(retry?result.status:result,'recovered',JSON.stringify(result));assert.equal(reconstructed,true);
             assert.equal(notifications.some(item=>item.name===path.basename(child)&&item.kind==='create'),false,
                 `this regression requires only a coarse directory notification: ${JSON.stringify(notifications)}`);

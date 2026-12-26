@@ -93,6 +93,11 @@ test('only genuine released V3 fixture creation uses the historical VS Code Host
     assert.match(runner, /phase\(upgrade, 'released-prepare', 'released'\)/);
     assert.match(runner, /phase\(upgrade, 'candidate-upgrade', 'candidate'\)/);
     assert.match(runner, /assert\.equal\(existsSync\(path\.join\(path\.dirname\(evidence\.statePath\), 'session-state\.unsaved'\)\), false\)/);
+    assert.match(runner, /readInstalledReview\(evidence\.statePath\)/);
+    assert.match(runner, /migration retains the exact released V3 file/);
+    const reader = readFileSync(new URL('./driver/extension.cjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(reader, /new DiffTracker|require\([^\n]*out\//);
+    assert.match(reader, /independent copies must agree/);
 });
 test('installed job resolves its temporary path after runner assignment', () => {
     const workflow = readFileSync(new URL('../../.github/workflows/verification.yml', import.meta.url), 'utf8');

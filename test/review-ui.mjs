@@ -2893,7 +2893,12 @@ function commandHarness(options={}) {
     const source=ts.createSourceFile('extension.ts',fs.readFileSync('src/extension.ts','utf8'),ts.ScriptTarget.Latest,true);
     const helpers=[],callbacks=[];
     const names=new Set(['diffTracker.openDiffDefault','diffTracker.showOriginalAndWebviewSplit','diffTracker.showWebviewDiff','diffTracker.showSideBySideDiff','diffTracker.showSideBySideDiffActive','diffTracker.clearDiffs','diffTracker.selectDefaultOpenMode','diffTracker.selectWebviewDiffStyle','diffTracker.retrySavedSessionRecovery','diffTracker.discardSavedSessionRecovery',archiveRestoreCommand]);
+    names.add('diffTracker.cleanupLegacyReviewData');
     function visit(node){
+        if (ts.isVariableDeclaration(node) && node.name.getText(source)==='cleanupInProgress') {
+            helpers.push(`let ${node.getText(source)};`);
+        }
+        if (ts.isFunctionDeclaration(node) && node.name?.text==='offerLegacyReviewCleanup') { helpers.push(node.getText(source)); }
         if(ts.isVariableDeclaration(node)&&['startRecordingAfterPrechecks','reviewSavedSessionRecovery','startRecordingFlow','stopRecordingFlow'].includes(node.name.getText(source)))helpers.push(`const ${node.getText(source)};`);
         if(ts.isFunctionDeclaration(node)&&['extractFilePath','extractIsDeleted','getDefaultOpenMode','isDeletedReview'].includes(node.name?.text))helpers.push(node.getText(source));
         if(ts.isCallExpression(node)&&node.expression.getText(source)==='vscode.commands.registerCommand'&&names.has(node.arguments[0]?.text))callbacks.push(`${JSON.stringify(node.arguments[0].text)}:${node.arguments[1].getText(source)}`);
@@ -2909,7 +2914,10 @@ function commandHarness(options={}) {
             showErrorMessage:()=>{state.recoveryPrompts=(state.recoveryPrompts??0)+1;return state.recoveryGate??'Retry Saved Review Recovery';},
             showTextDocument:async()=>{},
             showQuickPick:async items=>{state.pickerItems=items;return items.find(item=>item.value===state.chooseMode);},
-            showInformationMessage:m=>{state.archiveEvents.push('information');state.info.push(m);},
+            showInformationMessage:(m,...args)=>{
+                state.archiveEvents.push('information');state.info.push(m);
+                if (args.includes('View Cleanup Preview')) { return state.noticeAnswer; }
+            },
             showWarningMessage:(message,...args)=>{
                 const modal=args.find(value=>value&&typeof value==='object'&&value.modal===true);
                 if(modal){
@@ -2921,6 +2929,8 @@ function commandHarness(options={}) {
                     if(args.includes('Replace Review and Start')) return state.replaceAnswer ?? 'Replace Review and Start';
                     if(args.includes('Rebuild Baseline')) return state.rebuildGate??'Rebuild Baseline';
                     if(args.includes('Discard Saved Session')){state.onDiscardConfirmation?.();return state.discardConfirmationGate??state.discardAnswer;}
+                    if(args.includes('Repair Missing Marker')){state.onRepairConfirmation?.();return state.repairAnswer;}
+                    if(args.includes('Delete Listed Copies')){state.onCleanupConfirmation?.();return state.cleanupAnswer;}
                     if(state.clearGate) return state.clearGate;
                     if(state.toggleRecordingOnConfirm) state.recording=!state.recording;
                     return state.confirmClear?'Clear Diffs':undefined;
@@ -2935,8 +2945,16 @@ function commandHarness(options={}) {
         notifyMonitoringIssue:(message)=>vscode.window.showWarningMessage(message),
         isRecoveryBlocked:()=>state.recoveryBlocked??false,getBaselineState:()=>state.baselineState??'ready',
         getMonitoringLifecycleStatus:()=>({disposed:state.lifecycleBlocker?.code==='disposed',recording:state.recording,sessionEpoch:state.sessionEpoch??1,recoveryBlocked:state.recoveryBlocked??false,recoveryRetryActive:false,baselineTransactionActive:state.baselineTransactionActive??false,persistenceIssue:state.persistenceIssue,blocker:state.lifecycleBlocker}),
-        retrySavedSessionRecovery:async()=>{state.recoveryRetries=(state.recoveryRetries??0)+1;await state.recoveryRetryGate;if(state.retrySucceeds)state.recoveryBlocked=false;return state.retryOutcome??{status:state.retrySucceeds?'restored':'blocked',reason:'Synthetic recovery outcome'};},
+        previewStorageRepair:async()=>state.repairPreview,
+        retrySavedSessionRecovery:async repair=>{state.repair=repair;state.recoveryRetries=(state.recoveryRetries??0)+1;await state.recoveryRetryGate;if(state.retrySucceeds)state.recoveryBlocked=false;return state.retryOutcome??{status:state.retrySucceeds?'restored':'blocked',reason:'Synthetic recovery outcome'};},
         discardRecoveryState:async()=>{state.discards=(state.discards??0)+1;await state.discardGate;if(state.discardResult!==false)state.recoveryBlocked=false;return state.discardResult??true;},
+        offerLegacyCleanup:async()=>state.offerCleanup,
+        previewLegacyCleanup:async()=>state.cleanupPreview,
+        cleanupLegacyCopies:async(token,epoch)=>{
+            state.cleanupCalls??=[];state.cleanupCalls.push({token,epoch});
+            if (state.stalePreview) { throw new Error('changed preview'); }
+            return state.cleanupResult;
+        },
         stopRecording:()=>{state.recording=false;state.sessionEpoch=(state.sessionEpoch??1)+1;},
         startRecording:()=>{state.archiveEvents.push('start');state.starts++;if(state.startResult)state.recording=true;return state.startResult;},
         setBaselineGitContexts:contexts=>{state.archiveEvents.push('setBaselineGitContexts');state.baselineGitContexts.push(contexts);},
@@ -2956,8 +2974,42 @@ function commandHarness(options={}) {
         gitContextMonitor,refreshReview:()=>{state.archiveEvents.push('refresh');state.reviewRefreshes++;},console};
     vm.createContext(sandbox);
     vm.runInContext(ts.transpileModule(`${helpers.join('\n')}globalThis.callbacks={${callbacks.join(',')}};`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,sandbox);
-    return {state,Uri,startFlow:()=>vm.runInContext('startRecordingFlow()',sandbox),stopFlow:()=>vm.runInContext('stopRecordingFlow()',sandbox),startRecording:()=>vm.runInContext('startRecordingAfterPrechecks()',sandbox),registeredCommands:callbacks.map(callback=>JSON.parse(callback.slice(0,callback.indexOf(':')))),run:(name,...args)=>sandbox.callbacks[name](...args)};
+    return {state,Uri,offerCleanup:()=>vm.runInContext('offerLegacyReviewCleanup()',sandbox),startFlow:()=>vm.runInContext('startRecordingFlow()',sandbox),stopFlow:()=>vm.runInContext('stopRecordingFlow()',sandbox),startRecording:()=>vm.runInContext('startRecordingAfterPrechecks()',sandbox),registeredCommands:callbacks.map(callback=>JSON.parse(callback.slice(0,callback.indexOf(':')))),run:(name,...args)=>sandbox.callbacks[name](...args)};
 }
+
+await test('legacy cleanup uses the same opted-in preview from the notification and command palette',async()=>{
+    const command='diffTracker.cleanupLegacyReviewData';
+    const cleanupPreview={token:'verified',files:[{name:'session-state.json',bytes:77}],retained:[]};
+    const h=commandHarness({offerCleanup:true,cleanupPreview});
+    await h.offerCleanup();
+    assert.equal(h.state.prompts.length,0);
+    h.state.noticeAnswer='View Cleanup Preview';
+    await h.offerCleanup();
+    assert.equal(h.state.executed.at(-1)[0],command);
+    assert.equal(h.state.prompts.length,1);
+    const {args}=h.state.prompts[0];
+    assert.equal(args[0].modal,true);
+    assert.match(args[0].detail,/session-state\.json/);
+    assert.match(args[0].detail,/77 bytes/);
+    assert.match(args[0].detail,/rollback copies/);
+    assert.equal(args[1],'Keep All Copies');
+    assert.equal(h.state.cleanupCalls,undefined);
+    h.state.cleanupAnswer='Keep All Copies';
+    assert.equal(await h.run(command),false);
+    assert.equal(h.state.cleanupCalls,undefined);
+    h.state.cleanupAnswer='Delete Listed Copies';
+    h.state.stalePreview=true;
+    assert.equal(await h.run(command),false);
+    assert.match(h.state.warnings.at(-1),/preview again/);
+    h.state.stalePreview=false;
+    h.state.cleanupResult={removed:[],retained:['session-state.json']};
+    await h.run(command);
+    assert.match(h.state.warnings.at(-1),/session-state\.json/);
+    assert.deepEqual(h.state.cleanupCalls.at(-1),{token:'verified',epoch:1});
+    assert.equal(h.state.discards,undefined);
+    assert.equal(h.state.resets,0);
+    assert.equal(h.state.legacyClears,0);
+});
 // Exercise the real constructor and generated inline script, including the
 // one-time default boundary. No settings initializer is copied into this test.
 for (const style of ['split', 'unified']) {
@@ -4294,6 +4346,36 @@ await test('Start recovery diagnostics are reachable before scope mismatch witho
         assert.equal(await h.startFlow(),false);assert.equal(h.state.recoveryRetries,1);
         assert.equal(h.state.discards??0,0);assert.equal(h.state.starts,0);assert.equal(h.state.recording,false);
         assert.equal(h.state.recoveryBlocked,false);
+    }
+});
+await test('Saved recovery never repairs a marker without current, explicit consent',async()=>{
+    const command='diffTracker.retrySavedSessionRecovery';
+    const repairPreview={name:'session-state.unsaved',epoch:1,token:'same-pair'};
+    for (const repairAnswer of [undefined,'Leave Unchanged','Repair Missing Marker']) {
+        const h=commandHarness({recoveryBlocked:true,repairPreview,repairAnswer,retrySucceeds:true});
+        const result=await h.run(command);
+        const {args}=h.state.prompts[0];
+        assert.equal(args[0].modal,true);
+        assert.match(args[0].detail,/session-state\.unsaved/);
+        assert.equal(args[1],'Leave Unchanged');
+        assert.equal(h.state.discards??0,0);
+        assert.equal(h.state.resets,0);
+        if (repairAnswer==='Repair Missing Marker') {
+            assert.equal(result.status,'restored');
+            assert.equal(h.state.repair.token,repairPreview.token);
+            assert.equal(h.state.repair.current(),true);
+            h.state.requestVersion='changed';
+            assert.equal(h.state.repair.current(),false);
+        } else {
+            assert.equal(result.status,'blocked');
+            assert.equal(h.state.recoveryRetries??0,0);
+        }
+    }
+    for (const change of [{sessionEpoch:2},{requestVersion:'new'},{scopeActionPending:true}]) {
+        const h=commandHarness({recoveryBlocked:true,repairPreview,repairAnswer:'Repair Missing Marker'});
+        h.state.onRepairConfirmation=()=>Object.assign(h.state,change);
+        assert.equal((await h.run(command)).status,'conflict');
+        assert.equal(h.state.recoveryRetries??0,0);
     }
 });
 await test('Saved recovery discard is separate, explicit and bound to current settings',async()=>{

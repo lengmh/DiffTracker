@@ -93,7 +93,8 @@ candidate on current Stable using the same workspace profile.
    to on. This profile explicitly turns it off to capture text and opaque
    baselines, externally edit both, and verify rendered pending reviews and
    the public text review/provider. The upgrade profile leaves the filter
-   unconfigured and checks that the candidate uses the default.
+   unconfigured and checks that the candidate uses the default. Both isolated
+   user profiles opt into `diffTracker.useSQLiteStorage`.
 2. Candidate recording recovery: restore pending text/opaque state, reconcile an
    offline text edit, observe a new external edit through production watchers,
    then stop through the public command and wait for persistence.
@@ -107,11 +108,16 @@ candidate on current Stable using the same workspace profile.
 
 The Changes tree is observed read-only through the disposable renderer's loopback
 CDP endpoint. Node filesystem edits do not open the physical document or invoke
-Recheck. Public Native Review snapshots verify before/current content. Session
-JSON is read, never seeded or edited. Only candidate first install explicitly uses
+Recheck. Public Native Review snapshots verify before/current content. The
+driver checks both databases on disposable copies that include the WAL.
+It compares the confirmed heads, validates body checksums and rechecks the
+activation record. The released session and its retained original must be
+byte-identical. Only candidate first install explicitly uses
 public Start to initialize its fresh baseline. Reload and upgrade do not use Start
 to manufacture recovery. No Clear, Rebuild, Revert or migration
-command manufactures a recovery result. Primary/unsaved/archive checks and exact
+command manufactures a recovery result. The old `session-state.unsaved` name
+holds a downgrade guard after migration. An incomplete SQLite write has its
+own marker. Independent storage checks and exact
 fixture bytes guard against destructive fallback.
 
 Reports include installed path, version, entrypoint hash, production activation,

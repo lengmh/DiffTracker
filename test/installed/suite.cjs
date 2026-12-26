@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { promisify } = require('node:util');
 const vscode = require('vscode');
+const { readInstalledReview } = require('./driver/extension.cjs');
 
 const ID = 'lengmh.code-diff-tracker';
 const DRIVER = 'difftracker-internal-tests.difftracker-installed-rc-driver';
@@ -62,7 +63,11 @@ async function scenario(phase, report) {
     // VS Code allocates each extension a sibling under this workspace's real
     // storage root. No product context or custom storage directory is injected.
     const storage = path.join(path.dirname(driver.storageUri.fsPath), ID);
-    report.statePath = path.join(storage, 'session-state.json');
+    report.statePath = candidate ? path.join(storage, 'review-sessions-v1', 'current.json')
+        : path.join(storage, 'session-state.json');
+    const state = () => candidate ? readInstalledReview(report.statePath) : JSON.parse(fs.readFileSync(report.statePath, 'utf8'));
+    const incomplete = () => fs.existsSync(candidate ? path.join(storage, 'review-sessions-v1', 'incomplete')
+        : path.join(storage, 'session-state.unsaved'));
     assert.ok(storage.startsWith(path.join(process.env.DT_INSTALLED_ROOT, 'user-data', 'User', 'workspaceStorage') + path.sep));
     const extension = vscode.extensions.getExtension(ID);
     assert.ok(extension, 'the CLI-installed product must be discoverable');
@@ -92,8 +97,8 @@ async function scenario(phase, report) {
     }
     if (phase === 'candidate-first-install') {
         assert.equal(vscode.workspace.getConfiguration('diffTracker').get('autoStartRecording'), false);
-        if (fs.existsSync(report.statePath)) {
-            const idle = JSON.parse(fs.readFileSync(report.statePath, 'utf8'));
+        const idle = state();
+        if (idle) {
             assert.equal(idle.isRecording, false, 'fresh installed session stays stopped by default');
             assert.equal(idle.fileSnapshots.length, 0, 'activation does not build a fresh baseline');
         }
@@ -113,17 +118,16 @@ async function scenario(phase, report) {
         }
         throw new Error(`Timed out: ${description}${lastError ? `; ${lastError.message}` : ''}`);
     };
-    const state = () => JSON.parse(fs.readFileSync(report.statePath, 'utf8'));
-    const baseline = name => new Map(state().fileSnapshots).get(file(name));
     const checkBaselines = () => {
         const persisted = state();
+        const baseline = name => new Map(persisted.fileSnapshots).get(file(name));
         for (const [name, expected] of Object.entries(BASE)) {
             if (legacy && name === 'legacy-excluded.txt') {
                 assert.equal(new Map(persisted.fileSnapshots).has(file(name)), false);
                 assert.equal(persisted.baselineExistingFiles.includes(file(name)), false);
             } else { assert.equal(baseline(name), expected, `accepted text must survive: ${name}`); }
         }
-        assert.equal(fs.existsSync(path.join(storage, 'session-state.unsaved')), false);
+        assert.equal(incomplete(), false);
         assert.equal(fs.existsSync(path.join(storage, 'session-state.archive.json')), false,
             'recovery must not silently archive/discard and rebuild a review');
         if (!legacy) {
@@ -135,9 +139,12 @@ async function scenario(phase, report) {
                 'opaque content must not be stored as a text before-image');
         }
     };
-    await until('durable ready baseline at actual context.storageUri', () => state().baselineState === 'ready' &&
-        Object.keys(BASE).every(name => legacy && name === 'legacy-excluded.txt' || baseline(name) === BASE[name]) &&
-        !fs.existsSync(path.join(storage, 'session-state.unsaved')));
+    await until('durable ready baseline at actual context.storageUri', () => {
+        const saved = state();
+        return saved?.baselineState === 'ready' && Object.keys(BASE).every(name =>
+            legacy && name === 'legacy-excluded.txt' || new Map(saved.fileSnapshots).get(file(name)) === BASE[name]) &&
+            !incomplete();
+    });
     const committedBaselines = () => until('committed persistence with retained baselines', () => {
         // Primary publication precedes last-good copy and intent-marker removal.
         // A visible ready primary alone is not yet the durable commit barrier.
@@ -228,8 +235,7 @@ async function scenario(phase, report) {
         }
         if (phase === 'candidate-recording-reload') {
             await vscode.commands.executeCommand('diffTracker.stopRecording');
-            await until('public Stop command durably saved stopped session', () => state().isRecording === false &&
-                !fs.existsSync(path.join(storage, 'session-state.unsaved')));
+            await until('public Stop command durably saved stopped session', () => state().isRecording === false && !incomplete());
             await treeHas([...names, 'watched.txt'], true, false);
         }
     }

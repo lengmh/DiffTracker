@@ -265,6 +265,8 @@ export function registerStateSchemaCompatibility(harness) {
             assert.ok(parsed);
             assert.equal(parsed.version, version === 5 ? 5 : 4);
             assert.equal(parsed.migratedFromV1, version === 1);
+            const spoofed = tracker.parsePersistedState({ ...state, migratedFromV1: version !== 1 });
+            assert.equal(spoofed?.migratedFromV1, version === 1, 'only the source format can confer V1 provenance');
             assert.equal(parsed.scanCoverage, version === 1 ? undefined : state.scanCoverage);
             assert.deepEqual(parsed.fileSnapshots, state.fileSnapshots);
             assert.deepEqual(parsed.baselineExistingFiles, [existing]);
@@ -435,6 +437,24 @@ export function registerStateSchemaCompatibility(harness) {
             assert.deepEqual(saved.legacyWatchExcludeByRoot, [[Uri.file(root).toString(), []]]);
             assert.equal(saved.fileSnapshots.some(([p]) => p === target), false);
         }
+    });
+
+    test('SCHEMA-V5 rejects invalid UTF-8 inside an otherwise valid JSON string and uses the last-good copy', async () => {
+        const { state, text } = stoppedFixture();
+        const storage = file('invalid-encoding');
+        fs.mkdirSync(storage);
+        const valid = Buffer.from(JSON.stringify(state));
+        const damaged = Buffer.from(valid);
+        const position = damaged.indexOf('pending at Stop');
+        assert.notEqual(position, -1);
+        damaged[position] = 0xff;
+        fs.writeFileSync(path.join(storage, 'session-state.json'), damaged);
+        fs.writeFileSync(path.join(storage, 'session-state.last-good.json'), valid);
+        const tracker = new DiffTracker(Uri.file(storage));
+        setTracker(tracker);
+        assert.equal(await tracker.restorePersistedState(), 'recovered', tracker.getPersistenceIssue());
+        assert.equal(pending(text)?.currentContent, 'pending at Stop\n');
+        assert.equal(tracker.getIsRecording(), false);
     });
 
     for (const layout of ['primary', 'both', 'recover-backup']) {
