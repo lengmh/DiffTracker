@@ -22,19 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  preflight:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    outputs:
-      sha256: ${{ steps.identity.outputs.sha256 }}
-      source_commit: ${{ steps.identity.outputs.source_commit }}
-      run_id: ${{ steps.identity.outputs.run_id }}
-      run_attempt: ${{ steps.identity.outputs.run_attempt }}
-    env:
-      VERSION: ${{ inputs.version }}
-      VSIX: code-diff-tracker-${{ inputs.version }}.vsix
-      CHECKSUM: code-diff-tracker-${{ inputs.version }}.vsix.sha256
-
     steps:
       - name: Require main branch
         shell: bash
@@ -44,12 +33,6 @@ jobs:
             echo "Release must be dispatched from the main branch; got $GITHUB_REF"
             exit 1
           fi
-
-      - name: Checkout main
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
 
       - name: Require successful Verification for this commit
         env:
@@ -72,6 +55,33 @@ jobs:
             echo "Wait for Verification to finish successfully, then run Release again."
             exit 1
           fi
+
+  native:
+    needs: preflight
+    uses: ./.github/workflows/verification.yml
+    with:
+      native_only: true
+
+  build:
+    needs: native
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      sha256: ${{ steps.identity.outputs.sha256 }}
+      source_commit: ${{ steps.identity.outputs.source_commit }}
+      run_id: ${{ steps.identity.outputs.run_id }}
+      run_attempt: ${{ steps.identity.outputs.run_attempt }}
+    env:
+      VERSION: ${{ inputs.version }}
+      VSIX: code-diff-tracker-${{ inputs.version }}.vsix
+      CHECKSUM: code-diff-tracker-${{ inputs.version }}.vsix.sha256
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -151,6 +161,23 @@ jobs:
       - name: Verify artifact and installed harness guards
         run: node --test test/installed/harness.test.mjs test/installed/final-artifact.test.mjs
 
+      - name: Download this attempt's native builds separately
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sqlite-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-*-x64
+          path: ${{ runner.temp }}/sqlite-builds
+
+      - name: Collect both tested SQLite modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for platform in linux win32; do
+            dir="$RUNNER_TEMP/sqlite-builds/sqlite-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$platform-x64"
+            cp "$dir/sqlite-$platform-x64.node"{,.build} out/
+          done
+          node native/build.mjs --check-package
+
       - name: Build VSIX
         shell: bash
         run: |
@@ -165,10 +192,13 @@ jobs:
           set -euo pipefail
           sha256sum "$VSIX" > "$CHECKSUM"
           cat "$CHECKSUM"
-          echo "sha256=$(sha256sum "$VSIX" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-          echo "source_commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          echo "run_id=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
-          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          sha256="$(sha256sum "$VSIX" | cut -d ' ' -f 1)"
+          {
+            echo "sha256=$sha256"
+            echo "source_commit=$GITHUB_SHA"
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Validate the exact final VSIX through all five installed phases
         env:

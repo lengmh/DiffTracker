@@ -191,14 +191,54 @@ function verifyCheckout(expected, root) {
     return manifest;
 }
 
-function runtimeFiles(root, directory, javascriptOnly = false) {
+const SQLITE_MODULES = ['sqlite-linux-x64.node', 'sqlite-win32-x64.node'];
+
+function verifySqliteModules(archive, manifest) {
+    // Pre-SQLite manifests have no native runtime. For the current extension the
+    // checked-out manifest requires both modules, even on a clean publish runner.
+    const bundled = Object.hasOwn(manifest.contributes?.configuration?.properties ?? {}, 'diffTracker.useSQLiteStorage') ||
+        archive.has('extension/out/sqliteDatabase.js');
+    const entries = [...archive.keys()];
+    const modules = entries.filter(name => /\.node(?:\.build)?[. ]*(?:\/|$)/i.test(name)).sort();
+    assert.deepEqual(modules, bundled ? SQLITE_MODULES.map(name => `extension/out/${name}`) : [],
+        'VSIX must contain exactly the expected SQLite modules and no build stamps');
+    for (const name of entries) {
+        assert.doesNotMatch(name, /\.(?:sqlite3?|db3?)$|-(?:wal|shm|journal)$/i, 'SQLite databases and journals must not ship');
+        assert.doesNotMatch(name, /^extension\/native\/|\/sqlite-amalgamation-|\/sqlite\.zip$|\.(?:obj|o|exp|lib|dll|so(?:\.[0-9]+)*|c|h)$/i,
+            'native build inputs and intermediate files must not ship');
+        // Local out/ can contain compiler and test artifacts. Never silently
+        // filter those out of the shipped set when comparing runtime files.
+        if (bundled && /^extension\/out\//i.test(name) && !name.endsWith('/')) {
+            assert.ok(isRuntimeFile(name, true), `unexpected compiled output in VSIX: ${name}`);
+        }
+    }
+    if (!bundled) { return; }
+
+    // Inspect the target headers without loading either binary on the verifier.
+    const linux = archive.get('extension/out/sqlite-linux-x64.node');
+    assert.ok(linux.length >= 64 && linux.readUInt32BE(0) === 0x7f454c46 && linux[4] === 2 && linux[5] === 1 &&
+        linux.readUInt16LE(16) === 3 && linux.readUInt16LE(18) === 62, 'Linux SQLite must be an x64 ELF shared object');
+    const windows = archive.get('extension/out/sqlite-win32-x64.node');
+    const pe = windows.length >= 64 ? windows.readUInt32LE(0x3c) : 0;
+    assert.ok(pe >= 64 && pe + 26 <= windows.length && windows.readUInt16LE(0) === 0x5a4d &&
+        windows.readUInt32LE(pe) === 0x4550 && windows.readUInt16LE(pe + 4) === 0x8664 &&
+        (windows.readUInt16LE(pe + 22) & 0x2000) && windows.readUInt16LE(pe + 24) === 0x20b,
+        'Windows SQLite must be an x64 PE DLL');
+    return Object.fromEntries(SQLITE_MODULES.map(name => [name, hash(archive.get(`extension/out/${name}`))]));
+}
+
+function isRuntimeFile(name, compiledOnly) {
+    return !name.endsWith('.map') && (!compiledOnly || name.endsWith('.js') || name.endsWith('.node'));
+}
+
+function runtimeFiles(root, directory, compiledOnly) {
     const files = new Map();
     const visit = relative => {
         for (const item of readdirSync(path.join(root, relative), { withFileTypes: true })) {
             const name = `${relative}/${item.name}`;
             assert.ok(!item.isSymbolicLink(), `runtime symlinks are not allowed: ${name}`);
             if (item.isDirectory()) { visit(name); }
-            else if (!name.endsWith('.map') && (!javascriptOnly || name.endsWith('.js'))) {
+            else if (isRuntimeFile(name, compiledOnly)) {
                 assert.ok(item.isFile(), `runtime entry must be a regular file: ${name}`);
                 files.set(`extension/${name}`, readFileSync(path.join(root, name)));
             }
@@ -208,7 +248,7 @@ function runtimeFiles(root, directory, javascriptOnly = false) {
     return files;
 }
 
-export function verifyFinalArtifact(input, { root = ROOT, bindSource = true } = {}) {
+export function verifyFinalArtifact(input, { root = ROOT, bindSource = true, bindRuntime = bindSource } = {}) {
     const expected = parseFinalArtifactArgs(['file', 'version', 'sha256', 'sourceCommit', 'runId', 'runAttempt'].map(key => input[key]));
     assert.ok(!/DO-NOT-PUBLISH/i.test(expected.file), 'internal DO-NOT-PUBLISH paths are not final artifacts');
     const bytes = readFileSync(expected.file);
@@ -230,9 +270,12 @@ export function verifyFinalArtifact(input, { root = ROOT, bindSource = true } = 
     if (bindSource) {
         const source = verifyCheckout(expected, root);
         assert.deepEqual(packageJson, source, 'packaged package.json must match source semantically');
+    }
+    const nativeHashes = verifySqliteModules(archive, packageJson);
+    if (bindRuntime) {
         const runtimeDirectories = [['out', true], ['webview', false], ['resources', false]];
-        if (source.l10n) {
-            assert.equal(source.l10n, './l10n', 'localization resources must use the bundled directory');
+        if (packageJson.l10n) {
+            assert.equal(packageJson.l10n, './l10n', 'localization resources must use the bundled directory');
             runtimeDirectories.push(['l10n', false]);
             const nlsFiles = readdirSync(root).filter(name => /^package\.nls(?:\.[a-z-]+)?\.json$/i.test(name)).sort();
             assert.ok(nlsFiles.includes('package.nls.json') && nlsFiles.includes('package.nls.zh-cn.json'),
@@ -245,19 +288,19 @@ export function verifyFinalArtifact(input, { root = ROOT, bindSource = true } = 
                     'packaged manifest localization differs: ' + name);
             }
         }
-        for (const [directory, javascriptOnly] of runtimeDirectories) {
-            const files = runtimeFiles(root, directory, javascriptOnly);
+        for (const [directory, compiledOnly] of runtimeDirectories) {
+            const files = runtimeFiles(root, directory, compiledOnly);
             const shipped = entries.filter(name => name.startsWith(`extension/${directory}/`) && !name.endsWith('/') &&
-                !name.endsWith('.map') && (!javascriptOnly || name.endsWith('.js'))).sort();
+                isRuntimeFile(name, compiledOnly)).sort();
             assert.deepEqual(shipped, [...files.keys()].sort(), `complete ${directory} file set must match source`);
             for (const [name, contents] of files) {
-                assert.deepEqual(archive.get(name), contents, `packaged runtime bytes differ: ${name}`);
+                assert.ok(archive.get(name).equals(contents), `packaged runtime bytes differ: ${name}`);
             }
         }
     }
     return { fileName: path.basename(expected.file), version: expected.version, sha256: expected.sha256,
         size: bytes.length, sourceCommit: expected.sourceCommit, runId: expected.runId,
-        runAttempt: expected.runAttempt, entryHash };
+        runAttempt: expected.runAttempt, entryHash, ...(nativeHashes && { nativeHashes }) };
 }
 export function verifyFinalEvidence(summary, expected) {
     assert.ok(expected && typeof expected === 'object', 'independent artifact identity is required');
@@ -267,6 +310,10 @@ export function verifyFinalEvidence(summary, expected) {
     assert.ok(!/DO-NOT-PUBLISH/i.test(expected.fileName), 'internal artifacts cannot authorize publishing');
     assert.ok(Number.isSafeInteger(expected.size) && expected.size > 0, 'artifact size must be a positive integer');
     assert.match(expected.entryHash, SHA256, 'artifact entryHash must be a SHA256');
+    if (expected.nativeHashes) {
+        assert.deepEqual(Object.keys(expected.nativeHashes).sort(), SQLITE_MODULES, 'both SQLite identities are required');
+        for (const digest of Object.values(expected.nativeHashes)) { assert.match(digest, SHA256); }
+    }
     assert.equal(summary?.mode, 'final-release-vsix', 'only final-release-vsix evidence can authorize publishing');
     assert.equal(summary.status, 'passed', 'installed verification must pass');
     assert.deepEqual(summary.artifact, expected, 'evidence must match the independently verified artifact identity');
@@ -297,8 +344,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const expected = parseFinalArtifactArgs(process.argv.slice(3));
     // Publish jobs have a fresh checkout, not the candidate job's node_modules
     // or compiled output. Validate its immutable source identity independently.
-    verifyCheckout(expected, ROOT);
-    const artifact = verifyFinalArtifact(expected, { bindSource: false });
+    const artifact = verifyFinalArtifact(expected, { bindRuntime: false });
     const summary = JSON.parse(readFileSync(path.resolve(process.argv[2]), 'utf8'));
     verifyFinalEvidence(summary, artifact);
     console.log(`PASS final artifact: ${artifact.fileName} sha256:${artifact.sha256}`);

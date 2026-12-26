@@ -6,6 +6,12 @@ on:
       - main
       - fix/difftracker-060-review-safety
   pull_request:
+  workflow_call:
+    inputs:
+      native_only:
+        description: Build and test the two SQLite modules for the calling Release run
+        required: true
+        type: boolean
 
 permissions:
   contents: read
@@ -16,21 +22,102 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: windows-latest
+            platform: win32
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run lint
-      - run: npm test
-      - run: npm run test:performance
+      - name: Verify the pinned SQLite 3.55.0 amalgamation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p out
+          curl --proto '=https' --retry 3 -fsSL https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip -o out/sqlite.zip
+          node <<'NODE'
+          const bytes = require('node:fs').readFileSync('out/sqlite.zip');
+          const hash = require('node:crypto').createHash('sha3-256').update(bytes).digest('hex');
+          require('node:assert/strict').equal(hash, 'd1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214');
+          NODE
+          unzip -q out/sqlite.zip '*/sqlite3.c' '*/sqlite3.h' -d out
+      - name: Build and self-test Windows x64 SQLite
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'MSVC x64 tools not found' }
+          & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          node native/build.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'SQLite build or self-test failed' }
+          $imports = dumpbin.exe /nologo /dependents out/sqlite-win32-x64.node
+          if ($LASTEXITCODE -ne 0 -or $imports -match 'sqlite.*\.dll') { throw 'Unexpected SQLite linkage' }
+          $imports
+      - name: Build and self-test Linux x64 SQLite with a compatible sysroot
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Extract the pinned Ubuntu focal link inputs only; never install or ship them.
+          export SQLITE_LINUX_SYSROOT="$RUNNER_TEMP/sqlite-sysroot"
+          mkdir "$SQLITE_LINUX_SYSROOT"
+          extract() {
+            local deb="$RUNNER_TEMP/${1##*/}"
+            curl --proto '=https' --retry 3 -fsSL "https://archive.ubuntu.com/ubuntu/pool/main/$1" -o "$deb"
+            echo "$2  $deb" | sha256sum -c -
+            dpkg-deb -x "$deb" "$SQLITE_LINUX_SYSROOT"
+          }
+          extract g/glibc/libc6_2.31-0ubuntu9_amd64.deb 847a68e5f1ec2cd4e6fc191c5eaf0547445dd5c473c7617c068ba4441f63b292
+          extract g/glibc/libc6-dev_2.31-0ubuntu9_amd64.deb adb78f38fb00c76af4384be7a4c5f41da242e05bea6b0483e03b7e0c86738477
+          extract l/linux/linux-libc-dev_5.4.0-26.30_amd64.deb a7d59420134a8307eb11ef79b68e2b35cadc794a60f82c87f4583e37c763fd01
+          # Absolute links inside the packages would resolve against the runner's libc.
+          ln -sfn ../../../lib/x86_64-linux-gnu/libpthread.so.0 "$SQLITE_LINUX_SYSROOT/usr/lib/x86_64-linux-gnu/libpthread.so"
+          ln -sfn ../lib/x86_64-linux-gnu/ld-2.31.so "$SQLITE_LINUX_SYSROOT/lib64/ld-linux-x86-64.so.2"
+          node native/build.mjs
+          readelf -d out/sqlite-linux-x64.node | tee out/dependencies.txt
+          nm -D out/sqlite-linux-x64.node > out/symbols.txt
+          if grep -Ei 'NEEDED.*sqlite|[[:space:]]sqlite3_' out/dependencies.txt out/symbols.txt; then
+            echo 'Unexpected SQLite linkage or exported SQLite symbols'
+            exit 1
+          fi
+      - if: ${{ !inputs.native_only }}
+        run: npm run lint
+      - if: ${{ !inputs.native_only }}
+        run: npm test
+      - if: ${{ !inputs.native_only }}
+        run: npm run test:performance
+      - name: Exercise WAL on the freshly built Release module
+        if: inputs.native_only
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run compile
+          DT_TEST_FILTER=SESSION-WAL node test/tracker-safety.mjs | tee out/wal-tests.txt
+          grep -q '^PASS SESSION-WAL ' out/wal-tests.txt
+      - name: Keep only this platform's tested module and build stamp
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlite-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}-x64
+          path: |
+            out/sqlite-${{ matrix.platform }}-x64.node
+            out/sqlite-${{ matrix.platform }}-x64.node.build
+          if-no-files-found: error
+          retention-days: 1
 
   extension-host:
     name: VS Code Stable Host (${{ matrix.os }})
+    if: ${{ !inputs.native_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -57,6 +144,7 @@ jobs:
 
   minimum-extension-host:
     name: VS Code 1.80 Host (Ubuntu)
+    if: ${{ !inputs.native_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -86,8 +174,12 @@ jobs:
 
   installed-extension-host:
     name: Installed RC VSIX (Ubuntu Stable)
+    if: ${{ !inputs.native_only }}
+    needs: quality
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      sha256: ${{ steps.candidate.outputs.sha256 }}
     steps:
       - name: Initialize isolated RC artifact directory
         shell: bash
@@ -102,7 +194,23 @@ jobs:
       - run: npm ci
       - name: Verify installed harness and final artifact guards
         run: node --test test/installed/harness.test.mjs test/installed/final-artifact.test.mjs
+      - name: Download this attempt's native builds separately
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sqlite-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-*-x64
+          path: ${{ runner.temp }}/sqlite-builds
+      - name: Collect both tested SQLite modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for platform in linux win32; do
+            dir="$RUNNER_TEMP/sqlite-builds/sqlite-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$platform-x64"
+            cp "$dir/sqlite-$platform-x64.node"{,.build} out/
+          done
+          node native/build.mjs --check-package
       - name: Build and identify the final-format candidate VSIX
+        id: candidate
         shell: bash
         run: |
           set -euo pipefail
@@ -110,9 +218,13 @@ jobs:
           VERSION="$(node -p "require('./package.json').version")"
           FINAL_VSIX="$RC_ARTIFACTS/code-diff-tracker-$VERSION.vsix"
           npm run package -- --out "$FINAL_VSIX"
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "FINAL_VSIX=$FINAL_VSIX" >> "$GITHUB_ENV"
-          echo "FINAL_VSIX_SHA256=$(sha256sum "$FINAL_VSIX" | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
+          sha256="$(sha256sum "$FINAL_VSIX" | cut -d ' ' -f 1)"
+          {
+            echo "VERSION=$VERSION"
+            echo "FINAL_VSIX=$FINAL_VSIX"
+            echo "FINAL_VSIX_SHA256=$sha256"
+          } >> "$GITHUB_ENV"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
       - name: Verify the exact candidate and pinned official 0.7.2
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -124,16 +236,20 @@ jobs:
       - name: Real native English and Simplified Chinese installed localization
         run: xvfb-run -a node test/installed/localization.mjs "$FINAL_VSIX" "$VERSION" "$FINAL_VSIX_SHA256" "$RC_ARTIFACTS"
       - name: Keep PR acceptance evidence (DO NOT PUBLISH)
-        if: always()
+        if: ${{ always() && env.RC_ARTIFACTS != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: DO-NOT-PUBLISH-installed-rc-evidence
-          path: ${{ env.RC_ARTIFACTS }}
+          name: DO-NOT-PUBLISH-installed-rc-evidence-${{ github.run_attempt }}
+          path: |
+            ${{ env.RC_ARTIFACTS }}/code-diff-tracker-${{ env.VERSION }}.vsix
+            ${{ env.RC_ARTIFACTS }}/installed-summary.json
+            ${{ env.RC_ARTIFACTS }}/native-localization-*.json
           if-no-files-found: warn
           retention-days: 7
 
   downgrade-compatibility:
     name: Released 0.7.2 rejects Session V4
+    if: ${{ !inputs.native_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -156,17 +272,35 @@ jobs:
 
   package:
     name: VSIX package
+    if: ${{ !inputs.native_only }}
     needs: [quality, extension-host, minimum-extension-host, downgrade-compatibility, installed-extension-host]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
-      - run: npm run package -- --out code-diff-tracker.vsix
+      - uses: actions/download-artifact@v4
+        with:
+          name: DO-NOT-PUBLISH-installed-rc-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/validated-rc
+      - name: Recheck and copy the installed VSIX without rebuilding
+        shell: bash
+        env:
+          SHA256: ${{ needs.installed-extension-host.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          rc="$RUNNER_TEMP/validated-rc"
+          version="$(node -p "require('./package.json').version")"
+          vsix="$rc/code-diff-tracker-$version.vsix"
+          node test/installed/final-artifact.mjs "$rc/installed-summary.json" "$vsix" "$version" "$SHA256" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          cp "$vsix" code-diff-tracker.vsix
+          echo "$SHA256  code-diff-tracker.vsix" | sha256sum -c -
       - uses: actions/upload-artifact@v4
         with:
           name: code-diff-tracker-vsix
