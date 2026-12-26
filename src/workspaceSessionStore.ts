@@ -1,0 +1,287 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { Worker } from 'node:worker_threads';
+import { JsonSessionStore, type SessionStoreContext, type WriteOptions } from './jsonSessionStore';
+import type { SessionHeader } from './sessionChanges';
+import { fencePrefix, hasSwitchTrace, names, storeDirectory } from './sessionFiles';
+import type { CleanupPreview, CleanupResult, LegacyImport, RepairPreview } from './sessionMigration';
+import { SessionProjection, type SessionRows } from './sessionProjection';
+import type { StorageRequest } from './sessionWorker';
+import type { PersistedTrackerState } from './sessionState';
+import { materialize, type SavedSession } from './sqliteSession';
+
+interface PendingRequest {
+    resolve(value: unknown): void;
+    reject(error: Error): void;
+    authorize?: () => boolean;
+    error?: Error;
+}
+
+class StorageWorker {
+    private readonly worker: Worker;
+    private readonly requests = new Map<number, PendingRequest>();
+    private sequence = 0;
+    private failure?: Error;
+
+    public constructor(root: string, context: SessionStoreContext) {
+        this.worker = new Worker(path.join(__dirname, 'sessionWorker.js'), {
+            workerData: { root, limits: context.limits() }, execArgv: []
+        });
+        this.worker.on('message', ({ id, ready, value, error }: {
+            id: number; ready?: Int32Array; value?: unknown; error?: string
+        }) => {
+            const pending = this.requests.get(id);
+            if (ready) {
+                // This is the sole authorization point. The worker already
+                // staged both copies and will only commit on a positive signal.
+                let approved = false;
+                try { approved = pending?.authorize?.() === true; }
+                catch (cause) {
+                    if (pending) { pending.error = cause instanceof Error ? cause : new Error('Review check failed'); }
+                }
+                Atomics.compareExchange(ready, 0, 0, approved ? 1 : -1);
+                Atomics.notify(ready, 0);
+                return;
+            }
+            if (!pending) { return; }
+            this.requests.delete(id);
+            if (error || pending.error) { pending.reject(pending.error ?? new Error(error)); }
+            else { pending.resolve(value); }
+        });
+        const fail = (error: Error) => {
+            this.failure = error;
+            for (const request of this.requests.values()) { request.reject(error); }
+            this.requests.clear();
+        };
+        this.worker.on('error', fail);
+        this.worker.on('exit', () => fail(new Error('Review storage worker exited')));
+    }
+
+    public request<T>(request: StorageRequest, authorize?: () => boolean): Promise<T> {
+        if (this.failure) { return Promise.reject(this.failure); }
+        const id = ++this.sequence;
+        return new Promise<T>((resolve, reject) => {
+            this.requests.set(id, { resolve: value => resolve(value as T), reject, authorize });
+            try { this.worker.postMessage({ request, id }); }
+            catch (error) { this.requests.delete(id); reject(error); }
+        });
+    }
+
+    public async close(): Promise<void> {
+        if (!this.failure) { await this.request({ type: 'close' }); }
+    }
+}
+
+/** JSON remains the legacy recovery adapter. After migration, none of its
+ * intent, backup, failure or delete methods may touch the old entry points. */
+export class WorkspaceSessionStore extends JsonSessionStore {
+    private worker?: StorageWorker;
+    private projection?: SessionProjection;
+    private head?: string;
+    private unavailable = false;
+    private unsupported = false;
+    public get incremental(): boolean { return !!this.projection; }
+    public get blocked(): boolean { return this.unavailable; }
+    public get driverUnavailable(): boolean { return this.unsupported; }
+
+    public async initialize(migrate: boolean): Promise<void> {
+        const uri = this.context.storageUri();
+        if (uri?.scheme !== 'file') { return; }
+        await this.close();
+        this.unavailable = true;
+        this.unsupported = false;
+        const home = path.join(uri.fsPath, storeDirectory);
+        const directory = fs.lstatSync(home, { throwIfNoEntry: false });
+        if (directory && !directory.isDirectory()) { throw new Error('Invalid review storage directory'); }
+        const selected = directory && ['current.json', 'handoff.json', 'activated', 'activation.json'].some(
+            file => fs.lstatSync(path.join(home, file), { throwIfNoEntry: false })
+        );
+        if (!selected) {
+            const fence = path.join(uri.fsPath, names.failure);
+            const stat = fs.lstatSync(fence, { throwIfNoEntry: false });
+            if ((directory && hasSwitchTrace(home)) || (stat && (!stat.isFile() || stat.size > 64 * 1024 ||
+                fs.readFileSync(fence, 'utf8').startsWith(fencePrefix)))) {
+                throw new Error('Review storage or activation record is missing');
+            }
+            if (!migrate) { this.unavailable = false; return; }
+        }
+        const worker = this.worker = new StorageWorker(uri.fsPath, this.context);
+        const mode = await worker.request<'legacy' | 'import' | 'active' | 'unsupported'>({ type: 'open' });
+        if (selected && mode !== 'active') { throw new Error('Missing SQLite activation record'); }
+        if (mode === 'legacy' || mode === 'unsupported' || (mode === 'import' && !migrate)) {
+            // Existing interrupted operations must run through the old
+            // recovery rules before we can inventory a stable source.
+            this.unavailable = false;
+            this.unsupported = mode === 'unsupported';
+            return;
+        }
+        if (mode === 'import') {
+            const session = await super.load();
+            if (session.kind === 'blocked') {
+                this.unavailable = false;
+                return;
+            }
+            const archive = await super.readArchive();
+            if (archive.kind === 'invalid') { throw new Error('The saved review archive cannot be verified'); }
+            const input: LegacyImport = {
+                session: session.kind === 'absent' ? undefined : {
+                    state: session.state, digest: session.digest, recovered: session.kind === 'recovered'
+                },
+                archive: archive.kind === 'valid' ? { state: archive.state, digest: archive.digest } : undefined
+            };
+            await worker.request({ type: 'migrate', input });
+        }
+        this.projection = new SessionProjection();
+        this.unavailable = false;
+    }
+
+    public async close(): Promise<void> {
+        const worker = this.worker;
+        this.unavailable = true;
+        this.worker = undefined;
+        this.projection = undefined;
+        this.head = undefined;
+        await worker?.close();
+    }
+
+    public override async load(): ReturnType<JsonSessionStore['load']> {
+        if (this.unavailable) { throw new Error('Review storage is unavailable'); }
+        if (!this.incremental) { return super.load(); }
+        const result = await this.worker!.request<{
+            saved?: SavedSession; head: string; incomplete: boolean; recovered: boolean
+        }>({ type: 'load' });
+        const { saved, recovered, incomplete, head } = result;
+        this.head = head;
+        if (incomplete) { return { kind: 'blocked', reason: 'The previous session could not be saved completely; preserve it before rebuilding.' }; }
+        this.projection = new SessionProjection(saved?.edits, saved?.header);
+        if (!saved?.header) { return { kind: 'absent' }; }
+        const state = this.context.parse(materialize(saved));
+        if (!state || saved.bytes > this.context.limits().maxPersistedBytes) {
+            return { kind: 'blocked', reason: 'The saved review session does not satisfy recovery limits.' };
+        }
+        state.migratedFromV1 = saved.op.startsWith('import1:');
+        return { kind: recovered ? 'recovered' : 'primary', state, digest: saved.op };
+    }
+
+    public prepareDelta(
+        header: SessionHeader | undefined, rows: SessionRows | undefined, options: WriteOptions
+    ): () => Promise<boolean> {
+        const projection = this.projection!;
+        const limits = this.context.limits();
+        let capture;
+        try { capture = projection.capture(header, rows, limits, this.context.parse); }
+        catch (error) {
+            return () => this.failedCapture(options, error);
+        }
+        const changes = projection.changes;
+        return async () => {
+            if (projection !== this.projection || this.unavailable || !options.current()) {
+                changes.cancel(capture);
+                return false;
+            }
+            const write = changes.prepare(capture, limits);
+            if (write.exceedsLimit) {
+                changes.cancel(capture);
+                return this.failedCapture(options, new Error('Review session exceeds recovery limits'));
+            }
+            const parent = this.head;
+            if (!parent) { throw new Error('Review storage was not restored'); }
+            const delta = {
+                header: capture.header, bytes: write.logicalBytes,
+                snapshotCount: write.snapshotCount, edits: write.edits
+            };
+            try {
+                const response = await this.worker!.request<{ saved: boolean; head: string }>({
+                    type: 'save', delta, parent, retainFailure: options.retainFailureMarker
+                }, options.authorize ?? options.current);
+                if (!response.saved) { changes.cancel(capture); return false; }
+                this.head = response.head;
+                if (!changes.publish(write)) { throw new Error('Review acknowledgement no longer matches its parent'); }
+                options.published();
+                return true;
+            } catch (error) {
+                changes.invalidate();
+                this.unavailable = true;
+                options.failed('Review storage could not confirm the operation. Reload to reconcile both copies.', error);
+                return false;
+            }
+        };
+    }
+
+    private async failedCapture(options: WriteOptions, error: unknown): Promise<boolean> {
+        if (options.current()) {
+            try { await this.worker!.request({ type: 'markFailure' }); }
+            catch { this.unavailable = true; }
+            options.failed('Failed to persist Code Diff Tracker session: state does not satisfy recovery schema and limits.', error);
+        }
+        return false;
+    }
+
+    public override async discardRecoveryState(): Promise<void> {
+        if (this.unavailable) { throw new Error('Review ownership is unresolved'); }
+        if (!this.incremental) { return super.discardRecoveryState(); }
+        this.head = await this.worker!.request<string>({ type: 'discard' });
+        this.projection = new SessionProjection();
+    }
+    public override async readArchive(): ReturnType<JsonSessionStore['readArchive']> {
+        if (this.unavailable) { throw new Error('Review ownership is unresolved'); }
+        if (!this.incremental) { return super.readArchive(); }
+        const saved = await this.worker!.request<SavedSession | undefined>({ type: 'readArchive' });
+        if (!saved?.header) { return { kind: 'absent' }; }
+        const state = this.context.parse(materialize(saved));
+        return state && saved.bytes <= this.context.limits().maxPersistedBytes
+            ? { kind: 'valid', state, digest: saved.op }
+            : { kind: 'invalid', reason: 'Archive contents could not be verified' };
+    }
+    public async verifyCurrent(state: PersistedTrackerState): Promise<boolean> {
+        const { saved, head, incomplete } = await this.worker!.request<{
+            saved?: SavedSession; head: string; incomplete: boolean
+        }>({ type: 'load' });
+        const expected = this.context.parse(state);
+        return !!expected && !incomplete && this.head === head &&
+            isDeepStrictEqual(this.context.parse(materialize(saved)), expected);
+    }
+    public override async archiveCurrent(): Promise<void> {
+        if (!this.incremental) { return super.archiveCurrent(); }
+        this.head = await this.worker!.request<string>({ type: 'archive' });
+    }
+    public override async clearFailureMarker(): Promise<void> {
+        if (!this.incremental) { return super.clearFailureMarker(); }
+        await this.worker!.request({ type: 'clearFailure' });
+    }
+    public override async retainFailureMarker(message: string, current: () => boolean): Promise<boolean> {
+        if (this.unavailable) { return false; }
+        if (!this.incremental) { return super.retainFailureMarker(message, current); }
+        if (!current()) { return false; }
+        await this.worker!.request({ type: 'markFailure' });
+        return current();
+    }
+    public override async readIntent(kind: 'keep' | 'restore'): ReturnType<JsonSessionStore['readIntent']> {
+        return this.incremental ? { kind: 'absent' } : super.readIntent(kind);
+    }
+    public override cleanupResolvedKeepBackup(): void {
+        if (!this.incremental && !this.unavailable) { super.cleanupResolvedKeepBackup(); }
+    }
+    public async offerCleanup(): Promise<boolean> {
+        return this.incremental && !this.unavailable && this.worker!.request<boolean>({ type: 'offer' });
+    }
+    public async previewRepair(): Promise<RepairPreview | undefined> {
+        if (!this.unavailable || !this.worker) { return undefined; }
+        // A failed lease acquisition or a worker exit still permits an
+        // ordinary retry. Neither grants permission to reconstruct anything.
+        return this.worker.request<RepairPreview | undefined>({ type: 'previewRepair' }).catch(() => undefined);
+    }
+    public async repairControl(token: string, current: () => boolean): Promise<void> {
+        if (!this.unavailable || !this.worker) { throw new Error('Review storage is not blocked'); }
+        await this.worker.request({ type: 'repairControl', token }, current);
+    }
+    public async previewCleanup(): Promise<CleanupPreview | undefined> {
+        if (!this.incremental || this.unavailable) { return undefined; }
+        return this.worker!.request({ type: 'preview' });
+    }
+    public async cleanup(token: string, current: () => boolean): Promise<CleanupResult> {
+        if (!this.incremental || this.unavailable) { throw new Error('Review storage is unavailable'); }
+        return this.worker!.request({ type: 'cleanup', token }, current);
+    }
+}

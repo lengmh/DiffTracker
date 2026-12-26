@@ -3,6 +3,18 @@ import { notifyScopeProgress, ScopeProgressReporter } from './utils/scopeOperati
 import { localizeReason } from './l10n';
 import * as vscode from 'vscode';
 import { displayFileName } from './utils/displayPath';
+import { isFileNotFound, type SessionBackup, type WriteOptions } from './jsonSessionStore';
+import { WorkspaceSessionStore } from './workspaceSessionStore';
+import type { SessionHeader } from './sessionChanges';
+import type { SessionRows } from './sessionProjection';
+import type { CleanupPreview, CleanupResult, RepairPreview } from './sessionMigration';
+import {
+    CoverageGapEvidence, CoverageGapRecord, LargeFileObservation, LargeFileReminderState, OpaqueBaselineState,
+    PersistedCoverageGapRecord, PersistedFileState, PersistedRevertItem, PersistedRevertRecord,
+    PersistedTrackerState, ReviewDetails, StoppedReviewSnapshot, parseSessionState, sameLargeObservation,
+    isStableUnsupportedBaselineReason, DEFERRED_RECHECK_REASON, DIRECTORY_PUBLICATION_REASON,
+    IMPORTED_COVERAGE_RESTART_CODE, IMPORTED_COVERAGE_RESTART_REASON
+} from './sessionState';
 import { TextEditorPolicy } from './utils/textEditorPolicy';
 import { ignoredCacheDirectories, isInCacheDirectory } from './utils/cacheDirectories';
 import * as Diff from 'diff';
@@ -13,9 +25,9 @@ import { fileURLToPath } from 'url';
 import ignore, { Ignore } from 'ignore';
 import { canKeepAcrossGitBranches, compareGitContexts, GitContextSnapshot } from './gitContext';
 import { asciiCaseFold, detectLocalPathCaseSensitivity, PathIdentityWorkBudget, resolveRelativePathIdentity, sameExistingDirectoryEntry } from './utils/pathIdentity';
-import { cachedExclusionDirectoryCaseSensitivity, CanonicalMonitoringScope, configuredScopeExplicitlyExcludesPath, configuredScopeExplicitlyExcludesSubtree, createLegacyEffectiveScope, detectScopeExpansion, EffectiveMonitoringScope, evaluateConfiguredScope, isHardUnmonitorableRelativePath, parseEffectiveMonitoringScope, validateAndCanonicalizeScope, WorkspaceRootIdentity } from './monitoringScope';
+import { cachedExclusionDirectoryCaseSensitivity, CanonicalMonitoringScope, configuredScopeExplicitlyExcludesPath, configuredScopeExplicitlyExcludesSubtree, createLegacyEffectiveScope, detectScopeExpansion, EffectiveMonitoringScope, evaluateConfiguredScope, isHardUnmonitorableRelativePath, validateAndCanonicalizeScope, WorkspaceRootIdentity } from './monitoringScope';
 
-export type ReviewKind = 'text' | 'opaque' | 'unknown';
+export type { ReviewKind } from './sessionState';
 
 const UNNAMED_SUPPLEMENTAL_REASON = 'Supplemental watcher returned an unnamed event; observation coverage for the current subtree is unverified.';
 const UNNAMED_IMPORTED_REASON = 'Directory watcher returned an unnamed event; observation coverage for the current subtree is unverified.';
@@ -57,23 +69,9 @@ export interface ArchivedGitReviewRestoreResult {
     reason?: string;
 }
 
-export interface FileDiff {
-    largeFileReminder?: { pending: boolean; retainedReview: boolean; currentExists: boolean; currentSize?: number };
-    sourceNote?: string;
-    filePath: string;
+export interface FileDiff extends ReviewDetails {
     fileName: string;
     originalContent: string;
-    currentContent: string;
-    isDeleted: boolean;
-    reviewKind: ReviewKind;
-    reviewReason?: string;
-    unavailableReason?: string;
-    baselineExists?: boolean;
-    currentExists?: boolean;
-    baselineSize?: number;
-    currentSize?: number;
-    baselineFingerprint?: string;
-    currentFingerprint?: string;
     changes: Diff.Change[];
     timestamp: Date;
 }
@@ -151,26 +149,6 @@ interface AutomationSession {
     timeout: NodeJS.Timeout;
 }
 
-interface PersistedFileState {
-    exists: boolean;
-    content: string;
-    mode?: number;
-}
-
-interface PersistedRevertItem {
-    filePath: string;
-    baselineRevision: string;
-    before: PersistedFileState;
-    after: PersistedFileState;
-    saveMode: 'disk' | 'buffer';
-}
-
-interface PersistedRevertRecord {
-    id: string;
-    createdAt: string;
-    items: PersistedRevertItem[];
-}
-
 interface PreparedBatchRevert {
     record: PersistedRevertRecord;
     retainPaths: Set<string>;
@@ -219,9 +197,6 @@ interface DirectoryObservation {
     budget: { remainingEntries: number };
     created?: boolean;
 }
-
-const DEFERRED_RECHECK_REASON = 'The bounded Recheck replay left a deferred observation; original before-images are preserved and this target remains unverified.';
-const DIRECTORY_PUBLICATION_REASON = 'Directory publication was interrupted; before-images for unobserved descendants remain unknown. Recheck observation coverage.';
 
 const dormantExcludedDirectoryGapCodes = new Set([
     'directory-scan-coverage-gap', 'directory-runtime-coverage-gap',
@@ -345,7 +320,7 @@ interface BaselineTransaction {
     settledSettingsWrite?: SettledSettingsWrite;
     deferReady?: boolean;
     readyPrepared?: boolean;
-    baselineRecovery?: { payload: Uint8Array; digest: string; prepared: boolean };
+    baselineRecovery?: (SessionBackup | { sqlite: true }) & { prepared: boolean };
     durablyCommitted?: boolean;
     suppressedResourcePath?: string;
     rollback: () => void;
@@ -419,71 +394,10 @@ interface DirectoryCreationBatch {
     release: () => void;
 }
 
-interface LargeFileObservation { exists: boolean; size?: number; }
-interface LargeFileReminderState {
-    observed: LargeFileObservation;
-    acknowledged: LargeFileObservation;
-    retainedReview: boolean;
-}
-
-interface OpaqueBaselineState {
-    reason: string;
-    size: number;
-    mtime: number;
-    fingerprint?: string;
-}
-
-interface CoverageGapEvidence {
-    targetKind: 'file' | 'subtree';
-    reasonCode: string;
-    reason: string;
-    scopeOperationRevision?: string;
-}
-
-interface CoverageGapRecord {
-    file?: CoverageGapEvidence;
-    subtree?: CoverageGapEvidence;
-    /** Before-image provenance for this baseline, independent of watcher health. */
-    unprovenDirectoryObservation?: true;
-}
-
-interface PersistedCoverageGapRecord extends CoverageGapRecord {
-    /** Durable ownership obligation, independent of control/health diagnostics. */
-    importedCoverageRequired?: true;
-}
-
 export interface SubtreeCoverageDiagnostic {
     targetPath: string;
     reasonCode: string;
     reason: string;
-}
-
-type StoppedReviewSnapshot = Omit<FileDiff, 'fileName' | 'originalContent' | 'changes' | 'timestamp'> & { timestamp: number };
-
-interface PersistedTrackerState {
-    version: 4 | 5;
-    stoppedReviews?: StoppedReviewSnapshot[];
-    suppressedResourceBloom?: string;
-    /** Parser-only provenance; never copied from JSON or emitted by buildPersistedState. */
-    migratedFromV1?: boolean;
-    isRecording: boolean;
-    baselineState: 'building' | 'ready';
-    /** V5 readers without this flag conservatively pause on an uninitialized baseline. */
-    baselineStarted?: boolean;
-    scanCoverage?: string;
-    workspaceRoots: string[];
-    effectiveMonitoringScope: EffectiveMonitoringScope;
-    retainedReviewPaths: string[];
-    coverageGaps: Array<[string, PersistedCoverageGapRecord]>;
-    legacyWatchExcludeByRoot: Array<[string, string[]]>;
-    fileSnapshots: Array<[string, string]>;
-    fileModes: Array<[string, number]>;
-    baselineExistingFiles: string[];
-    unresolvedBaselineFiles: Array<[string, string]>;
-    opaqueBaselineFiles: Array<[string, OpaqueBaselineState]>;
-    largeFileReminders: Array<[string, LargeFileReminderState]>;
-    revertHistory: PersistedRevertRecord[];
-    gitContexts: GitContextSnapshot[];
 }
 
 export type RestoreOutcome = 'absent' | 'restored' | 'recovered' | 'incomplete' | 'blocked';
@@ -641,6 +555,8 @@ type CandidateBaselinePlan =
 export class DiffTracker {
     private sessionEpoch = 0;
     private disposed = false;
+    private shutdownTask?: Promise<void>;
+    private storageLoaded = false;
     private workspaceContextChanged = false;
     private sessionWorkspaceRoots: string[] = [];
     private latestGitContexts = new Map<string, GitContextSnapshot | undefined>();
@@ -1140,9 +1056,6 @@ export class DiffTracker {
     private settledScopeSettings = new WeakMap<ScopeOperationObservation,SettledSettingsWrite>();
     // Persisted as restart uncertainty, never as proof that an OS handle lives.
     private importedCoverageObligations = new Set<string>();
-    private readonly importedCoverageRestartCode = 'imported-coverage-restart-required';
-    private readonly importedCoverageRestartReason =
-        'Imported-directory observation must be independently restored and reconciled before this subtree is trusted.';
     private pendingImportedDirectoryReconciliation = new Set<string>();
     private importedDirectoryResumePromise?: Promise<void>;
     private ignoreMatchers = new Map<string, Ignore>();
@@ -1194,14 +1107,14 @@ export class DiffTracker {
     private persistTimer: NodeJS.Timeout | undefined;
     private persistStateWriteQueue: Promise<boolean> = Promise.resolve(true);
     private readonly persistDebounceMs = 300;
-    private readonly persistedStateFileName = 'session-state.json';
-    private readonly persistedStateTempFileName = 'session-state.tmp.json';
-    private readonly persistedStateBackupFileName = 'session-state.last-good.json';
-    private readonly persistedStateArchiveFileName = 'session-state.archive.json';
-    private readonly preKeepFileName = 'session-state.pre-keep.json';
-    private readonly keepIntentFileName = 'session-state.keep-in-progress.json';
-    private readonly preRestoreFileName = 'session-state.pre-restore.json';
-    private readonly archiveRestoreIntentFileName = 'session-state.restore-in-progress.json';
+    private readonly sessionStore = new WorkspaceSessionStore({
+        storageUri: () => this.storageUri,
+        limits: () => ({
+            maxPersistedSnapshots: this.maxPersistedSnapshots,
+            maxPersistedBytes: this.maxPersistedBytes
+        }),
+        parse: raw => this.parsePersistedState(raw)
+    });
     // Nested restore discovery may request a durability barrier. During staging
     // those requests belong to the enclosing transaction's final publication.
     private archiveRestoreStaging = false;
@@ -1234,10 +1147,10 @@ export class DiffTracker {
     public readonly onDidChangeUndoKeep = this.undoKeepChanged.event;
     private readonly preparedHistory = new Map<PersistedRevertRecord, PersistedRevertRecord[]>();
     private recoveryBlocked = false;
+    private cleanupRestored = false;
     private persistenceIssue: string | undefined;
     private persistenceFailed = false;
     private baselineCompletionVersion = 0;
-    private readonly persistenceFailureFileName = 'session-state.unsaved';
     private baselineGitContexts = new Map<string, GitContextSnapshot>();
     private pausedGitRepositories = new Map<string, string>();
     private readonly _onDidChangeRecordingState = new vscode.EventEmitter<boolean>();
@@ -1248,7 +1161,7 @@ export class DiffTracker {
     public readonly onDidTrackChanges = this._onDidTrackChanges.event;
     public readonly onDidChangeBaselineState = this._onDidChangeBaselineState.event;
 
-    constructor(private readonly storageUri?: vscode.Uri) {
+    constructor(private readonly storageUri?: vscode.Uri, private readonly storageMode: 'json' | 'sqlite' | 'existing' = 'json') {
         if (vscode.extensions?.onDidChange) {
             this.disposables.push(vscode.extensions.onDidChange(() => this.textEditors.invalidate()));
         }
@@ -1334,18 +1247,25 @@ export class DiffTracker {
     }
 
     public async restorePersistedState(): Promise<RestoreOutcome> {
+        if (this.disposed) { return 'blocked'; }
         const epoch = this.advanceEpoch();
+        this.storageLoaded = false;
+        this.cleanupRestored = false;
         this.restoringEpoch = epoch;
         try {
-            const keepInterrupted = await this.readBaselineAcceptanceIntent();
-            const archiveInterrupted = await this.readArchiveRestoreIntent();
+            if (this.storageMode !== 'json') {
+                await this.sessionStore.initialize(this.storageMode === 'sqlite');
+                if (!this.isCurrentEpoch(epoch)) { return 'blocked'; }
+            }
+            const keepInterrupted = await this.sessionStore.readIntent('keep');
+            const archiveInterrupted = await this.sessionStore.readIntent('restore');
             if (!this.isCurrentEpoch(epoch)) { return 'blocked'; }
             if (keepInterrupted.kind !== 'absent' && archiveInterrupted.kind !== 'absent') {
                 this.recoveryBlocked = true;
                 this.persistenceIssue = 'Multiple interrupted baseline operations require preserving extension storage before recovery.';
                 return 'blocked';
             }
-            if (keepInterrupted.kind === 'absent') { this.cleanupResolvedBaselineBackup(); }
+            if (keepInterrupted.kind === 'absent') { this.sessionStore.cleanupResolvedKeepBackup(); }
             const recoveringKeep = keepInterrupted.kind !== 'absent';
             const interrupted = recoveringKeep ? keepInterrupted : archiveInterrupted;
             if (interrupted.kind === 'invalid') {
@@ -1354,6 +1274,7 @@ export class DiffTracker {
                 return 'blocked';
             }
             if (interrupted.kind === 'valid') {
+                this.storageLoaded = true;
                 const outcome = await this.reconcilePersistedState(epoch, interrupted.state);
                 if ((outcome !== 'restored' && outcome !== 'incomplete') || !this.isCurrentEpoch(epoch)) { return 'blocked'; }
                 const recoverySaved = await this.flushPendingPersistence();
@@ -1362,9 +1283,9 @@ export class DiffTracker {
                     this.recoveryBlocked = true;
                     return 'blocked';
                 }
-                await this.deletePersistedFile(this.getPersistedStateUri(recoveringKeep ? this.keepIntentFileName : this.archiveRestoreIntentFileName)!);
+                await this.sessionStore.clearIntent(recoveringKeep ? 'keep' : 'restore');
                 if (!this.isCurrentEpoch(epoch)) { return 'blocked'; }
-                if (recoveringKeep) { this.cleanupResolvedBaselineBackup(); }
+                if (recoveringKeep) { this.sessionStore.cleanupResolvedKeepBackup(); }
                 // Intent cleanup and its preceding save can receive more real
                 // notifications after the inner reconciliation completed. Drain
                 // and save them before returning a projection that retry freezes.
@@ -1378,18 +1299,34 @@ export class DiffTracker {
                     }
                 }
                 if (!this.isCurrentEpoch(epoch)) { return 'blocked'; }
+                if (this.storageMode === 'sqlite') {
+                    // Only the original recovery procedure may consume a
+                    // legacy rollback intent. Inventory its resolved result.
+                    await this.sessionStore.initialize(true);
+                    if (this.sessionStore.incremental) {
+                        const resumed = await this.sessionStore.load();
+                        if (resumed.kind === 'blocked' || resumed.kind === 'absent') {
+                            throw new Error('Resolved review migration failed');
+                        }
+                    }
+                }
                 this.persistenceIssue = recoveringKeep
                     ? 'An interrupted baseline acceptance was rolled back to its saved before-images; review remains pending.'
                     : 'An interrupted archived review restore was rolled back to the pre-restore session. The original archive is unchanged.';
                 return outcome === 'incomplete' ? 'incomplete' : 'recovered';
             }
-            return await this.restorePersistedStateForEpoch(epoch);
-        } catch {
+            const result = await this.restorePersistedStateForEpoch(epoch);
+            this.cleanupRestored = this.isCurrentEpoch(epoch) && (result === 'restored' || result === 'absent');
+            return result;
+        } catch (error) {
             if (this.isCurrentEpoch(epoch)) {
                 this.recoveryBlocked = true;
                 this.isRecording = false;
                 this.disposeFileWatchers();
-                this.persistenceIssue = 'Restoration reconciliation failed; persisted review is preserved.';
+                this.persistenceIssue = this.sessionStore.blocked
+                    ? 'Review storage could not be opened safely. Preserve both versions and retry after closing other windows.'
+                    : 'Restoration reconciliation failed; persisted review is preserved.';
+                console.error(this.persistenceIssue, error);
             }
             return 'blocked';
         } finally {
@@ -1404,25 +1341,25 @@ export class DiffTracker {
     }
 
     private async restorePersistedStateForEpoch(epoch: number): Promise<RestoreOutcome> {
-        const failureUri = this.getPersistedStateUri(this.persistenceFailureFileName);
-        if (failureUri) {
+        if (this.storageUri && !this.sessionStore.incremental) {
             try {
-                await vscode.workspace.fs.stat(failureUri);
+                await this.sessionStore.statFailureMarker();
                 if (!this.isCurrentEpoch(epoch)) { return 'blocked'; }
                 this.recoveryBlocked = true;
                 this.isRecording = false;
                 this.persistenceIssue = 'The previous session could not be saved completely; preserve it before rebuilding.';
                 return 'blocked';
             } catch (error) {
-                if (!this.isFileNotFound(error)) {
+                if (!isFileNotFound(error)) {
                     this.recoveryBlocked = true;
                     this.persistenceIssue = 'Cannot verify whether the previous session was saved completely.';
                     return 'blocked';
                 }
             }
         }
-        const loaded = await this.loadPersistedStateWithRecovery();
+        const loaded = await this.sessionStore.load();
         if (!this.isCurrentEpoch(epoch)) { return 'blocked'; }
+        this.storageLoaded = loaded.kind !== 'blocked';
         if (loaded.kind === 'absent') {
             return 'absent';
         }
@@ -1465,7 +1402,7 @@ export class DiffTracker {
         this.effectiveMonitoringScope = state.effectiveMonitoringScope;
         this.importedCoverageObligations = new Set(state.coverageGaps
             .filter(([, record]) => record.importedCoverageRequired === true ||
-                record.subtree?.reasonCode === this.importedCoverageRestartCode)
+                record.subtree?.reasonCode === IMPORTED_COVERAGE_RESTART_CODE)
             .map(([root]) => root));
         // Planning must see old missing-root records before reinstalling any
         // runtime owner; serialized flags remain independent of diagnostics.
@@ -1490,7 +1427,7 @@ export class DiffTracker {
         const missingStoppedReview = !state.isRecording && state.stoppedReviews === undefined && !failOnActivity &&
             (state.fileSnapshots.length > 0 || state.opaqueBaselineFiles.length > 0 || state.unresolvedBaselineFiles.length > 0 ||
                 state.largeFileReminders.some(([, reminder]) => reminder.retainedReview ||
-                    !this.sameLargeObservation(reminder.observed, reminder.acknowledged)));
+                    !sameLargeObservation(reminder.observed, reminder.acknowledged)));
         const idle = this.isUnstartedConfiguredScope(state);
         const partialScan = state.baselineState === 'building' && !idle;
         const incomplete = missingStoppedReview || partialScan || !rootsMatch || !scopeRootsMatch ||
@@ -2536,7 +2473,7 @@ export class DiffTracker {
                     this.baselineBuilding = true;
                     this.snapshotInitialized = false;
                     for (const root of previousImportedObligations) {
-                        this.setSubtreeCoverageGap(root, this.importedCoverageRestartCode,
+                        this.setSubtreeCoverageGap(root, IMPORTED_COVERAGE_RESTART_CODE,
                             'Imported observation changed during baseline preparation; rebuild after activity settles.', false);
                     }
                 });
@@ -2772,7 +2709,7 @@ export class DiffTracker {
             for (const root of previous.importedCoverageObligations) {
                 const owner = this.supplementalDirectoryWatchers.get(path.resolve(root));
                 if ((!owner || staleRoots.has(owner.coverageRoot)) && !this.coverageGaps.get(root)?.subtree) {
-                    this.setSubtreeCoverageGap(root, this.importedCoverageRestartCode,
+                    this.setSubtreeCoverageGap(root, IMPORTED_COVERAGE_RESTART_CODE,
                         'Baseline rebuild was cancelled after direct observation changed; restore observation coverage before trusting this subtree.', false);
                 }
             }
@@ -3189,7 +3126,7 @@ export class DiffTracker {
         const parent=path.dirname(uri.fsPath),owner=folder.uri.toString();
         const fileTypeCurrent=():boolean => {
             try { const stat=fs.lstatSync(uri.fsPath);return directory ? stat.isDirectory() && !stat.isSymbolicLink() : stat.isFile(); }
-            catch(error) { return !!options.allowMissing && this.isFileNotFound(error); }
+            catch(error) { return !!options.allowMissing && isFileNotFound(error); }
         };
         try {
             const identity=fs.statSync(parent,{bigint:true});
@@ -3437,7 +3374,7 @@ export class DiffTracker {
                 await this.watchImportedTree(directory, epoch, previous.provenAbsent, preparationBudget);
             } catch (error) {
                 if (!this.isCurrentEpoch(epoch) || version !== this.ignoreRefreshVersion) { return; }
-                if (this.isFileNotFound(error)) { this.removeImportedDirectoryWatchers(directory); }
+                if (isFileNotFound(error)) { this.removeImportedDirectoryWatchers(directory); }
                 else { await this.markCreatedDirectoryUnavailable(directory, 'Imported directory watch coverage could not be restored; rebuild after resolving the watcher failure', !previous.provenAbsent, epoch, version); }
             }
         }
@@ -3451,7 +3388,7 @@ export class DiffTracker {
 
     private isSupplementalCoverageGap(record: CoverageGapRecord | undefined): boolean {
         return record?.subtree?.reasonCode.startsWith('supplemental-watcher-') === true ||
-            record?.subtree?.reasonCode === this.importedCoverageRestartCode;
+            record?.subtree?.reasonCode === IMPORTED_COVERAGE_RESTART_CODE;
     }
 
     private importedCoverageTargetExistsForNewBaseline(root: string): boolean {
@@ -3459,7 +3396,7 @@ export class DiffTracker {
         catch (error) {
             // Only a proven missing target is retired for a new baseline.
             // Permission or identity uncertainty must still fail visibly.
-            return !this.isFileNotFound(error) && (error as NodeJS.ErrnoException)?.code !== 'ENOTDIR';
+            return !isFileNotFound(error) && (error as NodeJS.ErrnoException)?.code !== 'ENOTDIR';
         }
     }
 
@@ -3521,7 +3458,7 @@ export class DiffTracker {
     private deferredRecheckEvidence(record: CoverageGapRecord | undefined): CoverageGapEvidence | undefined {
         if(record?.unprovenDirectoryObservation){return record.subtree ?? record.file;}
         return [record?.subtree,record?.file].find(evidence=>evidence?.reason===DEFERRED_RECHECK_REASON &&
-            (evidence.reasonCode==='coverage-recheck-incomplete' || evidence.reasonCode===this.importedCoverageRestartCode));
+            (evidence.reasonCode==='coverage-recheck-incomplete' || evidence.reasonCode===IMPORTED_COVERAGE_RESTART_CODE));
     }
 
     private isDeferredDirectoryCoverageGap(target: string, record: CoverageGapRecord | undefined): boolean {
@@ -3531,8 +3468,8 @@ export class DiffTracker {
         // distinguishable from unrelated imported/restart uncertainty.
         return !!evidence && !this.sessionWorkspaceRoots.some(root=>path.resolve(root)===path.resolve(target)) &&
             (evidence.reasonCode==='coverage-recheck-incomplete' ||
-                (evidence.reasonCode===this.importedCoverageRestartCode && evidence.reason===DEFERRED_RECHECK_REASON) ||
-                ((evidence.reasonCode==='directory-runtime-coverage-gap' || evidence.reasonCode===this.importedCoverageRestartCode) &&
+                (evidence.reasonCode===IMPORTED_COVERAGE_RESTART_CODE && evidence.reason===DEFERRED_RECHECK_REASON) ||
+                ((evidence.reasonCode==='directory-runtime-coverage-gap' || evidence.reasonCode===IMPORTED_COVERAGE_RESTART_CODE) &&
                     evidence.reason.startsWith(DIRECTORY_PUBLICATION_REASON)));
     }
 
@@ -3545,10 +3482,10 @@ export class DiffTracker {
             record?.subtree?.reasonCode.startsWith('pending-scope-') ||
             record?.subtree?.reasonCode==='coverage-recheck-incomplete' ? record.subtree : {
                 targetKind: 'subtree',
-                reasonCode: this.importedCoverageRestartCode,
+                reasonCode: IMPORTED_COVERAGE_RESTART_CODE,
                 ...(record?.subtree?.scopeOperationRevision ? {scopeOperationRevision:record.subtree.scopeOperationRevision} : {}),
                 reason: record?.subtree?.reason ??
-                    this.importedCoverageRestartReason
+                    IMPORTED_COVERAGE_RESTART_REASON
             }
         };
     }
@@ -3566,7 +3503,7 @@ export class DiffTracker {
     private clearRetiredImportedRestartGaps(previous: ReadonlySet<string>): void {
         for (const root of previous) {
             if (!this.importedCoverageObligations.has(root) &&
-                this.coverageGaps.get(root)?.subtree?.reasonCode === this.importedCoverageRestartCode) {
+                this.coverageGaps.get(root)?.subtree?.reasonCode === IMPORTED_COVERAGE_RESTART_CODE) {
                 // This diagnostic encodes only the retired owner. Keeping it
                 // would let the legacy reason-code reader resurrect the owner.
                 this.clearCoverageGap(root, 'subtree', false);
@@ -3743,7 +3680,7 @@ export class DiffTracker {
 
     private confirmedMissingDirectory(directory: string): boolean {
         try { fs.lstatSync(directory); return false; }
-        catch (error) { return this.isFileNotFound(error); }
+        catch (error) { return isFileNotFound(error); }
     }
 
     private missingDirectoryObservationParent(directory: string): string {
@@ -3767,7 +3704,7 @@ export class DiffTracker {
                 }
                 return parent;
             } catch (error) {
-                if (!this.isFileNotFound(error)) { throw error; }
+                if (!isFileNotFound(error)) { throw error; }
             }
             if (path.resolve(parent) === path.resolve(folder.uri.fsPath)) { break; }
         }
@@ -4046,7 +3983,7 @@ export class DiffTracker {
                 } finally {
                     if (handle) {
                         try { handle.closeSync(); }
-                        catch (error) { if (!this.isFileNotFound(error)) { throw error; } }
+                        catch (error) { if (!isFileNotFound(error)) { throw error; } }
                     }
                 }
             }
@@ -4112,7 +4049,7 @@ export class DiffTracker {
                     if (!this.importedCoverageObligations.has(root)) {
                         missingBudget ??= this.createCandidatePersistenceBudget();
                         this.reserveCandidateCoverageGap(root,this.coverageGaps.get(root)?.subtree ?? {
-                            targetKind:'subtree',reasonCode:this.importedCoverageRestartCode,reason:this.importedCoverageRestartReason
+                            targetKind:'subtree',reasonCode:IMPORTED_COVERAGE_RESTART_CODE,reason:IMPORTED_COVERAGE_RESTART_REASON
                         },missingBudget,true);
                         this.importedCoverageObligations.add(root);
                     }
@@ -4451,7 +4388,7 @@ export class DiffTracker {
                 } finally {
                     if (handle) {
                         try { handle.closeSync(); }
-                        catch (error) { if (!this.isFileNotFound(error)) { throw error; } }
+                        catch (error) { if (!isFileNotFound(error)) { throw error; } }
                     }
                 }
             }
@@ -4519,7 +4456,7 @@ export class DiffTracker {
                 if (!fs.lstatSync(directory).isDirectory()) { this.removeImportedDirectoryWatchers(directory); continue; }
                 this.watchImportedDirectory(directory, this.sessionEpoch);
             } catch (error) {
-                if (this.isFileNotFound(error)) { this.removeImportedDirectoryWatchers(directory); }
+                if (isFileNotFound(error)) { this.removeImportedDirectoryWatchers(directory); }
                 else { void this.markCreatedDirectoryUnavailable(directory, 'Imported directory watcher could not restart; rebuild after resolving the watcher failure', !previous.provenAbsent, this.sessionEpoch); }
             }
         }
@@ -4693,14 +4630,6 @@ export class DiffTracker {
         this.watcherSuppressionTimers.clear();
     }
 
-    private getPersistedStateUri(fileName = this.persistedStateFileName): vscode.Uri | undefined {
-        if (!this.storageUri) {
-            return undefined;
-        }
-
-        return vscode.Uri.joinPath(this.storageUri, fileName);
-    }
-
     private getSupportedWorkspaceFolders(): vscode.WorkspaceFolder[] {
         // Snapshots and persisted identities currently support file URIs only.
         // Discovery must use the same scope as restoration validation.
@@ -4805,9 +4734,9 @@ export class DiffTracker {
         return sortedLeft.every((value, index) => value === sortedRight[index]);
     }
 
-    private captureStoppedReviews(): StoppedReviewSnapshot[] {
+    private captureStoppedReviews(changes: Iterable<FileDiff> = this.trackedChanges.values()): StoppedReviewSnapshot[] {
         const snapshots: StoppedReviewSnapshot[] = [];
-        for (const change of this.trackedChanges.values()) {
+        for (const change of changes) {
             // Clear and acceptance persist candidate baselines before updating
             // UI projections. Do not serialize reviews whose evidence retired.
             if (!this.fileSnapshots.has(change.filePath) && !this.opaqueBaselineFiles.has(change.filePath) &&
@@ -4867,12 +4796,14 @@ export class DiffTracker {
             state.revertHistory.length === 0 && state.gitContexts.length === 0;
     }
 
-    private buildPersistedState(includeProvisional: boolean | ReadonlySet<RuntimeCreationPublication> = false): PersistedTrackerState | undefined {
+    private captureSessionHeader(
+        completedBaseline = false,
+        effectiveRootUris = new Set(this.effectiveMonitoringScope.roots.map(root => root.uri))
+    ): SessionHeader | undefined {
         if (!this.storageUri) {
             return undefined;
         }
 
-        const effectiveRootUris = new Set(this.effectiveMonitoringScope.roots.map(root => root.uri));
         const hasCommittedLegacyPolicyEvidence = this.effectiveMonitoringScope.kind === 'legacyV3' &&
             [...this.committedLegacyWatchExcludeByRoot.entries()].some(([rootUri, patterns]) =>
                 effectiveRootUris.has(rootUri) && patterns.length > 0
@@ -4891,18 +4822,35 @@ export class DiffTracker {
         if (suppressionOnCommit) {
             this.addSuppressedResourceBits(suppressionOnCommit, suppressedResourceBloom);
         }
-        const state: PersistedTrackerState = {
+        return {
             version: 5,
             suppressedResourceBloom: suppressedResourceBloom.some(byte => byte !== 0)
                 ? suppressedResourceBloom.toString('hex') : undefined,
-            stoppedReviews: this.isRecording ? undefined : this.captureStoppedReviews(),
             isRecording: this.isRecording,
-            baselineState: this.baselineBuilding || !this.snapshotInitialized ? 'building' : 'ready',
+            baselineState: !completedBaseline && (this.baselineBuilding || !this.snapshotInitialized) ? 'building' : 'ready',
             baselineStarted: !this.isRecording && !this.snapshotInitialized && hasConfiguredScopeEvidence
                 ? this.baselineStarted || this.baselineBuilding : undefined,
             scanCoverage: this.scanCoverage,
             workspaceRoots: [...this.sessionWorkspaceRoots],
-            effectiveMonitoringScope: this.effectiveMonitoringScope,
+            effectiveMonitoringScope: this.effectiveMonitoringScope
+        };
+    }
+
+    private buildPersistedState(
+        includeProvisional: boolean | ReadonlySet<RuntimeCreationPublication> = false,
+        completedBaseline = false
+    ): PersistedTrackerState | undefined {
+        if (!this.storageUri) { return undefined; }
+        const effectiveRootUris = new Set(this.effectiveMonitoringScope.roots.map(root => root.uri));
+        const header = this.captureSessionHeader(completedBaseline, effectiveRootUris);
+        if (!header) { return undefined; }
+        // Keep the established JSON key order for archive and intent digests.
+        const { version, suppressedResourceBloom, ...session } = header;
+        const state: PersistedTrackerState = {
+            version,
+            suppressedResourceBloom,
+            stoppedReviews: this.isRecording ? undefined : this.captureStoppedReviews(),
+            ...session,
             retainedReviewPaths: [...this.retainedReviewPaths].sort((left, right) => left.localeCompare(right)),
             coverageGaps: [...this.persistedCoverageGaps()].sort(([left], [right]) => left.localeCompare(right)),
             legacyWatchExcludeByRoot: this.effectiveMonitoringScope.kind === 'legacyV3'
@@ -4944,6 +4892,32 @@ export class DiffTracker {
         return state;
     }
 
+    private incrementalRows(creations: ReadonlySet<RuntimeCreationPublication>, completedBaseline: boolean): SessionRows {
+        // The rare unprepared directory batch needs the same conservative
+        // Unknown projection used by the exporter. Normal writes keep the
+        // tracker's collections and do not rebuild or sort a session object.
+        if ([...this.runtimeCreationPublications.values()].some(item => !creations.has(item) && !item.committed)) {
+            const state = this.buildPersistedState(creations, completedBaseline)!;
+            return { ...state, stoppedReviews: state.stoppedReviews ?? [] };
+        }
+        const roots = new Set(this.effectiveMonitoringScope.roots.map(root => root.uri));
+        return {
+            fileSnapshots: this.fileSnapshots,
+            fileModes: [...this.fileModes].filter(([file]) => this.fileSnapshots.has(file)),
+            baselineExistingFiles: this.baselineExistingFiles,
+            unresolvedBaselineFiles: this.unresolvedBaselineFiles,
+            opaqueBaselineFiles: this.opaqueBaselineFiles,
+            largeFileReminders: this.largeFileReminders,
+            retainedReviewPaths: this.retainedReviewPaths,
+            coverageGaps: this.persistedCoverageGaps(),
+            legacyWatchExcludeByRoot: this.effectiveMonitoringScope.kind === 'legacyV3'
+                ? [...this.committedLegacyWatchExcludeByRoot].filter(([root]) => roots.has(root)) : [],
+            gitContexts: this.baselineGitContexts.values(),
+            revertHistory: this.revertHistory.slice(-this.maxRevertHistory),
+            stoppedReviews: this.isRecording ? [] : this.captureStoppedReviews()
+        };
+    }
+
     private schedulePersistState(): void {
         if (!this.storageUri || this.baselineTransaction) {
             return;
@@ -4967,14 +4941,6 @@ export class DiffTracker {
         return this.flushPersistState(false, undefined, false, true, extensionHostShutdown);
     }
 
-    private async deletePersistedFile(uri: vscode.Uri, fileSystem: Pick<vscode.FileSystem, 'delete'> = vscode.workspace.fs): Promise<void> {
-        try {
-            await fileSystem.delete(uri, { recursive: false, useTrash: false });
-        } catch (error) {
-            if (!this.isFileNotFound(error)) { throw error; }
-        }
-    }
-
     private reportPersistenceIssue(message: string, error?: unknown): void {
         this.persistenceIssue = message;
         this.persistenceFailed = true;
@@ -4984,20 +4950,12 @@ export class DiffTracker {
 
     private async retainPersistenceFailureMarker(message: string): Promise<boolean> {
         const epoch = this.sessionEpoch;
-        const storageUri = this.storageUri;
-        const failureUri = this.getPersistedStateUri(this.persistenceFailureFileName);
-        if (!storageUri || !failureUri) { return false; }
+        if (!this.storageUri || (this.storageMode !== 'json' && !this.storageLoaded)) { return false; }
 
         const task = async (): Promise<boolean> => {
             if (epoch !== this.sessionEpoch) { return false; }
             try {
-                await vscode.workspace.fs.createDirectory(storageUri);
-                if (epoch !== this.sessionEpoch) { return false; }
-                await vscode.workspace.fs.writeFile(
-                    failureUri,
-                    new TextEncoder().encode(message.slice(0, 1000))
-                );
-                return epoch === this.sessionEpoch;
+                return await this.sessionStore.retainFailureMarker(message, () => epoch === this.sessionEpoch);
             } catch (error) {
                 if (epoch === this.sessionEpoch) {
                     this.reportPersistenceIssue(
@@ -5070,8 +5028,10 @@ export class DiffTracker {
             if (epoch !== this.sessionEpoch) { return false; }
             return this.flushPersistState(completedBaseline, undefined, retainFailureMarker,waitForDirectoryBatches,extensionHostShutdown);
         }
-        // A blocked restore must never erase the evidence during shutdown.
-        if (this.recoveryBlocked) { return false; }
+        // Before discovery, an empty in-memory session means "not loaded",
+        // never "clear". The same holds after closing the selected adapter.
+        if (this.recoveryBlocked || this.sessionStore.blocked ||
+            (this.storageUri && this.storageMode !== 'json' && !this.storageLoaded)) { return false; }
         const storageUri = this.storageUri;
         if (!storageUri) {
             this.invalidateRuntimeCreationPublications();
@@ -5090,130 +5050,62 @@ export class DiffTracker {
             return creations.every(item => item.committed || (!item.revoked && item.current()));
         };
         const documentRevision=this.directoryDocumentRevision;
-        const state = this.buildPersistedState(new Set(creations));
         // Persist the ready candidate while actions remain blocked in memory.
-        if (state && completedBaseline) { state.baselineState = 'ready'; }
-        let payload: Uint8Array | undefined;
-        let limitError: string | undefined;
-        if (state) {
-            if (state.fileSnapshots.length > this.maxPersistedSnapshots) {
-                limitError = `Failed to persist Code Diff Tracker session: snapshot count exceeds ${this.maxPersistedSnapshots}.`;
-            }
-            if (!limitError && !this.parsePersistedState(state)) {
-                limitError = 'Failed to persist Code Diff Tracker session: state does not satisfy recovery schema and limits.';
-            }
-            payload = new TextEncoder().encode(JSON.stringify(state));
-            if (payload.byteLength > this.maxPersistedBytes) {
-                limitError = `Failed to persist Code Diff Tracker session: state exceeds ${this.maxPersistedBytes} bytes.`;
-            }
-        }
-
-        // The extension host can invalidate workbench RPC proxies before
-        // calling deactivate. Its own file-backed storage is still local to
-        // this Node process. Use the same transaction and queue, but avoid
-        // workbench RPC for the final shutdown write. Normal persistence and
-        // non-file providers retain their existing filesystem semantics.
-        const persistenceFs: Pick<vscode.FileSystem, 'createDirectory' | 'writeFile' | 'rename' | 'copy' | 'delete'> =
-            extensionHostShutdown && storageUri.scheme === 'file' ? {
-                async createDirectory(uri) { await fs.promises.mkdir(uri.fsPath, { recursive: true }); },
-                writeFile: (uri, content) => fs.promises.writeFile(uri.fsPath, content),
-                // These two steps are always overwrite:true in this transaction.
-                rename: (source, target) => fs.promises.rename(source.fsPath, target.fsPath),
-                copy: (source, target) => fs.promises.copyFile(source.fsPath, target.fsPath),
-                delete: uri => fs.promises.unlink(uri.fsPath)
-            } : vscode.workspace.fs;
-
-        const persistTask = async (): Promise<boolean> => {
-            const transactionCurrent = (): boolean => epoch === this.sessionEpoch && documentRevision===this.directoryDocumentRevision && creationsCurrent() && (!transaction ||
-                (this.baselineTransaction === transaction && this.isCurrentEpoch(transaction.epoch) && (transaction.valid?.() ?? true)));
-            if (!transactionCurrent()) { return false; }
-            const targetUri = this.getPersistedStateUri();
-            const tempUri = this.getPersistedStateUri(this.persistedStateTempFileName);
-            const backupUri = this.getPersistedStateUri(this.persistedStateBackupFileName);
-            const failureUri = this.getPersistedStateUri(this.persistenceFailureFileName);
-            if (!targetUri || !tempUri || !backupUri) { return true; }
-
-            if (!payload) {
-                try {
-                    await this.deletePersistedFile(targetUri, persistenceFs);
-                    await this.deletePersistedFile(tempUri, persistenceFs);
-                    await this.deletePersistedFile(backupUri, persistenceFs);
-                    if (failureUri) { await this.deletePersistedFile(failureUri, persistenceFs); }
-                    if (!transactionCurrent()) { return false; }
-                    this.persistenceIssue = undefined;
-                    this.persistenceFailed = false;
-                    this._onDidChangeLifecycleState.fire();
-                    return true;
-                } catch (error) {
-                    if (epoch === this.sessionEpoch) { this.reportPersistenceIssue('Failed to clear Code Diff Tracker persisted session state.', error); }
-                    return false;
-                }
-            }
-
-            try {
-                await persistenceFs.createDirectory(storageUri);
-                if (!transactionCurrent()) { return false; }
-                // A durable intent survives size-limit failures and interrupted writes.
-                if (failureUri) { await persistenceFs.writeFile(failureUri, new TextEncoder().encode('Session write incomplete')); }
-                if (!transactionCurrent()) { return false; }
-                if (limitError) { this.reportPersistenceIssue(limitError); return false; }
-                await persistenceFs.writeFile(tempUri, payload);
-                if (!transactionCurrent()) { return false; }
-                await persistenceFs.rename(tempUri, targetUri, { overwrite: true });
-                if (!transactionCurrent()) { return false; } // Keep the incomplete-write marker.
-                await persistenceFs.copy(targetUri, backupUri, { overwrite: true });
-                if (!transactionCurrent()) { return false; }
-
-                // A scope transaction may durably prepare primary + backup before
-                // its final context validation. Keep the incomplete-write marker
-                // until the caller explicitly commits that prepared publication.
-                if (!retainFailureMarker && failureUri) {
-                    if (creations.length > 0) {
-                        // Runtime creation is still provisional. No promise
-                        // boundary may separate proof validation, durable
-                        // marker removal and acceptance of its absent baseline.
-                        if (failureUri.scheme !== 'file') { throw new Error('Creation baseline requires local durable commit'); }
-                        try { fs.unlinkSync(failureUri.fsPath); }
-                        catch (error) { if (!this.isFileNotFound(error)) { throw error; } }
-                    } else { await this.deletePersistedFile(failureUri, persistenceFs); }
-                }
-                if (!transactionCurrent()) {
-                    if (!retainFailureMarker && failureUri) {
-                        if (creations.length > 0 && failureUri.scheme === 'file') {
-                            fs.writeFileSync(failureUri.fsPath, 'Session write interrupted');
-                        } else {
-                            await persistenceFs.writeFile(failureUri,new TextEncoder().encode('Session write interrupted'));
+        const incremental = this.sessionStore.incremental;
+        const accepted = new Set(creations);
+        const header = incremental ? this.captureSessionHeader(completedBaseline) : undefined;
+        const state = incremental ? undefined : this.buildPersistedState(accepted, completedBaseline);
+        const hasState = !!(header || state);
+        const archive = this.archiveRestoreFinalizingEpoch === epoch;
+        const completionVersion = this.baselineCompletionVersion;
+        const transactionCurrent = (): boolean =>
+            epoch === this.sessionEpoch && documentRevision === this.directoryDocumentRevision && creationsCurrent() &&
+            (!transaction || (this.baselineTransaction === transaction && this.isCurrentEpoch(transaction.epoch) &&
+                (transaction.valid?.() ?? true)));
+        const options: WriteOptions = {
+            // Prepared JSON writes publish by removing a marker. SQLite
+            // publishes the whole candidate at the worker's decision gate.
+            // Only archive event replay still needs a separate barrier.
+            retainFailureMarker: incremental ? archive : retainFailureMarker,
+            extensionHostShutdown,
+            synchronousPublication: creations.length > 0,
+            current: transactionCurrent,
+            authorize: () => transactionCurrent() &&
+                (!transaction?.baselineRecovery || completionVersion === this.baselineCompletionVersion) &&
+                (!archive || !transaction || !this.restoreEvents.size) &&
+                (transaction?.commitValid?.() ?? true) && transactionCurrent(),
+            published: () => {
+                if (incremental && transaction && retainFailureMarker) { transaction.durablyCommitted = true; }
+                if (hasState) {
+                    for (const item of creations) {
+                        item.committed = true;
+                        if (this.runtimeCreationPublications.get(item.filePath) === item) {
+                            this.runtimeCreationPublications.delete(item.filePath);
                         }
-                    }
-                    return false;
-                }
-                for (const item of creations) {
-                    item.committed = true;
-                    if (this.runtimeCreationPublications.get(item.filePath) === item) {
-                        this.runtimeCreationPublications.delete(item.filePath);
                     }
                 }
                 this.persistenceIssue = undefined;
                 this.persistenceFailed = false;
                 this._onDidChangeLifecycleState.fire();
-                return true;
-            } catch (error) {
-                try { await this.deletePersistedFile(tempUri, persistenceFs); } catch { /* Retain the primary failure. */ }
-                if (epoch === this.sessionEpoch) { this.reportPersistenceIssue('Failed to persist Code Diff Tracker session state; the previous valid state was preserved.', error); }
-                return false;
+            },
+            failed: (message, error) => {
+                if (this.sessionStore.blocked) {
+                    this.recoveryBlocked = true;
+                    this.recoveryRequiresReload = true;
+                }
+                if (epoch === this.sessionEpoch) { this.reportPersistenceIssue(message, error); }
             }
         };
-
+        const persistTask = incremental
+            ? this.sessionStore.prepareDelta(header, header && this.incrementalRows(accepted, completedBaseline), options)
+            : this.sessionStore.prepareWrite(state, options);
         this.persistStateWriteQueue = this.persistStateWriteQueue.then(persistTask, persistTask);
         return this.persistStateWriteQueue;
     }
 
     private async commitPreparedScopePersistence(transaction: BaselineTransaction): Promise<boolean> {
         const epoch = this.sessionEpoch;
-        const storageUri = this.storageUri;
-        if (!storageUri) { return transaction.commitValid?.() ?? true; }
-        const failureUri = this.getPersistedStateUri(this.persistenceFailureFileName);
-        if (!failureUri) { return true; }
+        if (!this.storageUri) { return transaction.commitValid?.() ?? true; }
 
         const commitTask = async (): Promise<boolean> => {
             const transactionCurrent = (): boolean =>
@@ -5227,7 +5119,7 @@ export class DiffTracker {
                 // Marker deletion is the durable commit point. All context
                 // validation happens before this operation; after it succeeds,
                 // later events are treated as post-commit activity/new requests.
-                await this.deletePersistedFile(failureUri);
+                await this.sessionStore.clearFailureMarker();
                 this.persistenceIssue = undefined;
                 this.persistenceFailed = false;
                 return true;
@@ -5246,474 +5138,13 @@ export class DiffTracker {
         return this.persistStateWriteQueue;
     }
 
-    private async loadPersistedState(): Promise<PersistedTrackerState | undefined> {
-        const loaded = await this.loadPersistedStateWithRecovery();
-        return loaded.kind === 'primary' || loaded.kind === 'recovered' ? loaded.state : undefined;
-    }
-
-    private async readPersistedCandidate(uri: vscode.Uri, requireScopedState = false): Promise<
-        { kind: 'absent' } | { kind: 'invalid'; reason: string } | { kind: 'valid'; state: PersistedTrackerState; digest: string }
-    > {
-        try {
-            const payload = await vscode.workspace.fs.readFile(uri);
-            if (payload.byteLength > this.maxPersistedBytes) {
-                return { kind: 'invalid', reason: `state exceeds ${this.maxPersistedBytes} bytes` };
-            }
-            const raw = new TextDecoder('utf-8', { fatal: true }).decode(payload);
-            const parsed: unknown = JSON.parse(raw);
-            if (requireScopedState && (!parsed || typeof parsed !== 'object' || !([4, 5] as unknown[]).includes((parsed as { version?: unknown }).version))) {
-                return { kind: 'invalid', reason: 'Archive restore requires a complete Session V4 or V5 file' };
-            }
-            const state = this.parsePersistedState(parsed);
-            return state ? { kind: 'valid', state, digest: createHash('sha256').update(payload).digest('hex') } : { kind: 'invalid', reason: 'schema or invariant validation failed' };
-        } catch (error) {
-            if (this.isFileNotFound(error)) { return { kind: 'absent' }; }
-            return { kind: 'invalid', reason: error instanceof Error ? error.message : 'read failed' };
-        }
-    }
-
-    private async loadPersistedStateWithRecovery(): Promise<
-        | { kind: 'absent' }
-        | { kind: 'blocked'; reason: string }
-        | { kind: 'primary'; state: PersistedTrackerState }
-        | { kind: 'recovered'; state: PersistedTrackerState }
-    > {
-        const targetUri = this.getPersistedStateUri();
-        const backupUri = this.getPersistedStateUri(this.persistedStateBackupFileName);
-        if (!targetUri || !backupUri) { return { kind: 'absent' }; }
-        const primary = await this.readPersistedCandidate(targetUri);
-        if (primary.kind === 'valid') { return { kind: 'primary', state: primary.state }; }
-        const backup = await this.readPersistedCandidate(backupUri);
-        if (backup.kind === 'valid') { return { kind: 'recovered', state: backup.state }; }
-        if (primary.kind === 'absent' && backup.kind === 'absent') { return { kind: 'absent' }; }
-        return {
-            kind: 'blocked',
-            reason: `Code Diff Tracker session recovery is blocked: primary ${primary.kind === 'invalid' ? primary.reason : 'is absent'}; last-good ${backup.kind === 'invalid' ? backup.reason : 'is absent'}.`
-        };
-    }
-
     private parsePersistedState(raw: unknown): PersistedTrackerState | undefined {
-        if (!raw || typeof raw !== 'object') {
-            return undefined;
-        }
-
-        const candidate = raw as {
-            suppressedResourceBloom?: unknown;
-            version?: unknown;
-            isRecording?: unknown;
-            baselineState?: unknown;
-            baselineStarted?: unknown;
-            scanCoverage?: unknown;
-            workspaceRoots?: unknown;
-            effectiveMonitoringScope?: unknown;
-            retainedReviewPaths?: unknown;
-            coverageGaps?: unknown;
-            legacyWatchExcludeByRoot?: unknown;
-            fileSnapshots?: unknown;
-            fileModes?: unknown;
-            baselineExistingFiles?: unknown;
-            unresolvedBaselineFiles?: unknown;
-            opaqueBaselineFiles?: unknown;
-            largeFileReminders?: unknown;
-            revertHistory?: unknown;
-            gitContexts?: unknown;
-            stoppedReviews?: unknown;
-        };
-
-        if ((candidate.version !== 1 && candidate.version !== 2 && candidate.version !== 3 && candidate.version !== 4 && candidate.version !== 5) ||
-            typeof candidate.isRecording !== 'boolean') {
-            return undefined;
-        }
-
-        if (!Array.isArray(candidate.fileSnapshots) || !Array.isArray(candidate.baselineExistingFiles)) {
-            return undefined;
-        }
-        if (candidate.fileSnapshots.length > this.maxPersistedSnapshots) { return undefined; }
-
-        const fileSnapshots: Array<[string, string]> = [];
-        const snapshotPaths = new Set<string>();
-        for (const entry of candidate.fileSnapshots) {
-            if (!Array.isArray(entry) || entry.length !== 2) {
-                return undefined;
-            }
-
-            const [filePath, content] = entry;
-            if (typeof filePath !== 'string' || typeof content !== 'string' || !path.isAbsolute(filePath) || snapshotPaths.has(filePath)) {
-                return undefined;
-            }
-
-            fileSnapshots.push([filePath, content]);
-            snapshotPaths.add(filePath);
-        }
-
-        const baselineExistingFiles: string[] = [];
-        const existingPaths = new Set<string>();
-        for (const entry of candidate.baselineExistingFiles) {
-            if (typeof entry !== 'string' || existingPaths.has(entry) || !snapshotPaths.has(entry)) { return undefined; }
-            baselineExistingFiles.push(entry);
-            existingPaths.add(entry);
-        }
-
-        const workspaceRoots = candidate.version === 1
-            ? this.getWorkspaceRoots()
-            : candidate.workspaceRoots;
-        if (!Array.isArray(workspaceRoots) || workspaceRoots.some(root => typeof root !== 'string' || !path.isAbsolute(root)) ||
-            new Set(workspaceRoots).size !== workspaceRoots.length) {
-            return undefined;
-        }
-        const normalizedRoots = (workspaceRoots as string[]).map(root => path.resolve(root));
-        const isWithinRoot = (filePath: string): boolean => normalizedRoots.some(root => {
-            const relative = path.relative(root, filePath);
-            return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+        return parseSessionState(raw, {
+            maxPersistedSnapshots: this.maxPersistedSnapshots,
+            maxRevertHistory: this.maxRevertHistory,
+            getWorkspaceRoots: () => this.getWorkspaceRoots(),
+            createLegacyEffectiveScopeForRoots: roots => this.createLegacyEffectiveScopeForRoots(roots)
         });
-        if (fileSnapshots.some(([filePath]) => !isWithinRoot(filePath))) { return undefined; }
-
-        const rawUnresolved = candidate.version === 1 ? [] : (candidate.unresolvedBaselineFiles ?? []);
-        if (!Array.isArray(rawUnresolved) || rawUnresolved.length > this.maxPersistedSnapshots) { return undefined; }
-        const unresolvedBaselineFiles: Array<[string, string]> = [];
-        const unresolvedPaths = new Set<string>();
-        for (const entry of rawUnresolved) {
-            if (!Array.isArray(entry) || entry.length !== 2) { return undefined; }
-            const [filePath, reason] = entry;
-            if (typeof filePath !== 'string' || typeof reason !== 'string' || reason.length === 0 || reason.length > 1000 ||
-                !path.isAbsolute(filePath) || !isWithinRoot(filePath) || snapshotPaths.has(filePath) || unresolvedPaths.has(filePath)) {
-                return undefined;
-            }
-            unresolvedBaselineFiles.push([filePath, reason]);
-            unresolvedPaths.add(filePath);
-        }
-
-        // V1/V2 sessions remain readable, including development V2 states that
-        // already contain opaque entries. V3/V4 require the field so corruption
-        // cannot silently erase the only before-image for unsupported files.
-        const rawOpaque = candidate.version === 1 ? [] : candidate.version === 2
-            ? (candidate.opaqueBaselineFiles ?? []) : candidate.opaqueBaselineFiles;
-        if (!Array.isArray(rawOpaque) || rawOpaque.length > this.maxPersistedSnapshots) { return undefined; }
-        const opaqueBaselineFiles: Array<[string, OpaqueBaselineState]> = [];
-        const opaquePaths = new Set<string>();
-        for (const entry of rawOpaque) {
-            if (!Array.isArray(entry) || entry.length !== 2 || !entry[1] || typeof entry[1] !== 'object') { return undefined; }
-            const [filePath, rawState] = entry;
-            const value = rawState as Partial<OpaqueBaselineState>;
-            if (typeof filePath !== 'string' || !path.isAbsolute(filePath) || !isWithinRoot(filePath) ||
-                snapshotPaths.has(filePath) || unresolvedPaths.has(filePath) || opaquePaths.has(filePath) ||
-                typeof value.reason !== 'string' || !this.isStableUnsupportedBaselineReason(value.reason) ||
-                typeof value.size !== 'number' || !Number.isFinite(value.size) || value.size < 0 ||
-                typeof value.mtime !== 'number' || !Number.isFinite(value.mtime) ||
-                (value.fingerprint !== undefined && (typeof value.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(value.fingerprint)))) {
-                return undefined;
-            }
-            opaqueBaselineFiles.push([filePath, {
-                reason: value.reason,
-                size: value.size,
-                mtime: value.mtime,
-                fingerprint: value.fingerprint
-            }]);
-            opaquePaths.add(filePath);
-        }
-
-        const rawReminders = candidate.largeFileReminders === undefined ? [] : candidate.largeFileReminders;
-        if (!Array.isArray(rawReminders) || rawReminders.length > this.maxPersistedSnapshots) { return undefined; }
-        const largeFileReminders: Array<[string, LargeFileReminderState]> = [];
-        const reminderPaths = new Set<string>();
-        const validObservation = (value: unknown): value is LargeFileObservation => {
-            if (!value || typeof value !== 'object') { return false; }
-            const observation = value as LargeFileObservation;
-            return typeof observation.exists === 'boolean' && (observation.exists
-                ? Number.isSafeInteger(observation.size) && observation.size! >= 0
-                : observation.size === undefined);
-        };
-        for (const entry of rawReminders) {
-            if (!Array.isArray(entry) || entry.length !== 2) { return undefined; }
-            const [filePath, value] = entry;
-            if (typeof filePath !== 'string' || !path.isAbsolute(filePath) || !isWithinRoot(filePath) ||
-                reminderPaths.has(filePath) || !value || typeof value !== 'object' ||
-                !validObservation(value.observed) || !validObservation(value.acknowledged) ||
-                typeof value.retainedReview !== 'boolean') { return undefined; }
-            reminderPaths.add(filePath);
-            largeFileReminders.push([filePath, { observed: { ...value.observed },
-                acknowledged: { ...value.acknowledged }, retainedReview: value.retainedReview }]);
-        }
-
-        if (candidate.scanCoverage !== undefined &&
-            (typeof candidate.scanCoverage !== 'string' || !/^[a-f0-9]{64}$/.test(candidate.scanCoverage))) { return undefined; }
-        const baselineState = candidate.version === 1 ? 'ready' : candidate.baselineState;
-        if (baselineState !== 'building' && baselineState !== 'ready') { return undefined; }
-        if (candidate.baselineStarted !== undefined && typeof candidate.baselineStarted !== 'boolean') { return undefined; }
-
-        const rawHistory = candidate.version === 1 ? [] : candidate.revertHistory;
-        const rawModes = candidate.fileModes ?? [];
-        if (!Array.isArray(rawModes)) { return undefined; }
-        const fileModes: Array<[string, number]> = [];
-        const modePaths = new Set<string>();
-        for (const entry of rawModes) {
-            if (!Array.isArray(entry) || entry.length !== 2 || !snapshotPaths.has(entry[0]) || modePaths.has(entry[0]) ||
-                !Number.isInteger(entry[1]) || entry[1] < 0 || entry[1] > 0o777) { return undefined; }
-            fileModes.push([entry[0], entry[1]]); modePaths.add(entry[0]);
-        }
-        const revertHistory = this.parseRevertHistory(rawHistory, snapshotPaths);
-        if (!revertHistory) { return undefined; }
-
-        const gitContexts = this.parseGitContexts(candidate.version === 1 ? [] : (candidate.gitContexts ?? []), normalizedRoots);
-        if (!gitContexts) { return undefined; }
-
-        const effectiveMonitoringScope = (candidate.version === 4 || candidate.version === 5)
-            ? parseEffectiveMonitoringScope(candidate.effectiveMonitoringScope)
-            : this.createLegacyEffectiveScopeForRoots(normalizedRoots);
-        if (!effectiveMonitoringScope) { return undefined; }
-
-        const parsePathList = (rawList: unknown): string[] | undefined => {
-            if (!Array.isArray(rawList) || rawList.length > this.maxPersistedSnapshots) { return undefined; }
-            const values: string[] = [];
-            const seen = new Set<string>();
-            for (const value of rawList) {
-                if (typeof value !== 'string' || !path.isAbsolute(value) || !isWithinRoot(value) || seen.has(value)) { return undefined; }
-                seen.add(value);
-                values.push(value);
-            }
-            return values;
-        };
-        const retainedReviewPaths = (candidate.version === 4 || candidate.version === 5) ? parsePathList(candidate.retainedReviewPaths) : [];
-        if (!retainedReviewPaths) { return undefined; }
-
-        const rawLegacyWatchExcludeByRoot = (candidate.version === 4 || candidate.version === 5)
-            ? (candidate.legacyWatchExcludeByRoot ?? [])
-            : [];
-        if (!Array.isArray(rawLegacyWatchExcludeByRoot) ||
-            rawLegacyWatchExcludeByRoot.length > this.maxPersistedSnapshots) {
-            return undefined;
-        }
-        const effectiveRootUris = new Set(effectiveMonitoringScope.roots.map(root => root.uri));
-        const legacyWatchExcludeByRoot: Array<[string, string[]]> = [];
-        const legacyPolicyRoots = new Set<string>();
-        for (const entry of rawLegacyWatchExcludeByRoot) {
-            if (!Array.isArray(entry) || entry.length !== 2) { return undefined; }
-            const [rootUri, rawPatterns] = entry;
-            if (typeof rootUri !== 'string' || !effectiveRootUris.has(rootUri) ||
-                legacyPolicyRoots.has(rootUri) || !Array.isArray(rawPatterns) ||
-                rawPatterns.length > this.maxPersistedSnapshots) {
-                return undefined;
-            }
-            const patterns: string[] = [];
-            for (const pattern of rawPatterns) {
-                if (typeof pattern !== 'string' || pattern.length > 1000) { return undefined; }
-                patterns.push(pattern);
-            }
-            legacyPolicyRoots.add(rootUri);
-            legacyWatchExcludeByRoot.push([rootUri, patterns]);
-        }
-
-        const rawCoverageGaps = (candidate.version === 4 || candidate.version === 5) ? candidate.coverageGaps : [];
-        if (!Array.isArray(rawCoverageGaps) || rawCoverageGaps.length > this.maxPersistedSnapshots) { return undefined; }
-        const parseCoverageGapEvidence = (rawEvidence: unknown, expectedKind: 'file' | 'subtree'): CoverageGapEvidence | undefined => {
-            if (!rawEvidence || typeof rawEvidence !== 'object') { return undefined; }
-            const value = rawEvidence as Partial<CoverageGapEvidence>;
-            if (value.targetKind !== expectedKind ||
-                typeof value.reasonCode !== 'string' || value.reasonCode.length === 0 || value.reasonCode.length > 100 ||
-                typeof value.reason !== 'string' || value.reason.length === 0 || value.reason.length > 1000 ||
-                (value.scopeOperationRevision !== undefined &&
-                    (typeof value.scopeOperationRevision !== 'string' || !/^[a-f0-9]{64}$/.test(value.scopeOperationRevision)))) {
-                return undefined;
-            }
-            return { targetKind: expectedKind, reasonCode: value.reasonCode, reason: value.reason,
-                ...(typeof value.scopeOperationRevision === 'string' && /^[a-f0-9]{64}$/.test(value.scopeOperationRevision)
-                    ? {scopeOperationRevision:value.scopeOperationRevision} : {}) };
-        };
-        const coverageGaps: Array<[string, PersistedCoverageGapRecord]> = [];
-        const gapPaths = new Set<string>();
-        for (const entry of rawCoverageGaps) {
-            if (!Array.isArray(entry) || entry.length !== 2) { return undefined; }
-            const [filePath, rawRecord] = entry;
-            if (typeof filePath !== 'string' || !path.isAbsolute(filePath) || gapPaths.has(filePath)) {
-                return undefined;
-            }
-            let record: PersistedCoverageGapRecord | undefined;
-            if (typeof rawRecord === 'string') {
-                if (rawRecord.length === 0 || rawRecord.length > 1000) { return undefined; }
-                record = {
-                    file: { targetKind: 'file', reasonCode: 'legacy-file-gap', reason: rawRecord }
-                };
-            } else if (rawRecord && typeof rawRecord === 'object' &&
-                ((rawRecord as { targetKind?: unknown }).targetKind === 'file' ||
-                    (rawRecord as { targetKind?: unknown }).targetKind === 'subtree')) {
-                const targetKind = (rawRecord as { targetKind: 'file' | 'subtree' }).targetKind;
-                const evidence = parseCoverageGapEvidence(rawRecord, targetKind);
-                if (!evidence) { return undefined; }
-                record = targetKind === 'file' ? { file: evidence } : { subtree: evidence };
-            } else if (rawRecord && typeof rawRecord === 'object') {
-                const rawValue = rawRecord as { file?: unknown; subtree?: unknown };
-                const fileEvidence = rawValue.file === undefined ? undefined : parseCoverageGapEvidence(rawValue.file, 'file');
-                const subtreeEvidence = rawValue.subtree === undefined ? undefined : parseCoverageGapEvidence(rawValue.subtree, 'subtree');
-                if ((rawValue.file !== undefined && !fileEvidence) ||
-                    (rawValue.subtree !== undefined && !subtreeEvidence) ||
-                    (!fileEvidence && !subtreeEvidence &&
-                        (rawRecord as CoverageGapRecord).unprovenDirectoryObservation !== true)) {
-                    return undefined;
-                }
-                record = { file: fileEvidence, subtree: subtreeEvidence };
-            }
-            if (!record) { return undefined; }
-            const unprovenDirectoryObservation=typeof rawRecord==='object' && rawRecord!==null
-                ? (rawRecord as CoverageGapRecord).unprovenDirectoryObservation : undefined;
-            if(unprovenDirectoryObservation!==undefined && unprovenDirectoryObservation!==true){return undefined;}
-            // Older writers encoded source only in selected diagnostics. Migrate
-            // that evidence once; new discovery consults the independent fact.
-            if(unprovenDirectoryObservation || this.legacyUnprovenDirectoryObservation(record)){
-                record.unprovenDirectoryObservation=true;
-            }
-            const importedCoverageRequired = typeof rawRecord === 'object' && rawRecord !== null
-                ? (rawRecord as { importedCoverageRequired?: unknown }).importedCoverageRequired : undefined;
-            if (importedCoverageRequired !== undefined) {
-                if (importedCoverageRequired !== true || !record.subtree) { return undefined; }
-                record.importedCoverageRequired = true;
-            }
-            // A whole-scope Recheck sentinel describes subtree uncertainty,
-            // never a root file or imported-directory ownership. Keep every
-            // other persisted path subject to the strict descendant boundary.
-            const rootRecheckMarker = (candidate.version === 4 || candidate.version === 5) && effectiveMonitoringScope.kind === 'configured' &&
-                normalizedRoots.includes(filePath) && !record.file && !record.importedCoverageRequired &&
-                record.subtree?.reasonCode === 'coverage-recheck-incomplete';
-            const rootObservation=normalizedRoots.includes(filePath) && record.unprovenDirectoryObservation &&
-                !record.file && !record.importedCoverageRequired;
-            if (!isWithinRoot(filePath) && !rootRecheckMarker && !rootObservation) { return undefined; }
-            gapPaths.add(filePath);
-            coverageGaps.push([filePath, record]);
-        }
-
-        let stoppedReviews: StoppedReviewSnapshot[] | undefined;
-        if (candidate.stoppedReviews !== undefined) {
-            const reviewCapacity = new Set([...snapshotPaths, ...opaquePaths, ...unresolvedPaths, ...reminderPaths]).size;
-            if (candidate.version !== 5 || candidate.isRecording || !Array.isArray(candidate.stoppedReviews) ||
-                candidate.stoppedReviews.length > reviewCapacity) { return undefined; }
-            stoppedReviews = [];
-            const paths = new Set<string>();
-            const reminderStates = new Map(largeFileReminders);
-            for (const rawReview of candidate.stoppedReviews) {
-                if (!rawReview || typeof rawReview !== 'object') { return undefined; }
-                const review = rawReview as StoppedReviewSnapshot;
-                if (typeof review.filePath !== 'string' || !path.isAbsolute(review.filePath) ||
-                    !isWithinRoot(review.filePath) || paths.has(review.filePath) ||
-                    (!snapshotPaths.has(review.filePath) && !opaquePaths.has(review.filePath) &&
-                        !unresolvedPaths.has(review.filePath) && !reminderPaths.has(review.filePath)) ||
-                    typeof review.currentContent !== 'string' || typeof review.isDeleted !== 'boolean' ||
-                    !['text', 'opaque', 'unknown'].includes(review.reviewKind) ||
-                    !Number.isFinite(review.timestamp) || !Number.isFinite(new Date(review.timestamp).getTime())) { return undefined; }
-                if (review.reviewKind === 'text' && !snapshotPaths.has(review.filePath)) { return undefined; }
-                if (review.reviewKind === 'opaque' && !snapshotPaths.has(review.filePath) && !opaquePaths.has(review.filePath) &&
-                    (!reminderPaths.has(review.filePath) || !review.largeFileReminder)) { return undefined; }
-                for (const field of ['reviewReason', 'unavailableReason', 'sourceNote'] as const) {
-                    if (review[field] !== undefined && (typeof review[field] !== 'string' || review[field]!.length > 4000)) { return undefined; }
-                }
-                for (const field of ['baselineExists', 'currentExists'] as const) {
-                    if (review[field] !== undefined && typeof review[field] !== 'boolean') { return undefined; }
-                }
-                for (const field of ['baselineSize', 'currentSize'] as const) {
-                    if (review[field] !== undefined && (!Number.isSafeInteger(review[field]) || review[field]! < 0)) { return undefined; }
-                }
-                for (const field of ['baselineFingerprint', 'currentFingerprint'] as const) {
-                    if (review[field] !== undefined && (typeof review[field] !== 'string' || !/^[a-f0-9]{64}$/.test(review[field]!))) { return undefined; }
-                }
-                if (review.currentExists !== undefined && review.currentExists === review.isDeleted) { return undefined; }
-                if (review.largeFileReminder !== undefined && (!review.largeFileReminder ||
-                    typeof review.largeFileReminder.pending !== 'boolean' || typeof review.largeFileReminder.retainedReview !== 'boolean' ||
-                    typeof review.largeFileReminder.currentExists !== 'boolean' ||
-                    (review.largeFileReminder.currentSize !== undefined &&
-                        (!Number.isSafeInteger(review.largeFileReminder.currentSize) || review.largeFileReminder.currentSize < 0)))) { return undefined; }
-                const reminder = reminderStates.get(review.filePath);
-                if (review.largeFileReminder && (!reminder ||
-                    review.largeFileReminder.pending !== !this.sameLargeObservation(reminder.observed, reminder.acknowledged) ||
-                    review.largeFileReminder.retainedReview !== reminder.retainedReview ||
-                    review.largeFileReminder.currentExists !== reminder.observed.exists ||
-                    review.largeFileReminder.currentSize !== reminder.observed.size)) { return undefined; }
-                const { filePath, currentContent, isDeleted, reviewKind, reviewReason, unavailableReason, sourceNote,
-                    baselineExists, currentExists, baselineSize, currentSize, baselineFingerprint, currentFingerprint,
-                    largeFileReminder, timestamp } = review;
-                stoppedReviews.push({ filePath, currentContent, isDeleted, reviewKind, reviewReason, unavailableReason, sourceNote,
-                    baselineExists, currentExists, baselineSize, currentSize, baselineFingerprint, currentFingerprint,
-                    largeFileReminder, timestamp });
-                paths.add(filePath);
-            }
-        } else if (candidate.version === 5 && !candidate.isRecording) { return undefined; }
-
-        if (candidate.suppressedResourceBloom !== undefined &&
-            (typeof candidate.suppressedResourceBloom !== 'string' || !/^[0-9a-f]{4096}$/.test(candidate.suppressedResourceBloom))) { return undefined; }
-        return {
-            suppressedResourceBloom: candidate.suppressedResourceBloom as string | undefined,
-            version: candidate.version === 5 ? 5 : 4,
-            stoppedReviews,
-            isRecording: candidate.isRecording,
-            migratedFromV1: candidate.version === 1,
-            baselineState,
-            baselineStarted: candidate.baselineStarted,
-            scanCoverage: candidate.version !== 1 ? candidate.scanCoverage as string | undefined : undefined,
-            workspaceRoots: normalizedRoots,
-            effectiveMonitoringScope,
-            retainedReviewPaths,
-            coverageGaps,
-            legacyWatchExcludeByRoot,
-            fileSnapshots,
-            fileModes,
-            baselineExistingFiles,
-            unresolvedBaselineFiles,
-            opaqueBaselineFiles,
-            largeFileReminders,
-            revertHistory,
-            gitContexts
-        };
-    }
-
-    private parseGitContexts(raw: unknown, workspaceRoots: string[]): GitContextSnapshot[] | undefined {
-        if (!Array.isArray(raw)) { return undefined; }
-        const contexts: GitContextSnapshot[] = [];
-        const seenRoots = new Set<string>();
-        const overlapsWorkspace = (repoRoot: string): boolean => workspaceRoots.some(workspaceRoot => {
-            const workspaceRelative = path.relative(repoRoot, workspaceRoot);
-            const repoRelative = path.relative(workspaceRoot, repoRoot);
-            const within = (relative: string) => relative === '' ||
-                (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-            return within(workspaceRelative) || within(repoRelative);
-        });
-        for (const candidate of raw) {
-            if (!candidate || typeof candidate !== 'object') { return undefined; }
-            const value = candidate as Partial<GitContextSnapshot>;
-            if (typeof value.repoRoot !== 'string' || !path.isAbsolute(value.repoRoot) || seenRoots.has(value.repoRoot) ||
-                (value.kind !== 'repository' && value.kind !== 'submodule' && value.kind !== 'worktree') ||
-                (value.headName !== undefined && typeof value.headName !== 'string') ||
-                (value.headCommit !== undefined && typeof value.headCommit !== 'string') ||
-                typeof value.detached !== 'boolean' || typeof value.inProgress !== 'boolean' || !overlapsWorkspace(value.repoRoot)) {
-                return undefined;
-            }
-            seenRoots.add(value.repoRoot);
-            contexts.push(value as GitContextSnapshot);
-        }
-        return contexts;
-    }
-
-    private parseRevertHistory(raw: unknown, snapshotPaths: Set<string>): PersistedRevertRecord[] | undefined {
-        if (!Array.isArray(raw) || raw.length > this.maxRevertHistory) { return undefined; }
-        const records: PersistedRevertRecord[] = [];
-        for (const candidate of raw) {
-            if (!candidate || typeof candidate !== 'object') { return undefined; }
-            const value = candidate as { id?: unknown; createdAt?: unknown; items?: unknown };
-            if (typeof value.id !== 'string' || typeof value.createdAt !== 'string' || !Array.isArray(value.items) || value.items.length === 0) {
-                return undefined;
-            }
-            const items: PersistedRevertItem[] = [];
-            for (const rawItem of value.items) {
-                if (!rawItem || typeof rawItem !== 'object') { return undefined; }
-                const item = rawItem as Partial<PersistedRevertItem>;
-                const validState = (state: unknown): state is PersistedFileState => !!state && typeof state === 'object' &&
-                    typeof (state as PersistedFileState).exists === 'boolean' && typeof (state as PersistedFileState).content === 'string' &&
-                    ((state as PersistedFileState).mode === undefined || (Number.isInteger((state as PersistedFileState).mode) &&
-                        (state as PersistedFileState).mode! >= 0 && (state as PersistedFileState).mode! <= 0o777));
-                if (typeof item.filePath !== 'string' || !snapshotPaths.has(item.filePath) ||
-                    typeof item.baselineRevision !== 'string' || !validState(item.before) || !validState(item.after) ||
-                    (item.saveMode !== 'disk' && item.saveMode !== 'buffer')) { return undefined; }
-                items.push(item as PersistedRevertItem);
-            }
-            records.push({ id: value.id, createdAt: value.createdAt, items });
-        }
-        return records;
     }
 
     private sameExistingFilesystemEntry(left: string, right: string): boolean {
@@ -5920,15 +5351,6 @@ export class DiffTracker {
         directory:string, reasonCode:string, reason:string, schedule=true, scopeOperationRevision?:string
     ): void {
         this.setSubtreeCoverageGap(directory,reasonCode,reason,schedule,scopeOperationRevision,true);
-    }
-
-    private legacyUnprovenDirectoryObservation(record:CoverageGapRecord): boolean {
-        if(record.file?.reasonCode==='coverage-recheck-incomplete' && record.file.reason===DEFERRED_RECHECK_REASON){return true;}
-        const evidence=record.subtree;
-        return !!evidence && (evidence.reasonCode.startsWith('supplemental-watcher-') ||
-            evidence.reasonCode==='directory-runtime-coverage-gap' || evidence.reasonCode==='directory-scan-coverage-gap' ||
-            evidence.reason===DEFERRED_RECHECK_REASON || evidence.reason.startsWith(DIRECTORY_PUBLICATION_REASON) ||
-            (evidence.reasonCode===this.importedCoverageRestartCode && evidence.reason!==this.importedCoverageRestartReason));
     }
 
     private hasCoverageDiagnostics(): boolean {
@@ -6441,7 +5863,7 @@ export class DiffTracker {
                     } else {
                         return failed(error.message);
                     }
-                } else if (!this.isFileNotFound(error)) {
+                } else if (!isFileNotFound(error)) {
                     rememberUnreadable(folder, directory, error);
                 }
             }
@@ -6578,7 +6000,7 @@ export class DiffTracker {
                 if (targetError) { throw new Error(targetError); }
                 let stat: fs.Stats | undefined;
                 try { stat = fs.lstatSync(target); }
-                catch (error) { if (!this.isFileNotFound(error)) { throw error; } }
+                catch (error) { if (!isFileNotFound(error)) { throw error; } }
                 if (!stat) {
                     if (!eligible(target)) { continue; }
                     if (this.hasDirtyDocument(target)) {
@@ -6668,7 +6090,7 @@ export class DiffTracker {
             if (stat.isFile()) { return 'file'; }
             return 'other';
         } catch (error) {
-            if (this.isFileNotFound(error)) { return 'missing'; }
+            if (isFileNotFound(error)) { return 'missing'; }
             throw error;
         }
     }
@@ -6833,13 +6255,13 @@ export class DiffTracker {
                     }
                 }
             } catch (error) {
-                if (this.isFileNotFound(error)) { continue; }
+                if (isFileNotFound(error)) { continue; }
                 throw error;
             } finally {
                 if (handle) {
                     try { handle.closeSync(); }
                     catch (error) {
-                        if (!this.isFileNotFound(error)) { throw error; }
+                        if (!isFileNotFound(error)) { throw error; }
                     }
                 }
             }
@@ -7823,11 +7245,11 @@ export class DiffTracker {
             if (!await this.flushPersistState(false, transaction, true)) {
                 throw new Error('Configured monitoring scope could not be prepared durably');
             }
-            if (!scopeContextStillCurrent()) {
+            if (!transaction.durablyCommitted && !scopeContextStillCurrent()) {
                 throw new Error('Monitoring scope or workspace context changed after durable preparation');
             }
             notifyScopeProgress(reportProgress,{phase:'committing'});
-            if (!await this.commitPreparedScopePersistence(transaction)) {
+            if (!transaction.durablyCommitted && !await this.commitPreparedScopePersistence(transaction)) {
                 throw new Error('Configured monitoring scope could not cross the durable commit barrier');
             }
             this.commitSupplementalCoverageTargets(supplementalCoveragePlan.targets);
@@ -8017,8 +7439,8 @@ export class DiffTracker {
         // Keep the durable obligation: configured and legacy Start still need to
         // reacquire direct owners before claiming fresh recording coverage.
         if (this.isRecording || this.baselineBuilding || !this.snapshotInitialized ||
-            evidence.targetKind !== 'subtree' || evidence.reasonCode !== this.importedCoverageRestartCode ||
-            evidence.reason !== this.importedCoverageRestartReason ||
+            evidence.targetKind !== 'subtree' || evidence.reasonCode !== IMPORTED_COVERAGE_RESTART_CODE ||
+            evidence.reason !== IMPORTED_COVERAGE_RESTART_REASON ||
             !this.importedCoverageObligations.has(targetPath)) { return false; }
         return this.fileSnapshots.size === 0 && this.baselineExistingFiles.size === 0 &&
             this.unresolvedBaselineFiles.size === 0 && this.opaqueBaselineFiles.size === 0 &&
@@ -8255,7 +7677,51 @@ export class DiffTracker {
 
     public isRecoveryBlocked(): boolean { return this.recoveryBlocked; }
 
-    public retrySavedSessionRecovery(): Promise<SavedSessionRecoveryRetryResult> {
+    public isSqliteUnavailable(): boolean { return this.sessionStore.driverUnavailable; }
+
+    private cleanupAllowed(): boolean {
+        return this.cleanupRestored && !this.disposed && !this.recoveryBlocked && !this.persistenceFailed &&
+            !this.savedSessionRetryActive && !this.archiveRestoreTask && !this.baselineTransaction &&
+            !this.baselineBuilding && this.activeScopeApplications === 0 && this.restoringEpoch === undefined;
+    }
+
+    public async offerLegacyCleanup(): Promise<boolean> {
+        return this.cleanupAllowed() && this.sessionStore.offerCleanup();
+    }
+
+    public async previewLegacyCleanup(): Promise<CleanupPreview | undefined> {
+        if (!this.cleanupAllowed() || this.recoveryActionRunning) { return undefined; }
+        const epoch = this.sessionEpoch;
+        const preview = await this.sessionStore.previewCleanup();
+        return this.cleanupAllowed() && this.isCurrentEpoch(epoch) ? preview : undefined;
+    }
+
+    public cleanupLegacyCopies(token: string, epoch: number): Promise<CleanupResult> {
+        const current = () => this.isCurrentEpoch(epoch) && this.cleanupAllowed();
+        return this.queueRecoveryAction(async () => {
+            await this.persistStateWriteQueue;
+            if (!current()) { throw new Error('Saved review changed during confirmation'); }
+            return this.sessionStore.cleanup(token, current);
+        });
+    }
+
+    private canRepairControl(epoch: number): boolean {
+        return this.isCurrentEpoch(epoch) && this.recoveryBlocked && this.sessionStore.blocked &&
+            !this.recoveryRequiresReload && !this.isRecording && !this.workspaceContextChanged &&
+            !this.baselineTransaction && !this.archiveRestoreTask && this.restoringEpoch === undefined &&
+            this.coverageRecheckEpoch === undefined && this.activeScopeApplications === 0;
+    }
+
+    public async previewStorageRepair(): Promise<(RepairPreview & { epoch: number }) | undefined> {
+        const epoch = this.sessionEpoch;
+        if (!this.canRepairControl(epoch) || this.savedSessionRetryActive || this.recoveryActionRunning) { return undefined; }
+        const preview = await this.sessionStore.previewRepair();
+        return preview && this.canRepairControl(epoch) ? { ...preview, epoch } : undefined;
+    }
+
+    public retrySavedSessionRecovery(
+        repair?: { token: string; epoch: number; current: () => boolean }
+    ): Promise<SavedSessionRecoveryRetryResult> {
         const status = this.getMonitoringLifecycleStatus();
         if (!status.recoveryBlocked || status.disposed || status.recoveryRequiresReload || status.recoveryRetryActive ||
             status.baselineTransactionActive || this.archiveRestoreTask || this.coverageRecheckEpoch !== undefined) {
@@ -8268,6 +7734,19 @@ export class DiffTracker {
             if (!this.isCurrentEpoch(epoch) || !this.recoveryBlocked || this.baselineTransaction || this.archiveRestoreTask) {
                 return {status:'conflict' as const,reason:'Saved review recovery changed before retry began. Existing review and storage are preserved.'};
             }
+            if (repair) {
+                const current = () => this.canRepairControl(repair.epoch) && repair.current();
+                try {
+                    if (!current()) { throw new Error('Review changed during confirmation'); }
+                    await this.sessionStore.repairControl(repair.token, current);
+                } catch {
+                    return { status: 'blocked' as const,
+                        reason: 'Storage marker repair could not be confirmed. Preserve extension storage and retry recovery.' };
+                }
+                if (!this.isCurrentEpoch(epoch)) {
+                    return {status:'conflict' as const,reason:'Saved review recovery was superseded by a recording lifecycle change.'};
+                }
+            }
             const restoration = this.restorePersistedState();
             const restoreEpoch = this.sessionEpoch;
             const outcome = await restoration;
@@ -8277,6 +7756,11 @@ export class DiffTracker {
             // A successful retry restores review in paused mode. Starting a new
             // baseline still needs the current scope and replacement confirmations.
             if (this.isRecording) { this.stopRecording(); }
+            if (repair && outcome === 'absent' && this.sessionStore.incremental && this.storageLoaded) {
+                this.recoveryBlocked = false;
+                this.persistenceIssue = undefined;
+                return { status: 'absent' as const, reason: 'Storage marker repaired. This workspace has no saved review.' };
+            }
             if (outcome === 'blocked' || outcome === 'absent') {
                 return {status:outcome,reason:this.persistenceIssue ?? 'No recoverable saved review was found. Preserve extension storage before considering a separate discard.'};
             }
@@ -8315,10 +7799,8 @@ export class DiffTracker {
             return true;
         }
         try {
-            for (const name of [this.persistedStateFileName, this.persistedStateTempFileName, this.persistedStateBackupFileName, this.persistenceFailureFileName, this.archiveRestoreIntentFileName, this.keepIntentFileName, this.preKeepFileName]) {
-                const uri = this.getPersistedStateUri(name);
-                if (uri) { await this.deletePersistedFile(uri); }
-            }
+            await this.sessionStore.discardRecoveryState();
+            this.storageLoaded = true;
             this.recoveryBlocked = false;
             this.recoveryRequiresReload = false;
             this.persistenceFailed = false;
@@ -8780,7 +8262,7 @@ export class DiffTracker {
                     const scanRoot = rootInsideTarget ? rootPath : target;
                     let stat: fs.Stats | undefined;
                     try { stat = fs.lstatSync(scanRoot); }
-                    catch (error) { if (!this.isFileNotFound(error)) { throw error; } }
+                    catch (error) { if (!isFileNotFound(error)) { throw error; } }
                     if (!stat) { continue; }
                     if (stat.isSymbolicLink()) { continue; }
                     if (stat.isFile()) {
@@ -9078,7 +8560,7 @@ export class DiffTracker {
         try {
             mayHaveDescendants = !fs.lstatSync(path.join(folder.uri.fsPath, ...rel.split('/'))).isFile();
         } catch (error) {
-            if (!this.isFileNotFound(error)) { return true; }
+            if (!isFileNotFound(error)) { return true; }
         }
         if (!mayHaveDescendants) { return false; }
         const matcher = ignore({ ignorecase: !identity.caseSensitive }).add(pattern);
@@ -9108,7 +8590,7 @@ export class DiffTracker {
         if (literalPrefix.length === 0) { return undefined; }
         const target = path.join(folder.uri.fsPath, ...literalPrefix);
         try { return fs.lstatSync(target).isDirectory() ? path.resolve(target) : undefined; }
-        catch (error) { return this.isFileNotFound(error) && this.canPlanMissingSupplementalTarget(target) ? path.resolve(target) : undefined; }
+        catch (error) { return isFileNotFound(error) && this.canPlanMissingSupplementalTarget(target) ? path.resolve(target) : undefined; }
     }
 
     private supplementalTargetForConfiguredInclude(
@@ -9121,7 +8603,7 @@ export class DiffTracker {
             // include does not authorize promoting its parent/siblings here.
             return fs.lstatSync(included).isDirectory() && !this.validateResourceTarget(included)
                 ? included : undefined;
-        } catch (error) { return this.isFileNotFound(error) && this.canPlanMissingSupplementalTarget(included) ? included : undefined; }
+        } catch (error) { return isFileNotFound(error) && this.canPlanMissingSupplementalTarget(included) ? included : undefined; }
     }
 
     private configuredSupplementalCoveragePlan(
@@ -9746,7 +9228,7 @@ export class DiffTracker {
         let infoStat: fs.Stats | undefined;
         try { infoStat = fs.lstatSync(info); }
         catch (error) {
-            if (!this.isFileNotFound(error)) { throw error; }
+            if (!isFileNotFound(error)) { throw error; }
         }
         if (infoStat) {
             const text = await this.readBudgetedIgnoreFile(vscode.Uri.file(info), rootPath, budget);
@@ -9785,7 +9267,7 @@ export class DiffTracker {
             const policyPath = path.join(directory, '.gitignore');
             let policyStat: fs.Stats | undefined;
             try { policyStat = fs.lstatSync(policyPath); }
-            catch (error) { if (!this.isFileNotFound(error)) { throw error; } }
+            catch (error) { if (!isFileNotFound(error)) { throw error; } }
             if (policyStat?.isFile() || policyStat?.isSymbolicLink()) {
                 const uri = vscode.Uri.file(policyPath);
                 const disposition = this.excludedIgnoreFileDisposition(
@@ -9840,7 +9322,7 @@ export class DiffTracker {
                 }
             } catch (error) {
                 if (error instanceof IgnoreDiscoveryError) { throw error; }
-                if (this.isFileNotFound(error)) { continue; }
+                if (isFileNotFound(error)) { continue; }
                 if (!budget.onUnreadableDirectory) { throw error; }
                 budget.onUnreadableDirectory(directory, error);
             } finally { if (handle) { handle.closeSync(); } }
@@ -9961,7 +9443,7 @@ export class DiffTracker {
             !isHardUnmonitorableRelativePath(hardBoundaryPath, rootIdentity, false, identityBudget) &&
             isHardUnmonitorableRelativePath(hardBoundaryPath, rootIdentity, true, identityBudget)) {
             try { hardBoundaryDirectory = fs.lstatSync(uri.fsPath).isDirectory(); }
-            catch (error) { if (!this.isFileNotFound(error)) { return true; } }
+            catch (error) { if (!isFileNotFound(error)) { return true; } }
         }
         if (isHardUnmonitorableRelativePath(
             hardBoundaryPath,
@@ -10201,7 +9683,7 @@ export class DiffTracker {
                             const stat = await vscode.workspace.fs.stat(uri);
                             if (stat.type & vscode.FileType.Directory) { state = 'directory'; }
                         } catch (error) {
-                            if (this.isFileNotFound(error)) { state = 'missing'; }
+                            if (isFileNotFound(error)) { state = 'missing'; }
                         }
                     }
                     if (!this.isCurrentEpoch(epoch)) { return; }
@@ -10450,15 +9932,16 @@ export class DiffTracker {
                 ? this.validateCandidatePersistenceProjection(persistenceBudget)
                 : undefined;
             if (!await this.flushPersistState(true, transaction) || !this.isCurrentEpoch(epoch)) { return false; }
+            if (transaction?.durablyCommitted) { break; }
             const projectionAfter = persistenceBudget
                 ? this.validateCandidatePersistenceProjection(persistenceBudget)
                 : undefined;
             evidenceChangedDuringFlush = projectionBefore !== projectionAfter;
         } while (version !== this.baselineCompletionVersion || evidenceChangedDuringFlush);
-        if (transaction?.valid && !transaction.valid()) { return false; }
-        if (transaction?.baselineRecovery) {
+        if (!transaction?.durablyCommitted && transaction?.valid && !transaction.valid()) { return false; }
+        if (transaction?.baselineRecovery && !transaction.durablyCommitted) {
             if (!this.commitPreparedBaselineAcceptancePersistence(transaction)) { return false; }
-        } else if (transaction?.commitValid &&
+        } else if (!transaction?.durablyCommitted && transaction?.commitValid &&
             (!transaction.commitValid() || (transaction.valid && !transaction.valid()))) { return false; }
         // Start/Reset still have coverage reconciliation and its save barrier
         // to finish. Their caller publishes Ready only after ending the owning
@@ -10471,11 +9954,6 @@ export class DiffTracker {
         return true;
     }
 
-    private isFileNotFound(error: unknown): boolean {
-        const code = (error as { code?: string } | undefined)?.code;
-        return code === 'FileNotFound' || code === 'ENOENT';
-    }
-
     private largeFileState(size: number): CurrentFileState {
         return { kind: 'unavailable', reasonCode: 'large-file-reminder-only', targetKind: 'file', size,
             reason: 'File exceeds 64 MiB; only path, existence and size are observed. Content is not read or verified.' };
@@ -10484,10 +9962,6 @@ export class DiffTracker {
     private isLargeFileState(state: CurrentFileState): state is Extract<CurrentFileState, { kind: 'unavailable' }> & { size: number } {
         return state.kind === 'unavailable' && state.reasonCode === 'large-file-reminder-only' &&
             Number.isSafeInteger(state.size) && state.size! > this.maxFullContentBytes;
-    }
-
-    private sameLargeObservation(left: LargeFileObservation, right: LargeFileObservation): boolean {
-        return left.exists === right.exists && left.size === right.size;
     }
 
     private initialLargeReminder(filePath: string, size: number, quiet = false): LargeFileReminderState {
@@ -10506,7 +9980,7 @@ export class DiffTracker {
     private publishLargeFileReminder(filePath: string): void {
         const entry = this.largeFileReminders.get(filePath);
         if (!entry) { return; }
-        const pending = !this.sameLargeObservation(entry.observed, entry.acknowledged);
+        const pending = !sameLargeObservation(entry.observed, entry.acknowledged);
         const previous = this.trackedChanges.get(filePath);
         this.lineChanges.delete(filePath);
         this.markLineChangesUpdated(filePath);
@@ -10546,7 +10020,7 @@ export class DiffTracker {
                 }
                 this.largeFileReminders.set(filePath, this.initialLargeReminder(filePath, state.kind === 'missing' ? 0 : state.size!));
                 this.schedulePersistState();
-            } else if (!this.sameLargeObservation(previous.observed, observed)) {
+            } else if (!sameLargeObservation(previous.observed, observed)) {
                 this.largeFileReminders.set(filePath, { ...previous, observed });
                 this.schedulePersistState();
             }
@@ -10587,7 +10061,7 @@ export class DiffTracker {
                 return true;
             }
         } catch (error) {
-            if (this.isFileNotFound(error) && this.largeFileReminders.has(filePath)) {
+            if (isFileNotFound(error) && this.largeFileReminders.has(filePath)) {
                 this.reconcileLargeFileReminder(filePath, { kind: 'missing' });
                 return true;
             }
@@ -10599,7 +10073,7 @@ export class DiffTracker {
         filePath = this.canonicalTrackingPath(filePath);
         if (this.runtimeCreationPublications.has(filePath)) { return undefined; }
         const entry = this.largeFileReminders.get(filePath);
-        if (!entry || this.disposed || this.sameLargeObservation(entry.observed, entry.acknowledged)) { return undefined; }
+        if (!entry || this.disposed || sameLargeObservation(entry.observed, entry.acknowledged)) { return undefined; }
         let instance = this.largeReminderInstances.get(entry);
         if (instance === undefined) { instance = this.nextLargeReminderInstance++; this.largeReminderInstances.set(entry, instance); }
         return { filePath, epoch: this.sessionEpoch, reviewRevision: String(instance) };
@@ -10622,7 +10096,7 @@ export class DiffTracker {
                 try {
                     const stat = fs.statSync(filePath);
                     return stat.isFile() && previous.observed.exists && stat.size === previous.observed.size;
-                } catch (error) { return this.isFileNotFound(error) && !previous.observed.exists; }
+                } catch (error) { return isFileNotFound(error) && !previous.observed.exists; }
             };
             if (!matchesDisk()) {
                 if (this.isRecording) { await this.readFileAndUpdate(filePath, vscode.Uri.file(filePath)); }
@@ -10695,7 +10169,7 @@ export class DiffTracker {
             }
             return this.largeFileState(current.size);
         } catch (error) {
-            return this.isFileNotFound(error) ? { kind: 'missing' }
+            return isFileNotFound(error) ? { kind: 'missing' }
                 : { kind: 'unavailable', reason: 'File cannot be read (access or provider error)' };
         }
     }
@@ -10758,7 +10232,7 @@ export class DiffTracker {
         } catch (error) {
             const largeSize = (error as { largeFileSize?: number })?.largeFileSize;
             if (largeSize !== undefined) { return this.recheckLargeFileMetadata(uri.fsPath, largeSize); }
-            return this.isFileNotFound(error)
+            return isFileNotFound(error)
                 ? { kind: 'missing' }
                 : { kind: 'unavailable', reason: 'File cannot be read (access or provider error)' };
         }
@@ -10791,7 +10265,7 @@ export class DiffTracker {
         const existingUnresolvedReason = this.unresolvedBaselineFiles.get(filePath);
         const preservedUncertaintyReason = existingUnresolvedReason &&
             (existingUnresolvedReason !== textFilterReadRaceReason || reason === readRaceReason || reason === textFilterReadRaceReason) &&
-            !this.isStableUnsupportedBaselineReason(existingUnresolvedReason) &&
+            !isStableUnsupportedBaselineReason(existingUnresolvedReason) &&
             !this.isBinaryUnavailableReason(existingUnresolvedReason)
             ? existingUnresolvedReason
             : undefined;
@@ -10820,7 +10294,7 @@ export class DiffTracker {
             isDeleted: previous?.isDeleted ?? false,
             reviewKind: 'unknown',
             largeFileReminder: reminder ? {
-                pending: !this.sameLargeObservation(reminder.observed, reminder.acknowledged),
+                pending: !sameLargeObservation(reminder.observed, reminder.acknowledged),
                 retainedReview: true, currentExists: reminder.observed.exists, currentSize: reminder.observed.size
             } : undefined,
             reviewReason: effectiveReason,
@@ -11013,15 +10487,8 @@ export class DiffTracker {
             committed ? undefined : 'Cleanup was not saved; the prior review was preserved');
     }
 
-    private isStableUnsupportedBaselineReason(reason: string): boolean {
-        return reason === 'File exceeds the 5 MiB limit' ||
-            reason === 'UTF-8 BOM files require encoding preservation and are read-only in this version' ||
-            reason === 'Binary content is unsupported' ||
-            reason === 'Unsupported text encoding (expected UTF-8)';
-    }
-
     private isStableUnsupportedState(state: CurrentFileState): state is Extract<CurrentFileState, { kind: 'unavailable' }> & { size: number; mtime: number } {
-        return state.kind === 'unavailable' && this.isStableUnsupportedBaselineReason(state.reason) &&
+        return state.kind === 'unavailable' && isStableUnsupportedBaselineReason(state.reason) &&
             typeof state.size === 'number' && Number.isFinite(state.size) &&
             typeof state.mtime === 'number' && Number.isFinite(state.mtime);
     }
@@ -11359,7 +10826,7 @@ export class DiffTracker {
                 this.unresolvedBaselineFiles.has(filePath) || this.opaqueBaselineFiles.has(filePath) ||
                 this.largeFileReminders.has(filePath)) { return []; }
             try { if (!fs.lstatSync(filePath).isFile()) { this.queueRestoreEvent(uri,'change',true);return []; } }
-            catch(error) { if (!this.isFileNotFound(error)) { this.queueRestoreEvent(uri,'change',true);return []; } }
+            catch(error) { if (!isFileNotFound(error)) { this.queueRestoreEvent(uri,'change',true);return []; } }
             const plan=this.planRestoredAddition(filePath,contextCurrent?.() ?? false);
             if (publicationBudget) { this.consumeCandidatePersistenceBudget(filePath,plan,publicationBudget); }
             return [{filePath,plan}];
@@ -11618,7 +11085,7 @@ export class DiffTracker {
             // the new directory. Classify metadata only; coverage still needs
             // the existing watch/scan/persistence proof. Permission failures
             // continue through the normal unavailable-file reader.
-            if (this.isFileNotFound(error)) {
+            if (isFileNotFound(error)) {
                 try { return fs.lstatSync(uri.fsPath).isDirectory(); }
                 catch { /* The normal reader retains the actual failure. */ }
             }
@@ -12414,7 +11881,7 @@ export class DiffTracker {
                                 if ((evidence?.reasonCode === 'supplemental-watcher-directory-change-gap' ||
                                     evidence?.reasonCode === 'supplemental-watcher-identity-gap' ||
                                     evidence?.reasonCode === 'supplemental-watcher-target-missing-gap' ||
-                                    evidence?.reasonCode === this.importedCoverageRestartCode ||
+                                    evidence?.reasonCode === IMPORTED_COVERAGE_RESTART_CODE ||
                                     (evidence?.reasonCode === 'coverage-recheck-incomplete' && evidence.reason.startsWith(DIRECTORY_PUBLICATION_REASON)) ||
                                     evidence?.reasonCode === 'directory-runtime-coverage-gap' ||
                                     evidence?.reasonCode === 'directory-scan-coverage-gap') &&
@@ -13122,7 +12589,7 @@ export class DiffTracker {
             const content = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
             return this.revision(content, true) === review.currentRevision && (!doc || doc.getText() === content);
         } catch (error) {
-            return this.isFileNotFound(error) && this.revision('', false) === review.currentRevision;
+            return isFileNotFound(error) && this.revision('', false) === review.currentRevision;
         }
     }
 
@@ -13283,54 +12750,6 @@ export class DiffTracker {
             .sort((left, right) => left.repoRoot.localeCompare(right.repoRoot));
     }
 
-    private cleanupResolvedBaselineBackup(): void {
-        const intent = this.getPersistedStateUri(this.keepIntentFileName);
-        const backup = this.getPersistedStateUri(this.preKeepFileName);
-        if (!intent || !backup || intent.scheme !== 'file' || backup.scheme !== 'file') { return; }
-        try {
-            try { fs.statSync(intent.fsPath); return; }
-            catch (error) { if (!this.isFileNotFound(error)) { return; } }
-            fs.unlinkSync(backup.fsPath);
-        } catch (error) {
-            // Cleanup is not part of the durable commit. An orphan without an
-            // intent is inert and retried at startup; never undo a saved Keep.
-            if (!this.isFileNotFound(error)) { console.warn('Could not remove resolved baseline acceptance backup.', error); }
-        }
-    }
-
-    private readBaselineAcceptanceIntent() {
-        return this.readBaselineRollbackIntent(this.keepIntentFileName, this.preKeepFileName, 'Baseline acceptance');
-    }
-
-    private readArchiveRestoreIntent() {
-        return this.readBaselineRollbackIntent(this.archiveRestoreIntentFileName, this.preRestoreFileName, 'Archived review');
-    }
-
-    private async readBaselineRollbackIntent(intentFileName: string, backupFileName: string, operation: string): Promise<
-        { kind: 'absent' } | { kind: 'invalid'; reason: string } |
-        { kind: 'valid'; state: PersistedTrackerState }
-    > {
-        const intentUri = this.getPersistedStateUri(intentFileName);
-        const backupUri = this.getPersistedStateUri(backupFileName);
-        if (!intentUri || !backupUri) { return { kind: 'absent' }; }
-        try {
-            const bytes = await vscode.workspace.fs.readFile(intentUri);
-            if (bytes.byteLength > 1024) { throw new Error('Invalid restore marker size'); }
-            const intent = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-            if (intent?.version !== 1 || !/^[a-f0-9]{64}$/.test(intent.backupSha256)) {
-                throw new Error('Invalid restore marker');
-            }
-            const backup = await this.readPersistedCandidate(backupUri, true);
-            if (backup.kind !== 'valid' || backup.digest !== intent.backupSha256) {
-                throw new Error('The complete pre-restore safety backup cannot be verified');
-            }
-            return { kind: 'valid', state: backup.state };
-        } catch (error) {
-            if (this.isFileNotFound(error)) { return { kind: 'absent' }; }
-            return { kind: 'invalid', reason: `${operation} recovery is blocked; preserve extension storage: ${String(error)}` };
-        }
-    }
-
     private archivedReviewConflict(state: PersistedTrackerState): string | undefined {
         if (this.disposed || this.gitContextPending || this.recoveryBlocked || this.persistenceFailed ||
             !this.snapshotInitialized || this.baselineBuilding || this.restoringEpoch !== undefined ||
@@ -13397,14 +12816,13 @@ export class DiffTracker {
     }
 
     public async previewArchivedGitReview(): Promise<ArchivedGitReviewPreview> {
-        const archiveUri = this.getPersistedStateUri(this.persistedStateArchiveFileName);
-        if (!archiveUri) { return { status: 'refused', reason: 'Extension-host workspace storage is unavailable.' }; }
+        if (!this.storageUri) { return { status: 'refused', reason: 'Extension-host workspace storage is unavailable.' }; }
         if (this.archiveRestoreTask) { return { status: 'refused', reason: 'An archived review restore is already in progress.' }; }
-        const intent = await this.readArchiveRestoreIntent();
+        const intent = await this.sessionStore.readIntent('restore');
         if (intent.kind !== 'absent') {
             return { status: 'refused', reason: 'An interrupted restore needs recovery. Reload this extension host; the archive and pre-restore backup are preserved.' };
         }
-        const archive = await this.readPersistedCandidate(archiveUri, true);
+        const archive = await this.sessionStore.readArchive();
         if (archive.kind === 'absent') {
             return { status: 'missing', reason: 'No archived Git review exists in this extension host’s workspace storage. Archive and Rebuild keeps only the most recent archive.' };
         }
@@ -13444,17 +12862,14 @@ export class DiffTracker {
     }
 
     private async performArchivedGitReviewRestore(token: string): Promise<ArchivedGitReviewRestoreResult> {
-        const archiveUri = this.getPersistedStateUri(this.persistedStateArchiveFileName);
-        const backupUri = this.getPersistedStateUri(this.preRestoreFileName);
-        const intentUri = this.getPersistedStateUri(this.archiveRestoreIntentFileName);
-        if (!archiveUri || !backupUri || !intentUri) { return { status: 'refused', reason: 'Extension storage is unavailable.' }; }
-        const archive = await this.readPersistedCandidate(archiveUri, true);
+        if (!this.storageUri) { return { status: 'refused', reason: 'Extension storage is unavailable.' }; }
+        const archive = await this.sessionStore.readArchive();
         if (archive.kind !== 'valid') { return { status: 'refused', reason: 'The approved archive is no longer readable. Nothing was replaced.' }; }
         const conflict = this.archivedReviewConflict(archive.state);
         if (conflict || token !== this.archivedReviewToken(archive.digest)) {
             return { status: 'refused', reason: conflict ?? 'The archive or current review changed after preview. Preview and confirm again.' };
         }
-        if ((await this.readArchiveRestoreIntent()).kind !== 'absent') {
+        if ((await this.sessionStore.readIntent('restore')).kind !== 'absent') {
             return { status: 'refused', reason: 'An earlier restore needs recovery; reload the extension host first.' };
         }
         if (!await this.flushPendingPersistence()) { return { status: 'failed', reason: 'The complete current session could not be saved; nothing was replaced.' }; }
@@ -13463,8 +12878,7 @@ export class DiffTracker {
         }
         const previousState = this.buildPersistedState();
         if (!previousState || !this.parsePersistedState(previousState)) { return { status: 'refused', reason: 'The current session cannot be preserved completely.' }; }
-        const backupBytes = new TextEncoder().encode(JSON.stringify(previousState));
-        const backupSha256 = createHash('sha256').update(backupBytes).digest('hex');
+        const previousBackup = this.sessionStore.incremental ? undefined : this.sessionStore.encodeBackup(previousState);
         const contextSignature = JSON.stringify([...this.latestGitContexts]);
         const rootsSignature = JSON.stringify(this.currentWorkspaceRootIdentities());
         const watcherRevision = this.watcherCoverageRevision;
@@ -13478,27 +12892,34 @@ export class DiffTracker {
             JSON.stringify(this.currentWorkspaceRootIdentities()) === rootsSignature &&
             !vscode.workspace.textDocuments.some(document => document.uri.scheme === 'file' && document.isDirty);
         try {
-            await vscode.workspace.fs.writeFile(backupUri, backupBytes);
-            const backup = await this.readPersistedCandidate(backupUri, true);
-            if (backup.kind !== 'valid' || backup.digest !== backupSha256 || !stable() ||
+            let preserved: boolean;
+            if (previousBackup) {
+                await this.sessionStore.writeBackup('restore', previousBackup);
+                const backup = await this.sessionStore.readBackup('restore');
+                preserved = backup.kind === 'valid' && backup.digest === previousBackup.digest;
+            } else {
+                preserved = await this.sessionStore.verifyCurrent(previousState);
+            }
+            if (!preserved || !stable() ||
                 token !== this.archivedReviewToken(archive.digest)) {
                 return { status: 'refused', reason: 'The safety backup or current context changed. Current review and archive are unchanged.' };
             }
-            const approvedArchive = await this.readPersistedCandidate(archiveUri, true);
+            const approvedArchive = await this.sessionStore.readArchive();
             if (approvedArchive.kind !== 'valid' || approvedArchive.digest !== archive.digest || !stable()) {
                 return { status: 'refused', reason: 'The archive or workspace changed while preparing the backup; preview again.' };
             }
-            await vscode.workspace.fs.writeFile(intentUri, new TextEncoder().encode(JSON.stringify({ version: 1, backupSha256 })));
+            if (previousBackup) { await this.sessionStore.writeIntent('restore', previousBackup.digest); }
             if (!stable() || token !== this.archivedReviewToken(archive.digest)) {
-                await this.deletePersistedFile(intentUri);
+                if (previousBackup) { await this.sessionStore.clearIntent('restore'); }
                 return { status: 'refused', reason: 'The current review changed while preparing restoration; preview and confirm again.' };
             }
         } catch (error) {
-            try { await this.deletePersistedFile(intentUri); }
+            try { if (previousBackup) { await this.sessionStore.clearIntent('restore'); } }
             catch { this.recoveryBlocked = true; }
             return { status: 'failed', reason: `Cannot preserve the pre-restore session. Nothing was replaced: ${String(error)}` };
         }
-        // A durable intent now selects the safety backup on every interrupted restart.
+        // JSON has a rollback intent. Both SQLite copies still select the
+        // previous session until the final, fully reconciled publication.
         const previous = {
             fileSnapshots: new Map(this.fileSnapshots), fileModes: new Map(this.fileModes),
             baselineExistingFiles: new Set(this.baselineExistingFiles),
@@ -13549,15 +12970,16 @@ export class DiffTracker {
             }
             // Persist only the fully reconciled candidate, with both interruption
             // markers held until the final context check has passed.
-            if (!await this.flushPersistState(false, transaction, true) || !current() || this.restoreEvents.size) {
+            if (!await this.flushPersistState(false, transaction, true) ||
+                (!transaction.durablyCommitted && (!current() || this.restoreEvents.size))) {
                 throw new Error('Restore publication failed or the workspace changed during publication');
             }
-            // Sole durable commit point. Stop/dispose requests during this await
+            // JSON's durable commit point. Stop/dispose requests during this await
             // run after the operation, never roll memory back behind this commit.
             // Keep the existing incomplete-write marker until any events seen
             // across this commit have also been reconciled and saved.
             finalScope = this.effectiveMonitoringScope;
-            await this.deletePersistedFile(intentUri);
+            if (previousBackup) { await this.sessionStore.clearIntent('restore'); }
             committed = true;
             this.endBaselineTransaction(transaction, true);
             this.persistenceIssue = undefined;
@@ -13587,7 +13009,7 @@ export class DiffTracker {
                 this.archiveRestoreStaging = false;
                 if (outcome !== 'restored' || !await this.flushPendingPersistence()) { throw new Error('Rollback could not be saved'); }
                 finalScope = this.effectiveMonitoringScope;
-                await this.deletePersistedFile(intentUri);
+                if (previousBackup) { await this.sessionStore.clearIntent('restore'); }
                 this.emitTrackChangesEvent({ fullRefresh: true, baselineChanged: true });
                 return { status: 'rolled-back', reason: `Restore did not complete; the current session was recovered and the archive is unchanged. ${String(error)}` };
             } catch (rollbackError) {
@@ -13699,8 +13121,7 @@ export class DiffTracker {
                     this.externalWatcherEnabled = false;
                 }
                 this.archiveRestoreFinalizingEpoch = undefined;
-                const failureUri = this.getPersistedStateUri(this.persistenceFailureFileName);
-                if (failureUri) { await this.deletePersistedFile(failureUri); }
+                if (this.storageUri) { await this.sessionStore.clearFailureMarker(); }
                 return true;
             };
             this.persistStateWriteQueue = this.persistStateWriteQueue.then(finish, finish);
@@ -13709,15 +13130,13 @@ export class DiffTracker {
     }
 
     private async archiveCurrentSession(): Promise<boolean> {
-        const targetUri = this.getPersistedStateUri();
-        const archiveUri = this.getPersistedStateUri(this.persistedStateArchiveFileName);
-        if (!targetUri || !archiveUri) {
+        if (!this.storageUri) {
             this.reportPersistenceIssue('Cannot archive the Git review because extension storage is unavailable.');
             return false;
         }
         if (!await this.flushPendingPersistence()) { return false; }
         try {
-            await vscode.workspace.fs.copy(targetUri, archiveUri, { overwrite: true });
+            await this.sessionStore.archiveCurrent();
             return true;
         } catch (error) {
             this.reportPersistenceIssue('Failed to archive the current Code Diff Tracker review; repository rebuild was blocked.', error);
@@ -13965,7 +13384,7 @@ export class DiffTracker {
         }
         let targetIsDirectory = false;
         try { targetIsDirectory = fs.lstatSync(filePath).isDirectory(); }
-        catch (error) { if (!this.isFileNotFound(error)) { return 'Cannot verify the resource workspace boundary; action blocked'; } }
+        catch (error) { if (!isFileNotFound(error)) { return 'Cannot verify the resource workspace boundary; action blocked'; } }
         if (isHardUnmonitorableRelativePath(
             relativePath,
             rootIdentity,
@@ -13983,7 +13402,7 @@ export class DiffTracker {
             for (let component = path.resolve(filePath); isWithin(folder.uri.fsPath, component); component = path.dirname(component)) {
                 try {
                     if (fs.lstatSync(component).isSymbolicLink()) { return 'Symbolic link target is read-only; action blocked'; }
-                } catch (error) { if (!this.isFileNotFound(error)) { throw error; } }
+                } catch (error) { if (!isFileNotFound(error)) { throw error; } }
             }
             let existing = filePath;
             while (true) {
@@ -13991,7 +13410,7 @@ export class DiffTracker {
                     fs.lstatSync(existing);
                     break;
                 } catch (error) {
-                    if (!this.isFileNotFound(error)) { throw error; }
+                    if (!isFileNotFound(error)) { throw error; }
                     const parent = path.dirname(existing);
                     if (parent === existing) { throw error; }
                     existing = parent;
@@ -14218,7 +13637,7 @@ export class DiffTracker {
             descriptor = undefined;
             return this.diskIdentityStillCurrent(filePath, approved, metadataRetries - 1);
         } catch (error) {
-            return approved.kind === 'missing' && this.isFileNotFound(error);
+            return approved.kind === 'missing' && isFileNotFound(error);
         } finally {
             if (descriptor !== undefined) { fs.closeSync(descriptor); }
         }
@@ -14929,7 +14348,7 @@ export class DiffTracker {
                 if (stat.isSymbolicLink() || !stat.isDirectory()) { return 'Restore parent is not an ordinary directory'; }
                 break;
             } catch (error) {
-                if (!this.isFileNotFound(error)) { throw error; }
+                if (!isFileNotFound(error)) { throw error; }
                 missing.push(directory);
                 const parent = path.dirname(directory);
                 if (parent === directory) { throw error; }
@@ -15707,7 +15126,7 @@ export class DiffTracker {
             // Even ordinary same-context Keep must not accept a small baseline
             // after the resource has crossed into metadata-only monitoring.
             try { if (fs.statSync(filePath).size > this.maxFullContentBytes) { return false; } }
-            catch (error) { if (!this.isFileNotFound(error)) { return false; } }
+            catch (error) { if (!isFileNotFound(error)) { return false; } }
             return (!branchTolerant && !stopped) || this.keepReviewStillCurrent(review, signature, true);
         };
         // Remove only this path's obsolete recovery items, retaining other batch members.
@@ -15719,27 +15138,33 @@ export class DiffTracker {
     }
 
     private captureBaselineAcceptanceRecovery(required: boolean): BaselineTransaction['baselineRecovery'] {
+        if (this.sessionStore.incremental) { return { sqlite: true, prepared: false }; }
         if (!required) { return undefined; }
         const previous = this.buildPersistedState();
         if (!previous || !this.parsePersistedState(previous)) {
             throw new Error('The complete pre-acceptance session cannot be verified');
         }
-        const payload = new TextEncoder().encode(JSON.stringify(previous));
-        if (payload.byteLength > this.maxPersistedBytes) {
+        const backup = this.sessionStore.encodeBackup(previous);
+        if (backup.payload.byteLength > this.maxPersistedBytes) {
             throw new Error('The complete pre-acceptance session exceeds recovery limits');
         }
-        return { payload, digest: createHash('sha256').update(payload).digest('hex'), prepared: false };
+        return { ...backup, prepared: false };
     }
 
     private async rollbackBaselineAcceptancePersistence(transaction: BaselineTransaction, epoch: number, invalidTarget: boolean): Promise<void> {
+        if (transaction.baselineRecovery && 'sqlite' in transaction.baselineRecovery) {
+            // The previous confirmed state was never displaced on rejection.
+            if (invalidTarget && !this.sessionStore.blocked && this.isCurrentEpoch(epoch)) { await this.flushPendingPersistence(); }
+            return;
+        }
         // Both normal copies may already contain the candidate. Keep the full
         // rollback source until the old baseline has itself been durably saved.
         if (!invalidTarget && !transaction.baselineRecovery?.prepared) { return; }
         const rolledBack = await this.flushPendingPersistence();
         if (!rolledBack || !transaction.baselineRecovery?.prepared || !this.isCurrentEpoch(epoch)) { return; }
         try {
-            await this.deletePersistedFile(this.getPersistedStateUri(this.keepIntentFileName)!);
-            this.cleanupResolvedBaselineBackup();
+            await this.sessionStore.clearIntent('keep');
+            this.sessionStore.cleanupResolvedKeepBackup();
         } catch (error) {
             this.recoveryBlocked = true;
             this.reportPersistenceIssue('Baseline rollback was saved but its recovery intent could not be cleared; reload before further review.', error);
@@ -15749,28 +15174,32 @@ export class DiffTracker {
     private async prepareBaselineAcceptancePersistence(transaction: BaselineTransaction): Promise<boolean> {
         const recovery = transaction.baselineRecovery;
         if (!recovery) { return true; }
-        const backupUri = this.getPersistedStateUri(this.preKeepFileName);
-        const intentUri = this.getPersistedStateUri(this.keepIntentFileName);
-        if (!backupUri || !intentUri || backupUri.scheme !== 'file' || intentUri.scheme !== 'file') { return false; }
+        if ('sqlite' in recovery) {
+            if (this.sessionStore.blocked || !this.sessionStore.incremental) { return false; }
+            recovery.prepared = true;
+            this._onDidChangeLifecycleState.fire();
+            return true;
+        }
+        if (!this.sessionStore.supportsSynchronousCommit()) { return false; }
         const current = () => this.baselineTransaction === transaction && this.isCurrentEpoch(transaction.epoch) &&
             (transaction.valid?.() ?? true);
         try {
             // Never overwrite an unresolved rollback record from an earlier action.
-            if ((await this.readBaselineAcceptanceIntent()).kind !== 'absent') {
+            if ((await this.sessionStore.readIntent('keep')).kind !== 'absent') {
                 this.recoveryBlocked = true;
                 this.persistenceIssue = 'An earlier baseline acceptance requires recovery; reload before further review.';
                 return false;
             }
             if (!current() || recovery.payload.byteLength > this.maxPersistedBytes) { return false; }
-            await vscode.workspace.fs.createDirectory(this.storageUri!);
+            await this.sessionStore.ensureDirectory();
             if (!current()) { return false; }
-            await vscode.workspace.fs.writeFile(backupUri, recovery.payload);
+            await this.sessionStore.writeBackup('keep', recovery);
             if (!current()) { return false; }
-            const backup = await this.readPersistedCandidate(backupUri, true);
+            const backup = await this.sessionStore.readBackup('keep');
             if (!current() || backup.kind !== 'valid' || backup.digest !== recovery.digest) { return false; }
             recovery.prepared = true;
             this._onDidChangeLifecycleState.fire();
-            await vscode.workspace.fs.writeFile(intentUri, new TextEncoder().encode(JSON.stringify({ version: 1, backupSha256: recovery.digest })));
+            await this.sessionStore.writeIntent('keep', recovery.digest);
             return current();
         } catch (error) {
             this.reportPersistenceIssue('Cannot preserve the pre-acceptance session; the reviewed before-images were not accepted.', error);
@@ -15781,21 +15210,13 @@ export class DiffTracker {
     private commitPreparedBaselineAcceptancePersistence(transaction: BaselineTransaction): boolean {
         if (!transaction.baselineRecovery?.prepared || this.baselineTransaction !== transaction ||
             !this.isCurrentEpoch(transaction.epoch) || !(transaction.valid?.() ?? true)) { return false; }
-        const failureUri = this.getPersistedStateUri(this.persistenceFailureFileName);
-        const intentUri = this.getPersistedStateUri(this.keepIntentFileName);
-        if (!failureUri || !intentUri || failureUri.scheme !== 'file' || intentUri.scheme !== 'file') { return false; }
         try {
-            // The rollback intent survives publication and unsaved-marker removal.
-            // No promise/event-loop boundary separates the final authoritative
-            // Git/content check from the durable commit point (intent deletion).
-            try { fs.unlinkSync(failureUri.fsPath); }
-            catch (error) { if (!this.isFileNotFound(error)) { throw error; } }
-            // Content hashing can take time even without yielding to JavaScript.
-            // Recheck live Git after that work; external Git is not event-loop locked.
-            if (!(transaction.commitValid?.() ?? true) || !(transaction.valid?.() ?? true)) { return false; }
-            fs.unlinkSync(intentUri.fsPath);
+            const committed = this.sessionStore.commitAcceptance(() =>
+                (transaction.commitValid?.() ?? true) && (transaction.valid?.() ?? true)
+            );
+            if (!committed) { return false; }
             transaction.durablyCommitted = true;
-            this.cleanupResolvedBaselineBackup();
+            this.sessionStore.cleanupResolvedKeepBackup();
             this.persistenceIssue = undefined;
             this.persistenceFailed = false;
             return true;
@@ -16366,7 +15787,7 @@ export class DiffTracker {
         try {
             fs.statSync(filePath);
         } catch (error) {
-            if (this.isFileNotFound(error) && !doc.isDirty) {
+            if (isFileNotFound(error) && !doc.isDirty) {
                 this.updateTrackedDiff(filePath, '', { currentExists: false });
             } else {
                 this.markFileUnavailable(filePath, 'Resource is missing or unreadable while editor changes remain');
@@ -16552,7 +15973,7 @@ export class DiffTracker {
             // failure. Do not translate a sealed budget into unresolved review
             // evidence or continue capturing later open documents.
             if (persistenceBudget?.failedReason) { throw error; }
-            if (!this.isFileNotFound(error)) {
+            if (!isFileNotFound(error)) {
                 this.markFileUnavailable(filePath, 'Baseline cannot be read or decoded');
                 return;
             }
@@ -17490,7 +16911,11 @@ export class DiffTracker {
         }
     }
 
-    public async dispose(extensionHostShutdown = false): Promise<void> {
+    public dispose(extensionHostShutdown = false): Promise<void> {
+        return this.shutdownTask ??= this.shutdown(extensionHostShutdown);
+    }
+
+    private async shutdown(extensionHostShutdown: boolean): Promise<void> {
         if (this.savedSessionRetryTask) { await this.savedSessionRetryTask; }
         if (this.archiveRestoreTask) {
             this.archiveRestoreStopRequested = true;
@@ -17502,7 +16927,11 @@ export class DiffTracker {
         this.creationTempExpiryTimers.forEach(timer => clearTimeout(timer));
         this.creationTempExpiryTimers.clear();
         this.creationTempRoots.clear();
-        await this.flushPendingPersistence(extensionHostShutdown);
+        try { await this.flushPendingPersistence(extensionHostShutdown); }
+        finally {
+            this.storageLoaded = false;
+            await this.sessionStore.close();
+        }
         this.clearExternalChangeTimers();
         this.clearDocumentChangeTimers();
         this.clearWatcherSuppressionTimers();

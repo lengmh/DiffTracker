@@ -83,7 +83,8 @@ export async function activate(context: vscode.ExtensionContext) {
     };
 
     // Initialize services
-    diffTracker = new DiffTracker(context.storageUri);
+    const migrate = vscode.workspace.getConfiguration('diffTracker').get<boolean>('useSQLiteStorage', false);
+    diffTracker = new DiffTracker(context.storageUri, migrate ? 'sqlite' : 'existing');
     // Install requested-scope gating before restoration so a pending explicit
     // exclusion cannot be read while V4/V3 state is being reconciled.
     const monitoringScopeController = new MonitoringScopeController(context, diffTracker);
@@ -98,6 +99,9 @@ export async function activate(context: vscode.ExtensionContext) {
     diffTracker.setGitContextProvider(() => gitContextMonitor?.isReady()
         ? gitContextMonitor.getVerifiedSnapshots() : undefined);
     const restoreOutcome = await diffTracker.restorePersistedState();
+    if (diffTracker.isSqliteUnavailable()) {
+        void vscode.window.showWarningMessage(t('SQLite is unavailable in this extension host. Unmigrated review data will continue to use JSON.'));
+    }
     monitoringScopeController.reconcileRequestedScope();
     decorationManager = new DecorationManager(diffTracker);
     statusBarManager = new StatusBarManager(diffTracker);
@@ -545,7 +549,54 @@ export async function activate(context: vscode.ExtensionContext) {
         })
     );
 
+    let cleanupInProgress = false;
     context.subscriptions.push(
+        vscode.commands.registerCommand('diffTracker.cleanupLegacyReviewData', async () => {
+            if (cleanupInProgress || savedSessionRecoveryAction) { return false; }
+            cleanupInProgress = true;
+            try {
+                const { sessionEpoch } = diffTracker.getMonitoringLifecycleStatus();
+                const preview = await diffTracker.previewLegacyCleanup();
+                if (!preview || monitoringScopeController.hasActiveScopeAction()) {
+                    void vscode.window.showInformationMessage(t('Cleanup requires a successful restart with both review databases verified and no pending recovery or scope changes.'));
+                    return false;
+                }
+                const kept = preview.retained.length
+                    ? tr`These copies will be kept because they could not be verified as migrated: ${preview.retained.join(', ')}`
+                    : '';
+                if (!preview.files.length) {
+                    void vscode.window.showInformationMessage(kept || t('There are no legacy review copies to clean up in this workspace.'));
+                    return false;
+                }
+                const bytes = preview.files.reduce((total, item) => total + item.bytes, 0);
+                const detail = [
+                    tr`This workspace has ${preview.files.length} verified legacy copies. Estimated space to free: ${bytes.toLocaleString()} bytes.`,
+                    preview.files.map(item => tr`${item.name} (${item.bytes.toLocaleString()} bytes)`).join('\n'),
+                    kept,
+                    t('Deleting these files removes the listed rollback copies for older versions. Current reviews, Undo, archives, comments and workspace files are preserved.')
+                ].filter(Boolean).join('\n\n');
+                const remove = t('Delete Listed Copies');
+                const choice = await vscode.window.showWarningMessage(
+                    t('Clean up legacy review data for this workspace?'),
+                    { modal: true, detail }, t('Keep All Copies'), remove
+                );
+                if (choice !== remove) { return false; }
+                if (savedSessionRecoveryAction || monitoringScopeController.hasActiveScopeAction()) {
+                    throw new Error('Review action in progress');
+                }
+                const result = await diffTracker.cleanupLegacyCopies(preview.token, sessionEpoch);
+                const summary = tr`Deleted ${result.removed.length} legacy copies. Kept ${result.retained.length}.`;
+                if (result.retained.length) {
+                    void vscode.window.showWarningMessage(
+                        [summary, result.retained.join('\n'), t('Open the cleanup preview again to check the remaining files.')].join('\n')
+                    );
+                } else { void vscode.window.showInformationMessage(summary); }
+                return result;
+            } catch {
+                void vscode.window.showWarningMessage(t('Cleanup could not be confirmed. Open the preview again to check the remaining files.'));
+                return false;
+            } finally { cleanupInProgress = false; }
+        }),
         vscode.commands.registerCommand('diffTracker.retrySavedSessionRecovery', async () => {
             if (savedSessionRecoveryAction) { return {status:'conflict',reason:'A saved review recovery action is already in progress.'}; }
             savedSessionRecoveryAction = true;
@@ -557,7 +608,26 @@ export async function activate(context: vscode.ExtensionContext) {
                 if (gitContextMonitor && !await gitContextMonitor.whenReady()) {
                     return {status:'conflict',reason:'Git identity is not ready for saved review reconciliation.'};
                 }
-                const outcome = await diffTracker.retrySavedSessionRecovery();
+                const version = monitoringScopeController.getRequestVersion();
+                const preview = await diffTracker.previewStorageRepair();
+                const current = () => !monitoringScopeController.hasActiveScopeAction() &&
+                    monitoringScopeController.getRequestVersion() === version;
+                if (preview) {
+                    const repair = t('Repair Missing Marker');
+                    const choice = await vscode.window.showWarningMessage(
+                        t('Repair a missing review storage marker?'),
+                        { modal: true, detail: [
+                            tr`Missing file: ${preview.name}`,
+                            t('Both databases and the migration records agree. Recreate only this missing file, then retry recovery in paused mode. No existing file will be replaced.')
+                        ].join('\n\n') }, t('Leave Unchanged'), repair
+                    );
+                    if (choice !== repair) { return { status: 'blocked' }; }
+                    if (!current() || diffTracker.getMonitoringLifecycleStatus().sessionEpoch !== preview.epoch) {
+                        void vscode.window.showWarningMessage(t('Recovery state or monitoring settings changed during confirmation. Saved review and newer settings are preserved; review the current status again.'));
+                        return { status: 'conflict' };
+                    }
+                }
+                const outcome = await diffTracker.retrySavedSessionRecovery(preview && { ...preview, current });
                 if (['restored','recovered','incomplete'].includes(outcome.status) && gitContextMonitor?.isReady()) {
                     diffTracker.reconcileRestoredGitContexts(gitContextMonitor.getSnapshots());
                 }
@@ -1657,9 +1727,21 @@ export async function activate(context: vscode.ExtensionContext) {
         void startRecordingFlow();
     }
 
+    if (restoreOutcome === 'restored' || restoreOutcome === 'absent') {
+        void offerLegacyReviewCleanup().catch(error => console.warn('Could not check for legacy review copies.', error));
+    }
+
     // Register disposables
     context.subscriptions.push(statusBarManager);
     context.subscriptions.push(originalContentProvider);
+}
+
+async function offerLegacyReviewCleanup(): Promise<void> {
+    if (!await diffTracker.offerLegacyCleanup()) { return; }
+    const preview = t('View Cleanup Preview');
+    const answer = await vscode.window.showInformationMessage(
+        t('Your review data reopened successfully. The previous JSON copies are still available.'), preview);
+    if (answer === preview) { await vscode.commands.executeCommand('diffTracker.cleanupLegacyReviewData'); }
 }
 
 export async function deactivate(): Promise<void> {

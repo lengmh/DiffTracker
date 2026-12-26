@@ -296,6 +296,12 @@
           "scope": "window",
           "description": "%setting.autoStartRecording.description%"
         },
+        "diffTracker.useSQLiteStorage": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "%setting.useSQLiteStorage.description%"
+        },
         "diffTracker.onlyRecordReviewableText": {
           "type": "boolean",
           "default": true,
@@ -425,6 +431,11 @@
       {
         "command": "diffTracker.discardSavedSessionRecovery",
         "title": "%command.discardSavedSessionRecovery%",
+        "category": "Code Diff Tracker"
+      },
+      {
+        "command": "diffTracker.cleanupLegacyReviewData",
+        "title": "%command.cleanupLegacyReviewData%",
         "category": "Code Diff Tracker"
       },
       {
@@ -1122,7 +1133,7 @@
     ]
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile",
+    "vscode:prepublish": "node native/build.mjs --check-package && npm run compile",
     "compile": "tsc -p ./ && npm run build:webview",
     "build:webview": "node esbuild.webview.js",
     "watch": "tsc -watch -p ./",
