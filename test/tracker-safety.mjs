@@ -2159,6 +2159,25 @@ if (Module.isBuiltin('node:sqlite')) {
             recovery.db.exec('UPDATE receipt SET sealed=0,confirmed_at=NULL WHERE seq=4');
             await assert.rejects(fold(), /history changed/);
             recovery.db.exec('UPDATE receipt SET sealed=1,confirmed_at=1004 WHERE seq=4');
+            // Keep the chain and byte count intact, but return the wrong physical
+            // reference or the wrong latest text on the post-write verification.
+            const verify = recovery.verify;
+            for (const corrupt of [
+                ([base]) => { base.edits[0].sourcePos++; },
+                ([, tail]) => { tail.edits[0].json = JSON.stringify([key, 'text X']); }
+            ]) {
+                recovery.verify = () => {
+                    const frames = verify();
+                    if (frames.length === 2) { corrupt(frames); }
+                    return frames;
+                };
+                try {
+                    await assert.rejects(fold(), /verification failed after folding/);
+                } finally { recovery.verify = verify; }
+                assert.deepEqual(recovery.bodies(), [1, 2, 3, 4]);
+                assert.equal(recovery.index.read(), undefined);
+                assert.equal(recovery.verify().length, 4);
+            }
             primary.db.exec("CREATE TRIGGER stop_fold BEFORE DELETE ON body BEGIN SELECT RAISE(ABORT,'interrupted'); END");
             await assert.rejects(fold(), /interrupted/);
             assert.deepEqual(primary.bodies(), [1, 2, 3, 4]);

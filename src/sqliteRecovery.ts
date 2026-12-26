@@ -41,7 +41,8 @@ interface FoldPlan {
     proof: string;
     history: readonly VerifiedReceipt[];
     base: VerifiedReceipt;
-    current: VerifiedReceipt;
+    chain: string;
+    currentDigest: string;
     owners: string;
 }
 
@@ -85,14 +86,31 @@ export const recoverySchema = `
 const active = 'session';
 const indexBatchSize = 256;
 
+function manifestHeader(name: string, receipt: VerifiedReceipt) {
+    const { seq, op, parent, digest, chain, header, bytes, snapshotCount } = receipt;
+    return [name, seq, op, parent, digest, chain, header, bytes, snapshotCount];
+}
+
+function manifestEdit(row: StoredEdit) {
+    return [row.sourceSeq, row.sourcePos, row.table, row.key, row.revision, row.order, row.json];
+}
+
 function manifest(name: string, receipt: VerifiedReceipt): string {
-    const { seq, op, parent, digest, chain, header, bytes, snapshotCount, edits } = receipt;
-    const hash = createHash('sha256');
-    hash.update(JSON.stringify([name, seq, op, parent, digest, chain, header, bytes, snapshotCount]));
-    for (const row of edits) {
-        hash.update(JSON.stringify([row.sourceSeq, row.sourcePos, row.table, row.key, row.revision, row.order, row.json]));
+    const hash = createHash('sha256').update(JSON.stringify(manifestHeader(name, receipt)));
+    for (const row of receipt.edits) {
+        hash.update(JSON.stringify(manifestEdit(row)));
     }
     return hash.digest('hex');
+}
+
+// The write and independent read already hash both manifests. Compare their
+// exact inputs, including physical slots, without serializing both bodies again.
+function sameBase(actual: VerifiedReceipt, expected: VerifiedReceipt): boolean {
+    const same = (a: readonly unknown[], b: readonly unknown[]) =>
+        a.length === b.length && a.every((value, i) => value === b[i]);
+    return actual.edits.length === expected.edits.length &&
+        same(manifestHeader(active, actual), manifestHeader(active, expected)) &&
+        actual.edits.every((row, i) => same(manifestEdit(row), manifestEdit(expected.edits[i])));
 }
 
 // A deletion and recreation can change iteration order if only one side
@@ -223,8 +241,9 @@ export class SqliteRecovery {
             const head = { ...history[history.length - 1], edits: current.edits };
             const owners = this.db.all('SELECT name FROM recovery_root WHERE name<>? ORDER BY name', active)
                 .map(([name]) => [name, logicalDigest(this.read(text(name))!)]);
-            const proof = JSON.stringify([expectedChain, latest.op, logicalDigest(base), logicalDigest(head), owners]);
-            this.prepared = { proof, history, base, current: head, owners: this.owners() };
+            const currentDigest = logicalDigest(head);
+            const proof = JSON.stringify([expectedChain, latest.op, logicalDigest(base), currentDigest, owners]);
+            this.prepared = { proof, history, base, chain: expectedChain, currentDigest, owners: this.owners() };
             return proof;
         } catch (error) {
             this.cancelFold();
@@ -285,17 +304,17 @@ export class SqliteRecovery {
         try {
             if (proof === undefined) { return; }
             if (!this.prepared || proof !== this.prepared.proof) { throw new Error('Stale recovery fold'); }
-            const { history, base, current, owners } = this.prepared;
+            const { history, base, chain, currentDigest, owners } = this.prepared;
             this.db.beginWrite();
             try {
-                this.checkHistory(current.chain, history);
+                this.checkHistory(chain, history);
                 if (this.owners() !== owners) { throw new Error('Recovery owners changed'); }
                 await this.replaceBase(base);
                 this.prune(base.seq);
                 const pair = await copy.verify();
-                this.checkHistory(current.chain, pair);
-                if (pair.length !== 2 || manifest(active, pair[0]) !== manifest(active, base) ||
-                    logicalDigest({ ...pair[1], edits: recoverySnapshot(pair).edits }) !== logicalDigest(current) ||
+                this.checkHistory(chain, pair);
+                if (pair.length !== 2 || !sameBase(pair[0], base) ||
+                    logicalDigest({ ...pair[1], edits: recoverySnapshot(pair).edits }) !== currentDigest ||
                     this.owners() !== owners) {
                     throw new Error('Recovery verification failed after folding');
                 }
