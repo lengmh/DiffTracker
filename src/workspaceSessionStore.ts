@@ -7,6 +7,7 @@ import type { SessionHeader } from './sessionChanges';
 import { fencePrefix, hasSwitchTrace, names, storeDirectory } from './sessionFiles';
 import type { CleanupPreview, CleanupResult, LegacyImport, RepairPreview } from './sessionMigration';
 import { SessionProjection, type SessionRows } from './sessionProjection';
+import { monotonicMs } from './sessionRecovery';
 import type { StorageRequest } from './sessionWorker';
 import type { PersistedTrackerState } from './sessionState';
 import { materialize, type SavedSession } from './sqliteSession';
@@ -28,15 +29,18 @@ class StorageWorker {
         this.worker = new Worker(path.join(__dirname, 'sessionWorker.js'), {
             workerData: { root, limits: context.limits() }, execArgv: []
         });
-        this.worker.on('message', ({ id, ready, value, error }: {
-            id: number; ready?: Int32Array; value?: unknown; error?: string
+        this.worker.on('message', ({ id, ready, expiresAt, value, error }: {
+            id: number; ready?: Int32Array; expiresAt?: number; value?: unknown; error?: string
         }) => {
             const pending = this.requests.get(id);
             if (ready) {
                 // This is the sole authorization point. The worker already
                 // staged both copies and will only commit on a positive signal.
                 let approved = false;
-                try { approved = pending?.authorize?.() === true; }
+                // A delayed message or a slow live check must not authorize
+                // after expiry, even if the waiting writer hasn't run yet.
+                const open = () => expiresAt !== undefined && monotonicMs() < expiresAt && Atomics.load(ready, 0) === 0;
+                try { approved = open() && pending?.authorize?.() === true && open(); }
                 catch (cause) {
                     if (pending) { pending.error = cause instanceof Error ? cause : new Error('Review check failed'); }
                 }
@@ -244,7 +248,15 @@ export class WorkspaceSessionStore extends JsonSessionStore {
     }
     public override async archiveCurrent(): Promise<void> {
         if (!this.incremental) { return super.archiveCurrent(); }
-        this.head = await this.worker!.request<string>({ type: 'archive' });
+        try {
+            this.head = await this.worker!.request<string>({ type: 'archive' });
+        } catch (error) {
+            // The archive might already be the parent. Do not send even an
+            // empty save against the old head until both copies are reopened.
+            this.projection?.changes.invalidate();
+            this.unavailable = true;
+            throw error;
+        }
     }
     public override async clearFailureMarker(): Promise<void> {
         if (!this.incremental) { return super.clearFailureMarker(); }

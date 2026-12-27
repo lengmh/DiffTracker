@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import { SessionMigration, type LegacyImport } from './sessionMigration';
 import { storeDirectory } from './sessionFiles';
-import { recoveryDelay, recoveryQuietMs, RecoveryTimer } from './sessionRecovery';
+import { monotonicMs, recoveryDelay, recoveryQuietMs, RecoveryTimer } from './sessionRecovery';
 import { hasSqlite, regularFile } from './sqliteDatabase';
 import type { SessionDelta, SqliteSession } from './sqliteSession';
 import type { SessionLimits } from './sessionProjection';
@@ -22,12 +22,17 @@ let active = false;
 let closing = false;
 let maintenanceFailure: unknown;
 let queue = Promise.resolve();
+interface QueuedRequest {
+    request: StorageRequest;
+    id: number;
+    result?: { saved: boolean; head: string };
+}
+const queued: QueuedRequest[] = [];
 // Coalesce a short burst of per-file accepts. A continuously busy workspace
 // still gets a bounded turn for maintenance, even if it never becomes idle.
 const maxDeferralMs = 1500;
 let dueSince: number | undefined;
 let lastRequest = 0;
-let queued = 0;
 const checkpointOrder = ['recovery', 'main'] as const;
 let nextCheckpoint = 0;
 
@@ -50,21 +55,46 @@ const timer = new RecoveryTimer(() => {
     queue = queue.then(async () => {
         if (!active || closing || maintenanceFailure || regularFile(storage.failure)) { return; }
         const session = storage.session;
-        const now = Date.now();
-        if (recoveryDelay(session.window(), now) !== 0) { schedule(); return; }
+        if (recoveryDelay(session.window(), Date.now()) !== 0) { schedule(); return; }
+        const now = monotonicMs();
         dueSince ??= now;
-        const forced = now - dueSince >= maxDeferralMs;
-        const quiet = !queued && now - lastRequest >= recoveryQuietMs;
+        const deadline = dueSince + maxDeferralMs;
+        const forced = now >= deadline;
+        const quiet = !queued.length && now - lastRequest >= recoveryQuietMs;
         if (forced || quiet) {
             // Optional writeback must never extend the deferral budget.
             if (!forced && (session.checkpointRunning || startWriteback(session))) {
                 schedule();
                 return;
             }
-            await session.maintain(() => {
+            let waiting: QueuedRequest | undefined;
+            const saved = await session.maintain(() => {
                 storage.checkActive();
-                return queued > 0 && Date.now() - (dueSince ?? 0) < maxDeferralMs;
+                return queued.length > 0 && monotonicMs() < deadline;
+            }, () => {
+                // The queue cannot advance while this turn is running. Only
+                // consume its first ordinary save, never a barrier or a retry.
+                storage.checkActive();
+                const next = queued[0];
+                if (!next || next.result || next.request.type !== 'save' ||
+                    next.request.retainFailure || regularFile(storage.failure)) { return; }
+                waiting = next;
+                return {
+                    parent: next.request.parent,
+                    delta: next.request.delta,
+                    authorize: gate => {
+                        storage.checkActive();
+                        return !regularFile(storage.failure) && authorize(next.id, gate);
+                    }
+                };
             });
+            if (waiting && saved !== undefined) {
+                waiting.result = { saved, head: session.head };
+                // Both old windows were folded. Even a first delta large
+                // enough to trigger the next fold gets its own quiet budget.
+                dueSince = undefined;
+                nextCheckpoint = 0;
+            }
         }
         schedule();
     }).catch(error => { maintenanceFailure = error; });
@@ -74,8 +104,8 @@ function schedule(): void {
     if (active && !closing && !maintenanceFailure && !regularFile(storage.failure)) {
         const session = storage.session;
         const state = session.window();
-        const now = Date.now();
-        dueSince = recoveryDelay(state, now) === 0 ? dueSince ?? now : undefined;
+        const now = monotonicMs();
+        dueSince = recoveryDelay(state, Date.now()) === 0 ? dueSince ?? now : undefined;
         if (dueSince === undefined) { nextCheckpoint = 0; }
         const deadline = (dueSince ?? now) + maxDeferralMs;
         const earliest = session.checkpointRunning ? deadline : Math.min(lastRequest + recoveryQuietMs, deadline);
@@ -86,8 +116,9 @@ function schedule(): void {
 /** Wait only on the writer thread. A stalled or dead extension host cannot
  * authorize a transaction by timing out. Each request gets a fresh cell. */
 function authorize(id: number, cell: Int32Array = new Int32Array(new SharedArrayBuffer(4))): boolean {
-    port.postMessage({ id, ready: cell });
-    Atomics.wait(cell, 0, 0, 60_000);
+    const expiresAt = monotonicMs() + 60_000;
+    port.postMessage({ id, ready: cell, expiresAt });
+    Atomics.wait(cell, 0, 0, Math.max(0, expiresAt - monotonicMs()));
     return Atomics.compareExchange(cell, 0, 0, -1) === 1;
 }
 
@@ -161,12 +192,13 @@ async function execute(request: StorageRequest, id: number): Promise<unknown> {
 }
 
 port.on('message', ({ request, id }: { request: StorageRequest; id: number }) => {
-    ++queued;
-    lastRequest = Date.now();
+    const entry: QueuedRequest = { request, id };
+    queued.push(entry);
+    lastRequest = monotonicMs();
     queue = queue.then(async () => {
-        --queued;
+        queued.shift();
         try {
-            const value = await execute(request, id);
+            const value = entry.result ?? await execute(request, id);
             if (active && ['load', 'offer', 'archive', 'readArchive', 'preview', 'cleanup'].includes(request.type) &&
                 !regularFile(storage.failure)) {
                 await storage.session.separate();
@@ -174,7 +206,7 @@ port.on('message', ({ request, id }: { request: StorageRequest; id: number }) =>
             port.postMessage({ id, value });
             // Measure the quiet interval from completion, not the start of a
             // slow FULL commit. The first deadline still caps total deferral.
-            lastRequest = Date.now();
+            lastRequest = monotonicMs();
             try { schedule(); } catch (error) { maintenanceFailure = error; }
         } catch (error) {
             port.postMessage({ id, error: error instanceof Error ? error.message : 'Review storage request failed' });

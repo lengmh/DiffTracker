@@ -1300,6 +1300,364 @@ if (Module.isBuiltin('node:sqlite')) {
         assert.deepEqual(fs.readFileSync(binary), content);
     });
 
+    // The store's message handler releases the shared decision synchronously.
+    // A second listener can interrupt after the grant but before either reply
+    // is processed, without relying on disk speed or sleeping in the host.
+    function interruptGrantedSave(interrupt) {
+        const worker = tracker.sessionStore.worker.worker;
+        let grants = 0;
+        const observe = ({ ready }) => {
+            if (!ready || Atomics.load(ready, 0) !== 1) { return; }
+            worker.off('message', observe);
+            ++grants;
+            interrupt();
+        };
+        worker.on('message', observe);
+        return () => assert.equal(grants, 1, 'must interrupt a positive decision');
+    }
+
+    for (const transition of ['stop', 'dispose']) {
+        test(`SESSION-ORDER ${transition} cannot replace an authorized scope before its receipts`, async () => {
+            const { storage } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.ok(await tracker.flushPendingPersistence());
+            const scope = { mode: 'rules', roots: tracker.currentWorkspaceRootIdentities(), includes: [], excludes: [] };
+            const scopeRevision = createHash('sha256').update(JSON.stringify({ model: 1, ...scope })).digest('hex');
+            let closing;
+            const check = interruptGrantedSave(() => {
+                if (transition === 'stop') { tracker.stopRecording(); }
+                else { closing = tracker.dispose(true); }
+            });
+            const applied = await tracker.applyConfiguredMonitoringScope(
+                { kind: 'configured', ...scope, scopeRevision }, false, () => true);
+            check();
+            assert.equal(applied.status, 'applied', JSON.stringify(applied));
+            await closing;
+            assert.equal(tracker.getEffectiveMonitoringScope().scopeRevision, scopeRevision);
+            if (transition === 'stop') {
+                assert.equal(tracker.getIsRecording(), false);
+                assert.ok(await tracker.flushPendingPersistence());
+            }
+            await tracker.dispose();
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+            assert.equal(tracker.getEffectiveMonitoringScope().scopeRevision, scopeRevision);
+            if (transition === 'stop') { assert.equal(tracker.getIsRecording(), false); }
+        });
+    }
+
+    test('SESSION-ORDER Stop during a granted Keep freezes the accepted baseline and other pending paths', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        const other = file('other.txt');
+        seed(other, 'before', 'pending when stopped');
+        await scan(other);
+        assert.ok(await tracker.flushPendingPersistence());
+        const check = interruptGrantedSave(() => tracker.stopRecording());
+        const result = await tracker.keepAllChangesInFile(target);
+        check();
+        assert.ok(succeeded(result), JSON.stringify(result));
+        assert.equal(tracker.getIsRecording(), false);
+        assert.equal(tracker.getOriginalContent(target), 'pending\n');
+        assert.equal(pending(target), undefined);
+        assert.ok(await tracker.flushPendingPersistence(), tracker.getPersistenceIssue());
+        await tracker.dispose();
+        fs.writeFileSync(other, 'different after Stop');
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+        assert.equal(tracker.getIsRecording(), false);
+        assert.equal(tracker.getOriginalContent(target), 'pending\n');
+        assert.equal(pending(target), undefined);
+        assert.equal(pending(other)?.currentContent, 'pending when stopped');
+    });
+
+    for (const finish of ['debounce', 'shutdown', 'reset', 'start']) {
+        test(`SESSION-ORDER mandatory coverage pause during a granted Keep: ${finish}`, async () => {
+            const { storage, target } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.ok(await tracker.flushPendingPersistence());
+            const marker = path.join(storage.fsPath, 'review-sessions-v1', 'incomplete');
+            const find = vscode.workspace.findFiles;
+            const worker = tracker.sessionStore.worker;
+            const request = worker.request.bind(worker);
+            let closing, head, denyReplacement = false;
+            const listener = tracker.onDidChangeRecordingState(recording => {
+                if (!recording && finish === 'shutdown') { closing = tracker.dispose(true); }
+            });
+            worker.request = async (message, authorize) => {
+                const result = await request(message, denyReplacement && message.type === 'save' ? () => false : authorize);
+                if (!head && message.type === 'save' && result.saved) {
+                    // Hold delivery, not the database decision. The pause must
+                    // be observed before the Keep owner receives its result.
+                    head = result.head;
+                    await waitUntil(() => !tracker.getIsRecording(), 3000);
+                }
+                return result;
+            };
+            try {
+                const check = interruptGrantedSave(() => {
+                    vscode.workspace.findFiles = async (pattern, ...args) => {
+                        if (pattern.pattern === '**/.gitignore') { throw error('NoPermissions'); }
+                        return find(pattern, ...args);
+                    };
+                    emitWatcher('change', Uri.file(path.join(root, '.gitignore')));
+                });
+                assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+                check();
+                assert.equal(tracker.getIsRecording(), false);
+                assert.equal(tracker.getOriginalContent(target), 'pending\n');
+                assert.match(head, /^approved:/);
+            } finally {
+                vscode.workspace.findFiles = find;
+                listener.dispose();
+            }
+            if (finish === 'shutdown') {
+                assert.ok(closing);
+                await closing;
+            } else {
+                await tracker.persistStateWriteQueue;
+                assert.ok(fs.existsSync(marker));
+                if (finish === 'debounce') {
+                    await waitUntil(() => !tracker.persistTimer, 3000);
+                    await tracker.persistStateWriteQueue;
+                    assert.match(tracker.getPersistenceIssue() ?? '', /monitoring policy refresh/i);
+                    assert.equal(await tracker.flushPendingPersistence(), false);
+                    const paused = await request({ type: 'load' });
+                    assert.equal(paused.incomplete, true);
+                    assert.equal(paused.head, head, 'a pause is not permission to publish another generation');
+                } else if (finish === 'reset') {
+                    denyReplacement = true;
+                    assert.equal(await tracker.resetBaselineToCurrentState(), false);
+                    assert.ok(fs.existsSync(marker), 'a rejected replacement must leave the barrier intact');
+                    denyReplacement = false;
+                    assert.ok(await tracker.resetBaselineToCurrentState());
+                } else {
+                    listedFiles = [Uri.file(target)];
+                    assert.ok(tracker.startRecording());
+                    await waitUntil(() => tracker.getBaselineState() === 'ready', 10000);
+                }
+                await tracker.dispose();
+            }
+            const replaced = finish === 'reset' || finish === 'start';
+            assert.equal(fs.existsSync(marker), !replaced);
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), replaced ? 'restored' : 'blocked');
+            assert.equal(tracker.isRecoveryBlocked(), !replaced);
+            assert.equal(tracker.getIsRecording(), finish === 'start');
+        });
+    }
+
+    test('SESSION-ORDER a newer observation before Stop survives a granted Keep without a later disk read', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.ok(await tracker.flushPendingPersistence());
+        const check = interruptGrantedSave(() => {
+            tracker.updateTrackedDiff(target, 'newer observation\n', { currentExists: true });
+            tracker.stopRecording();
+            fs.writeFileSync(target, 'not part of the frozen review');
+        });
+        assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+        check();
+        assert.equal(tracker.getOriginalContent(target), 'pending\n');
+        assert.equal(pending(target)?.currentContent, 'newer observation\n');
+        assert.ok(await tracker.flushPendingPersistence());
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(pending(target)?.originalContent, 'pending\n');
+        assert.equal(pending(target)?.currentContent, 'newer observation\n');
+    });
+
+    test('SESSION-ORDER Stop during a granted Acknowledge does not restore the accepted resource', async () => {
+        const { storage } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        const target = file('acknowledged.bin');
+        const bytes = Buffer.from([0, 2, 0, 3]);
+        fs.writeFileSync(target, bytes);
+        await tracker.onExternalFileCreated(Uri.file(target));
+        assert.ok(await tracker.flushPendingPersistence());
+        const check = interruptGrantedSave(() => tracker.stopRecording());
+        const result = await tracker.acknowledgeOpaqueChange(target, tracker.getOpaqueReviewToken(target));
+        check();
+        assert.ok(succeeded(result), JSON.stringify(result));
+        assert.equal(pending(target), undefined);
+        assert.ok(await tracker.flushPendingPersistence());
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getIsRecording(), false);
+        assert.equal(pending(target), undefined);
+        assert.equal(tracker.opaqueBaselineFiles.get(target)?.fingerprint, createHash('sha256').update(bytes).digest('hex'));
+    });
+
+    for (const lost of [false, true]) {
+        test(`SESSION-ORDER Stop during Undo Keep preserves the reviewed evidence, lost reply=${lost}`, async () => {
+            const { storage, target } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+            assert.equal(pending(target), undefined);
+            assert.ok(await tracker.flushPendingPersistence());
+            const worker = tracker.sessionStore.worker;
+            const request = worker.request.bind(worker);
+            if (lost) {
+                worker.request = async (message, authorize) => {
+                    const receipt = await request(message, authorize);
+                    if (message.type === 'save' && receipt.saved) { throw new Error('lost Undo receipt'); }
+                    return receipt;
+                };
+            }
+            const check = interruptGrantedSave(() => tracker.stopRecording());
+            const result = await tracker.undoLastKeep();
+            check();
+            assert.equal(succeeded(result), !lost);
+            assert.equal(tracker.getIsRecording(), false);
+            assert.equal(tracker.getOriginalContent(target), lost ? 'pending\n' : 'original\n');
+            assert.equal(pending(target)?.currentContent, lost ? undefined : 'pending\n');
+            assert.equal(await tracker.flushPendingPersistence(), !lost);
+            await tracker.dispose();
+            if (!lost) { fs.writeFileSync(target, 'unobserved after Stop'); }
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            assert.equal(pending(target)?.currentContent, 'pending\n');
+        });
+    }
+
+    test('SESSION-ORDER a newer clean observation supersedes the missing Undo row at Stop', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+        assert.ok(await tracker.flushPendingPersistence());
+        const check = interruptGrantedSave(() => {
+            tracker.updateTrackedDiff(target, 'original\n', { currentExists: true });
+            tracker.stopRecording();
+        });
+        assert.ok(succeeded(await tracker.undoLastKeep()));
+        check();
+        assert.equal(tracker.getOriginalContent(target), 'original\n');
+        assert.equal(pending(target), undefined);
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getIsRecording(), false);
+        assert.equal(pending(target), undefined);
+    });
+
+    for (const reason of ['stop', 'expired']) {
+        test(`SESSION-ORDER ${reason} before authorization cannot publish a prepared Keep`, async () => {
+            const { storage, target } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.ok(await tracker.flushPendingPersistence());
+            const worker = tracker.sessionStore.worker.worker;
+            let gate;
+            const beforeDecision = message => {
+                if (!message.ready) { return; }
+                worker.off('message', beforeDecision);
+                gate = message.ready;
+                if (reason === 'stop') { tracker.stopRecording(); }
+                else { message.expiresAt = 0; }
+            };
+            worker.prependListener('message', beforeDecision);
+            const result = await tracker.keepAllChangesInFile(target);
+            assert.equal(succeeded(result), false);
+            assert.equal(Atomics.load(gate, 0), -1);
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            assert.ok(await tracker.flushPendingPersistence(), tracker.getPersistenceIssue());
+            await tracker.dispose();
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            assert.equal(pending(target)?.currentContent, 'pending\n');
+        });
+    }
+
+    test('SESSION-ORDER a lost archive receipt blocks writes until a verified reopen', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        const worker = tracker.sessionStore.worker;
+        const request = worker.request.bind(worker);
+        let archived = false, laterWrites = 0;
+        worker.request = async (message, authorize) => {
+            if (archived && message.type === 'save') { ++laterWrites; }
+            const result = await request(message, authorize);
+            if (message.type === 'archive') { archived = true; throw new Error('lost archive receipt'); }
+            return result;
+        };
+        assert.equal(await tracker.archiveCurrentSession(), false);
+        assert.ok(archived);
+        assert.equal(await tracker.flushPendingPersistence(), false);
+        assert.equal(laterWrites, 0, 'must not publish with an unknown parent');
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getOriginalContent(target), 'original\n');
+        assert.equal((await tracker.sessionStore.readArchive()).kind, 'valid');
+    });
+
+    test('SESSION-ORDER a flush issued during archive takes its parent from the archive receipt', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        const worker = tracker.sessionStore.worker;
+        const request = worker.request.bind(worker);
+        let stopped;
+        worker.request = (message, authorize) => {
+            const result = request(message, authorize);
+            if (message.type === 'archive') {
+                tracker.stopRecording();
+                stopped = tracker.flushPendingPersistence();
+            }
+            return result;
+        };
+        assert.ok(await tracker.archiveCurrentSession());
+        assert.ok(stopped);
+        assert.ok(await stopped, tracker.getPersistenceIssue());
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getIsRecording(), false);
+        assert.equal(pending(target)?.currentContent, 'pending\n');
+        const archive = await tracker.sessionStore.readArchive();
+        assert.equal(archive.kind, 'valid');
+        assert.equal(archive.state.isRecording, true);
+    });
+
+    for (const approve of [false, true]) {
+        test(`SESSION-ORDER queued restoration compares against the actual parent, first grant=${approve}`, async () => {
+            const { storage, target } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.ok(await tracker.flushPendingPersistence());
+            const worker = tracker.sessionStore.worker;
+            const request = worker.request.bind(worker);
+            const load = () => request({ type: 'load' }).then(result => result.saved);
+            const before = await load();
+            const edits = [];
+            let decisions = 0;
+            worker.request = (message, authorize) => {
+                if (message.type !== 'save') { return request(message, authorize); }
+                edits.push(message.delta.edits.map(row => row.key));
+                return request(message, () => (++decisions > 1 || approve) && authorize());
+            };
+            tracker.fileSnapshots.set(target, 'modified\n');
+            const first = tracker.flushPendingPersistence();
+            tracker.fileSnapshots.set(target, 'original\n');
+            const back = tracker.flushPendingPersistence();
+            assert.equal(await first, approve);
+            assert.ok(await back);
+            assert.equal(decisions, 2, 'even a net-zero capture needs final authorization');
+            assert.deepEqual(edits, [[target], approve ? [target] : []]);
+            const after = await load();
+            assert.equal(after.seq, before.seq + (approve ? 2 : 0));
+            if (!approve) { assert.equal(after.op, before.op); }
+            tracker.fileSnapshots.set(target, 'modified\n');
+            assert.ok(await tracker.flushPendingPersistence());
+            assert.equal((await load()).seq, after.seq + 1, 'a later real change still commits');
+            await tracker.dispose();
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.equal(tracker.getOriginalContent(target), 'modified\n');
+        });
+    }
+
     function inStorageProcess(storage, body, expected = 0) {
         const script = `
             const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
@@ -1906,6 +2264,186 @@ if (Module.isBuiltin('node:sqlite')) {
         });
     }
 
+    async function dueFoldFixture(both = true) {
+        const { storage, main, backup, target } = await activatedFixture();
+        for (const file of both ? [main, backup] : [main]) {
+            const db = walPeer(file);
+            try { db.exec('UPDATE receipt SET confirmed_at=1 WHERE sealed=1'); }
+            finally { db.close(); }
+        }
+        const store = await openWalStore(storage);
+        const pair = store.session;
+        const before = await pair.readActive();
+        const archive = await pair.readActiveArchive();
+        const edit = before.edits.find(row => row.table === 'fileSnapshots' && row.key === target);
+        const json = JSON.stringify([target, 'waiting save']);
+        const delta = { ...before, edits: [{ ...edit, json }],
+            bytes: before.bytes + Buffer.byteLength(json) - Buffer.byteLength(edit.json) };
+        const { materialize } = require('../out/sqliteSession.js');
+        const content = saved => new Map(materialize(saved).fileSnapshots).get(target);
+        return { storage, store, pair, before, archive, delta, content };
+    }
+
+    test('SESSION-ORDER a save arriving during fold readback does not pay for a standalone commit', async () => {
+        const { store, pair, before, delta, content } = await dueFoldFixture();
+        try {
+            const verify = pair.main.verify.bind(pair.main);
+            const commit = pair.main.commit.bind(pair.main);
+            let reads = 0, commits = 0;
+            pair.main.verify = () => { ++reads; return verify(); };
+            pair.main.commit = () => { ++commits; commit(); };
+            const saved = await pair.maintain(() => false, () => reads < 2 ? undefined : {
+                parent: before.op, delta, authorize: snapshotDecision(true)
+            });
+            assert.equal(saved, true, 'the save became available after preparation');
+            assert.equal(commits, 1);
+            assert.equal(pair.window().increments, 1);
+            assert.equal(content(await pair.readActive()), 'waiting save');
+        } finally { await store.close(); }
+    });
+
+    test('SESSION-ORDER a failed final owner check abandons both private folds before shutdown', async () => {
+        const { storage, store, pair, before } = await dueFoldFixture();
+        const original = pair.window();
+        try {
+            let peer;
+            const request = pair.replica.request.bind(pair.replica);
+            pair.replica.request = async message => {
+                peer = await request(message);
+                return peer;
+            };
+            await assert.rejects(pair.maintain(() => false, () => {
+                assert.equal(pair.main.index.window().increments, 0);
+                assert.equal(peer.window.increments, 0);
+                throw new Error('lost owner after readback');
+            }), /lost owner after readback/);
+            assert.deepEqual(pair.main.index.window(), original);
+            assert.deepEqual(peer.window, original);
+            await assert.rejects(pair.readActive());
+        } finally { await store.close(); }
+        const next = await openWalStore(storage);
+        try {
+            assert.equal((await next.session.readActive()).op, before.op);
+            assert.deepEqual(next.session.window(), original);
+        } finally { await next.close(); }
+    });
+
+    for (const decision of ['grant', 'reject', 'unanswered']) {
+        test(`SESSION-FOLD a waiting save shares only the verified fold: ${decision}`, async () => {
+            const { storage, store, pair, before, archive, delta, content } = await dueFoldFixture();
+            const { planRecoveryFold } = require('../out/sessionRecovery.js');
+            const approve = decision === 'grant';
+            try {
+                const commit = pair.main.commit.bind(pair.main);
+                let decisions = 0, commits = 0, cell;
+                pair.main.commit = () => {
+                    assert.equal(decisions, 1, 'do not commit the fold separately before the save decision');
+                    ++commits;
+                    commit();
+                };
+                const saved = await pair.maintain(() => false, () => ({
+                    parent: before.op, delta,
+                    authorize(gate) {
+                        cell = gate;
+                        ++decisions;
+                        assert.equal(pair.main.index.window().increments, 1, 'only the new delta follows the fold');
+                        assert.equal(pair.main.head, before.op);
+                        assert.equal(commits, 0);
+                        return decision === 'unanswered' ? true : snapshotDecision(approve)(gate);
+                    }
+                }));
+                assert.equal(saved, approve);
+                if (!approve) { assert.equal(Atomics.compareExchange(cell, 0, 0, 1), -1, 'refuse a late grant'); }
+                assert.equal(decisions, 1);
+                assert.equal(commits, 1);
+                assert.equal(pair.window().increments, approve ? 1 : 0);
+                assert.equal((await pair.readActiveArchive()).op, archive.op);
+                await pair.rejoin();
+                for (const copy of [pair.main, pair.recovery]) {
+                    assert.equal(copy.first('PRAGMA synchronous'), 2);
+                    const history = copy.verify();
+                    assert.equal(history.length, approve ? 3 : 2);
+                    const { current, previous } = planRecoveryFold(history);
+                    assert.equal(current.seq, before.seq + Number(approve));
+                    assert.equal(content(current), approve ? 'waiting save' : content(before));
+                    if (approve) { assert.equal(content(previous), content(before)); }
+                    assert.equal(copy.readPinnedArchive().op, archive.op);
+                }
+            } finally { await store.close(); }
+            const next = await openWalStore(storage);
+            try { assert.equal(content(await next.session.readActive()), approve ? 'waiting save' : 'original\n'); }
+            finally { await next.close(); }
+        });
+    }
+
+    for (const reason of ['one-sided', 'stale', 'empty', 'clear']) {
+        test(`SESSION-FOLD yielding or ineligible folds do not take a queued save: ${reason}`, async () => {
+            const { store, pair, before, delta } = await dueFoldFixture(reason !== 'one-sided');
+            try {
+                const pending = pair.window();
+                await pair.maintain(() => true, () => assert.fail('must yield before claiming a save'));
+                assert.deepEqual(pair.window(), pending);
+                const saved = await pair.maintain(() => false, () => {
+                    assert.notEqual(reason, 'one-sided');
+                    return {
+                        parent: reason === 'stale' ? 'stale' : before.op,
+                        delta: reason === 'empty' ? { ...delta, edits: [] } :
+                            reason === 'clear' ? { ...delta, header: undefined } : delta,
+                        authorize: () => assert.fail('ineligible save')
+                    };
+                });
+                assert.equal(saved, undefined);
+                assert.equal(pair.main.index.window().increments, 0);
+                assert.equal(pair.head, before.op);
+                assert.equal(await pair.publish(delta, snapshotDecision(true)), true);
+                assert.equal((await pair.readActive()).seq, before.seq + 1);
+            } finally { await store.close(); }
+        });
+    }
+
+    for (const failure of ['before-grant', 'one-commit', 'lost-reply']) {
+        test(`SESSION-FOLD no success on ${failure}; reopen reconciles only a granted save`, async () => {
+            const { storage, store, pair, before, archive, delta, content } = await dueFoldFixture();
+            let granted = false;
+            try {
+                if (failure === 'before-grant') {
+                    const exec = pair.main.exec.bind(pair.main);
+                    pair.main.exec = sql => {
+                        if (sql.startsWith('SAVEPOINT')) { throw new Error('injected before-grant'); }
+                        exec(sql);
+                    };
+                } else if (failure === 'one-commit') {
+                    pair.main.commit = () => { throw new Error('injected one-commit'); };
+                } else {
+                    const request = pair.replica.request.bind(pair.replica);
+                    pair.replica.request = async message => {
+                        const status = await request(message);
+                        if (message.type === 'decide') { throw new Error('injected lost-reply'); }
+                        return status;
+                    };
+                }
+                await assert.rejects(pair.maintain(() => false, () => ({
+                    parent: before.op, delta,
+                    authorize(gate) {
+                        granted = true;
+                        return snapshotDecision(true)(gate);
+                    }
+                })), new RegExp(`injected ${failure}`));
+                assert.equal(granted, failure !== 'before-grant');
+                await assert.rejects(pair.readActive());
+            } finally { await store.close(); }
+            const next = await openWalStore(storage);
+            try {
+                const saved = await next.session.readActive();
+                assert.equal(saved.seq, before.seq + Number(granted));
+                assert.equal(content(saved), granted ? 'waiting save' : content(before));
+                assert.equal((await next.session.readActiveArchive()).op, archive.op);
+                assert.equal(await publishSnapshot(next.session, 'retry'), true);
+                assert.equal((await next.session.readActive()).seq, saved.seq + 1);
+            } finally { await next.close(); }
+        });
+    }
+
     test('SESSION-RECOVERY the live pair yields, folds only the due side and resumes after process death', async () => {
         const { DatabaseSync } = require('node:sqlite');
         const { storage, target } = await legacyFixture();
@@ -2280,6 +2818,37 @@ test('SESSION-DELTA a later queued write is priced against the actual parent, in
     assert.throws(() => verify(mismatch), assert.AssertionError);
     assert.equal(changes.publish(mismatch), false);
     assert.throws(() => prepare(waiting), /stale/);
+});
+
+test('SESSION-DELTA net-zero snapshots do not hide order, deletion or another file of equal size', () => {
+    const { changes, prepare, publish } = changeFixture();
+    const first = file('restored.txt'), other = file('changed.txt');
+    const put = (key, value, order) => {
+        tracker.fileSnapshots.set(key, value);
+        changes.put('fileSnapshots', key, [key, value], order);
+    };
+    put(first, 'A\r\n', 1);
+    put(other, '', 2);
+    publish(prepare());
+    put(first, 'B\r\n', 1);
+    changes.cancel(prepare().capture);
+    put(first, 'A\r\n', 1);
+    put(other, 'C\r\n', 2);
+    const mixed = prepare();
+    assert.deepEqual(mixed.edits.map(row => row.key), [other]);
+    publish(mixed);
+    put(first, 'A\r\n', 3);
+    put(other, 'D\r\n', 2);
+    const changed = prepare();
+    assert.deepEqual(changed.edits.map(row => [row.key, row.order]), [[first, 3], [other, 2]]);
+    publish(changed);
+    tracker.fileSnapshots.delete(other);
+    changes.remove('fileSnapshots', other);
+    publish(prepare());
+    put(other, 'D\r\n', 2);
+    const recreated = prepare();
+    assert.deepEqual(recreated.edits.map(row => row.key), [other]);
+    publish(recreated);
 });
 
 test('SESSION-DELTA exact escaped byte and snapshot limits retain rejected data for retry', () => {

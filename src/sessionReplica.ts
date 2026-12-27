@@ -2,14 +2,16 @@ import { parentPort, workerData } from 'node:worker_threads';
 import type { RecoveryWindow } from './sessionRecovery';
 import { recoverySnapshot } from './sessionRecovery';
 import { sqliteEngineId } from './sqliteDatabase';
-import { SessionCopy, type SessionDelta } from './sqliteSession';
-import type { VerifiedReceipt } from './sqliteRecovery';
+import { SessionCopy, type SessionDelta, type StagedPublication } from './sqliteSession';
 
 export type ReplicaRequest =
     | { type: 'open' | 'verify' | 'readArchive' | 'close' }
     | { type: 'prepareFold' | 'confirmArchive'; chain: string }
     | { type: 'finishFold'; proof?: string }
-    | { type: 'stage' | 'stageArchive'; op: string; delta: SessionDelta }
+    | { type: 'stageFold' | 'commitFold'; proof: string }
+    | { type: 'abortFold' }
+    | { type: 'stage'; op: string; delta: SessionDelta; foldProof?: string }
+    | { type: 'stageArchive'; op: string; delta: SessionDelta }
     | { type: 'decide'; gate: Int32Array };
 
 export interface ReplicaStatus {
@@ -25,7 +27,7 @@ export interface ReplicaStatus {
 
 const port = parentPort!;
 let copy: SessionCopy;
-let staged: VerifiedReceipt | undefined;
+let staged: StagedPublication | undefined;
 
 // Only the lease holder creates this worker. It never receives a SQL
 // string, an arbitrary database path, or a decision from another client.
@@ -59,6 +61,19 @@ async function execute(request: ReplicaRequest): Promise<void> {
                 copy.checkIdentity();
                 await copy.index.finishFold(copy, request.proof);
                 break;
+            case 'stageFold':
+                if (copy.pending || staged) { throw new Error('Unresolved recovery operation'); }
+                await copy.stageFold(request.proof);
+                break;
+            case 'commitFold':
+                copy.commitFold(request.proof);
+                break;
+            case 'abortFold':
+                // The coordinator lost ownership or failed between staging
+                // and the decision. Never publish a private transaction here.
+                if (staged) { copy.rollback(); staged = undefined; }
+                else { copy.abortFold(); }
+                break;
             case 'stageArchive': {
                 if (staged || copy.pending) { throw new Error('Overlapping recovery operation'); }
                 const candidate = copy.stageArchive(request.op, request.delta);
@@ -75,16 +90,13 @@ async function execute(request: ReplicaRequest): Promise<void> {
                 break;
             case 'stage':
                 if (staged || copy.pending) { throw new Error('Overlapping recovery operation'); }
-                staged = copy.stageApproved(request.op, request.delta);
+                staged = copy.stagePublication(request.op, request.delta, request.foldProof);
                 break;
             case 'decide': {
                 if (!staged) { throw new Error('Missing staged recovery operation'); }
                 const { gate } = request;
                 Atomics.wait(gate, 0, 0, 65_000);
-                if (Atomics.compareExchange(gate, 0, 0, -1) === 1) {
-                    copy.commit();
-                    copy.finish(staged);
-                } else { copy.rejectWrite(); }
+                staged.decide(Atomics.compareExchange(gate, 0, 0, -1) === 1);
                 staged = undefined;
                 break;
             }

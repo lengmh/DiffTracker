@@ -321,6 +321,11 @@ interface BaselineTransaction {
     deferReady?: boolean;
     readyPrepared?: boolean;
     baselineRecovery?: (SessionBackup | { sqlite: true }) & { prepared: boolean };
+    // The host has approved the final SQLite write. Only the two receipts
+    // can settle it now; this is not a successful publication yet.
+    sqlitePublishing?: boolean;
+    replacesPausedCoverage?: boolean;
+    undoReview?: FileDiff;
     durablyCommitted?: boolean;
     suppressedResourcePath?: string;
     rollback: () => void;
@@ -652,6 +657,12 @@ export class DiffTracker {
         if (!commit && !transaction.durablyCommitted) { transaction.rollback(); }
         this.baselineTransaction = undefined;
         transaction.finish();
+        if (transaction.sqlitePublishing && transaction.epoch !== this.sessionEpoch &&
+            !this.isRecording && !this.disposed && !this.recoveryBlocked) {
+            // Stop froze observation immediately. Its save could not be
+            // scheduled while the authorized candidate still owned the queue.
+            this.schedulePersistState();
+        }
         this._onDidChangeLifecycleState.fire();
     }
     private cancelBaselineForReplacement(): () => void {
@@ -742,14 +753,19 @@ export class DiffTracker {
             if (batch) { this.retainDirectoryPublicationUncertainty(batch.root); }
         }
         this.invalidateRuntimeCreationPublications(undefined, true);
-        if (this.baselineTransaction?.baselineRecovery?.prepared && !this.baselineTransaction.durablyCommitted) {
+        const transaction = this.baselineTransaction;
+        const recovery = transaction?.baselineRecovery;
+        if (recovery?.prepared && !('sqlite' in recovery) && !transaction?.durablyCommitted) {
             // An in-flight intent write may still finish after cancellation. Do
             // not let a new baseline overwrite its recovery source before reload.
             this.recoveryBlocked = true;
             this.recoveryRequiresReload = true;
             this.persistenceIssue = 'Baseline acceptance was interrupted during durable preparation; reload to recover the saved review before starting a new baseline.';
         }
-        if (this.baselineTransaction) { this.endBaselineTransaction(this.baselineTransaction, false); }
+        // Invalidate unapproved work, including the final live check. Once
+        // approved, leave settlement to the owner. A flush for the next epoch
+        // waits for transaction.done before capturing its stopped projection.
+        if (transaction && !transaction.sqlitePublishing) { this.endBaselineTransaction(transaction, false); }
         this.restoringEpoch = undefined;
         this.initialIgnoreEpoch = undefined;
         this.initialWatchBoundaryMs = undefined;
@@ -1150,6 +1166,9 @@ export class DiffTracker {
     private cleanupRestored = false;
     private persistenceIssue: string | undefined;
     private persistenceFailed = false;
+    // Unlike a user Stop, a forced pause cannot certify a frozen projection.
+    // Keep the queued marker as a barrier until an explicit replacement wins.
+    private sqliteCoveragePause?: Promise<boolean>;
     private baselineCompletionVersion = 0;
     private baselineGitContexts = new Map<string, GitContextSnapshot>();
     private pausedGitRepositories = new Map<string, string>();
@@ -1247,7 +1266,7 @@ export class DiffTracker {
     }
 
     public async restorePersistedState(): Promise<RestoreOutcome> {
-        if (this.disposed) { return 'blocked'; }
+        if (this.disposed || this.baselineTransaction?.sqlitePublishing || this.sqliteCoveragePause) { return 'blocked'; }
         const epoch = this.advanceEpoch();
         this.storageLoaded = false;
         this.cleanupRestored = false;
@@ -2380,6 +2399,7 @@ export class DiffTracker {
     public startRecording(): boolean {
         if (this.getWorkspaceRoots().length === 0) { return false; }
         if (this.disposed || this.recoveryBlocked || this.savedSessionRetryActive || this.archiveRestoreTask ||
+            this.baselineTransaction?.sqlitePublishing ||
             (this.baselineTransaction?.baselineRecovery?.prepared && !this.baselineTransaction.durablyCommitted)) { return false; }
         const identityIssue = this.getPathIdentityIssue();
         if (identityIssue) {
@@ -2478,6 +2498,7 @@ export class DiffTracker {
                     }
                 });
                 transaction.deferReady = true;
+                transaction.replacesPausedCoverage = true;
                 let completed = false;
                 try {
                     let supplemental: SupplementalCoverageInstall | undefined;
@@ -2567,7 +2588,7 @@ export class DiffTracker {
     }
 
     private async performBaselineReset(): Promise<boolean> {
-        if (this.recoveryBlocked ||
+        if (this.recoveryBlocked || this.baselineTransaction?.sqlitePublishing ||
             (this.baselineTransaction?.baselineRecovery?.prepared && !this.baselineTransaction.durablyCommitted)) { return false; }
         // Reset may supersede an unfinished Start. Restore that candidate's
         // tentative retirement before deriving this replacement plan as well.
@@ -2939,6 +2960,7 @@ export class DiffTracker {
             pendingScopeSuspendedPaths: this.pendingScopeSuspendedPaths
         };
         const transaction = this.beginBaselineTransaction(() => { Object.assign(this, previous); });
+        transaction.replacesPausedCoverage = true;
         this.fileSnapshots = new Map();
         this.fileModes = new Map();
         this.baselineExistingFiles = new Set();
@@ -4919,7 +4941,7 @@ export class DiffTracker {
     }
 
     private schedulePersistState(): void {
-        if (!this.storageUri || this.baselineTransaction) {
+        if (!this.storageUri || this.baselineTransaction || this.sqliteCoveragePause) {
             return;
         }
 
@@ -4952,12 +4974,16 @@ export class DiffTracker {
         const epoch = this.sessionEpoch;
         if (!this.storageUri || (this.storageMode !== 'json' && !this.storageLoaded)) { return false; }
 
+        const sqlite = this.sessionStore.incremental;
+        // Shutdown advances the epoch but must still drain this marker. A
+        // later pause owns its own place in the same publication queue.
+        const current = (): boolean => sqlite ? this.sqliteCoveragePause === pending : epoch === this.sessionEpoch;
         const task = async (): Promise<boolean> => {
-            if (epoch !== this.sessionEpoch) { return false; }
+            if (!current()) { return false; }
             try {
-                return await this.sessionStore.retainFailureMarker(message, () => epoch === this.sessionEpoch);
+                return await this.sessionStore.retainFailureMarker(message, current);
             } catch (error) {
-                if (epoch === this.sessionEpoch) {
+                if (current()) {
                     this.reportPersistenceIssue(
                         'Failed to retain the mandatory coverage failure marker.',
                         error
@@ -4966,8 +4992,10 @@ export class DiffTracker {
                 return false;
             }
         };
-        this.persistStateWriteQueue = this.persistStateWriteQueue.then(task, task);
-        return this.persistStateWriteQueue;
+        const pending = this.persistStateWriteQueue.then(task, task);
+        if (sqlite) { this.sqliteCoveragePause = pending; }
+        this.persistStateWriteQueue = pending;
+        return pending;
     }
 
     private async pauseRecordingForUnpersistableCoverage(
@@ -4994,9 +5022,11 @@ export class DiffTracker {
             clearTimeout(this.persistTimer);
             this.persistTimer = undefined;
         }
+        // A listener can close the host synchronously on the pause signal.
+        const marker = this.sessionStore.incremental ? this.retainPersistenceFailureMarker(message) : undefined;
         this._onDidChangeRecordingState.fire(false);
         this._onDidChangeBaselineState.fire('building');
-        await this.retainPersistenceFailureMarker(message);
+        await (marker ?? this.retainPersistenceFailureMarker(message));
         this.reportPersistenceIssue(message, error);
         this.emitTrackChangesEvent({ fullRefresh: true, baselineChanged: true });
     }
@@ -5027,6 +5057,11 @@ export class DiffTracker {
             await this.baselineTransaction.done;
             if (epoch !== this.sessionEpoch) { return false; }
             return this.flushPersistState(completedBaseline, undefined, retainFailureMarker,waitForDirectoryBatches,extensionHostShutdown);
+        }
+        const coveragePause = this.sqliteCoveragePause;
+        if (coveragePause && !(completedBaseline && transaction?.replacesPausedCoverage)) {
+            await coveragePause;
+            return false;
         }
         // Before discovery, an empty in-memory session means "not loaded",
         // never "clear". The same holds after closing the selected adapter.
@@ -5070,10 +5105,14 @@ export class DiffTracker {
             extensionHostShutdown,
             synchronousPublication: creations.length > 0,
             current: transactionCurrent,
-            authorize: () => transactionCurrent() &&
-                (!transaction?.baselineRecovery || completionVersion === this.baselineCompletionVersion) &&
-                (!archive || !transaction || !this.restoreEvents.size) &&
-                (transaction?.commitValid?.() ?? true) && transactionCurrent(),
+            authorize: () => {
+                if (!transactionCurrent() ||
+                    (transaction?.baselineRecovery && completionVersion !== this.baselineCompletionVersion) ||
+                    (archive && transaction && this.restoreEvents.size) ||
+                    !(transaction?.commitValid?.() ?? true) || !transactionCurrent()) { return false; }
+                if (incremental && transaction && retainFailureMarker) { transaction.sqlitePublishing = true; }
+                return true;
+            },
             published: () => {
                 if (incremental && transaction && retainFailureMarker) { transaction.durablyCommitted = true; }
                 if (hasState) {
@@ -5084,8 +5123,12 @@ export class DiffTracker {
                         }
                     }
                 }
-                this.persistenceIssue = undefined;
-                this.persistenceFailed = false;
+                // An older authorized Keep can settle after a newer failure.
+                if (this.sqliteCoveragePause === coveragePause) {
+                    this.sqliteCoveragePause = undefined;
+                    this.persistenceIssue = undefined;
+                    this.persistenceFailed = false;
+                }
                 this._onDidChangeLifecycleState.fire();
             },
             failed: (message, error) => {
@@ -5093,7 +5136,7 @@ export class DiffTracker {
                     this.recoveryBlocked = true;
                     this.recoveryRequiresReload = true;
                 }
-                if (epoch === this.sessionEpoch) { this.reportPersistenceIssue(message, error); }
+                if (epoch === this.sessionEpoch || transaction?.sqlitePublishing) { this.reportPersistenceIssue(message, error); }
             }
         };
         const persistTask = incremental
@@ -7799,7 +7842,9 @@ export class DiffTracker {
             return true;
         }
         try {
+            if (this.sqliteCoveragePause) { await this.sqliteCoveragePause; }
             await this.sessionStore.discardRecoveryState();
+            this.sqliteCoveragePause = undefined;
             this.storageLoaded = true;
             this.recoveryBlocked = false;
             this.recoveryRequiresReload = false;
@@ -12364,6 +12409,11 @@ export class DiffTracker {
     ): void {
         filePath = this.canonicalTrackingPath(filePath);
         if (this.pendingWriteFiles.has(filePath)) { return; }
+        if (this.baselineTransaction?.undoReview?.filePath === filePath) {
+            // A new observation can also make the candidate clean. In that
+            // case an absent pending row is evidence, not a missing Undo row.
+            this.baselineTransaction.undoReview = undefined;
+        }
         const currentExists = options?.currentExists !== false;
         const hadTrackedChange = this.trackedChanges.has(filePath);
         const hadLineChanges = this.lineChanges.has(filePath);
@@ -13134,14 +13184,27 @@ export class DiffTracker {
             this.reportPersistenceIssue('Cannot archive the Git review because extension storage is unavailable.');
             return false;
         }
+        const epoch = this.sessionEpoch;
         if (!await this.flushPendingPersistence()) { return false; }
-        try {
-            await this.sessionStore.archiveCurrent();
-            return true;
-        } catch (error) {
-            this.reportPersistenceIssue('Failed to archive the current Code Diff Tracker review; repository rebuild was blocked.', error);
-            return false;
-        }
+        const archive = async (): Promise<boolean> => {
+            if (!this.isCurrentEpoch(epoch) || this.sessionStore.blocked) { return false; }
+            try {
+                await this.sessionStore.archiveCurrent();
+                return true;
+            } catch (error) {
+                if (this.sessionStore.blocked) {
+                    this.recoveryBlocked = true;
+                    this.recoveryRequiresReload = true;
+                }
+                this.reportPersistenceIssue('Failed to archive the current Code Diff Tracker review; repository rebuild was blocked.', error);
+                return false;
+            }
+        };
+        if (!this.sessionStore.incremental) { return archive(); }
+        // An archive advances the SQLite parent just like a save. Serialize
+        // the host-side receipt too, not only the worker's SQL operations.
+        this.persistStateWriteQueue = this.persistStateWriteQueue.then(saved => saved && archive());
+        return this.persistStateWriteQueue;
     }
 
     public async rebuildRepositoryBaseline(repoRoot: string, context: GitContextSnapshot): Promise<boolean> {
@@ -13677,6 +13740,7 @@ export class DiffTracker {
 
     private async commitAcknowledgeTransaction(filePath: string, epoch: number, transaction: BaselineTransaction): Promise<boolean> {
         let committed = false;
+        const reviewed = this.trackedChanges.get(filePath);
         try {
             // The candidate baseline already contains the approved identity.
             // Publish its stopped pending projection in the same durable write,
@@ -13698,7 +13762,11 @@ export class DiffTracker {
             }
             return false;
         } finally {
-            const invalidTarget = this.isCurrentEpoch(epoch) && transaction.valid && !transaction.valid();
+            const invalidTarget = !committed && this.isCurrentEpoch(epoch) && transaction.valid && !transaction.valid();
+            if (committed && transaction.sqlitePublishing && !this.isRecording && epoch !== this.sessionEpoch) {
+                if (this.largeFileReminders.has(filePath)) { this.publishLargeFileReminder(filePath); }
+                else if (this.trackedChanges.get(filePath) === reviewed) { this.restoreFrozenActionReview(filePath, undefined); }
+            }
             this.endBaselineTransaction(transaction, committed);
             if (!committed) { await this.rollbackBaselineAcceptancePersistence(transaction, epoch, !!invalidTarget); }
             if (!committed && this.isCurrentEpoch(epoch) && this.isRecording) {
@@ -15053,6 +15121,9 @@ export class DiffTracker {
                 return this.actionResult(filePath, 'conflict', 'Cannot undo Keep because the file, baseline or session changed');
             }
             const transaction = this.beginKeepTransaction(filePath, review, signature);
+            // During a live Undo there may be no pending row: Keep just
+            // removed it. Retain the reviewed bytes until the decision settles.
+            if (this.sessionStore.incremental) { transaction.undoReview = previous; }
             // The final Keep of a retained review released its out-of-scope
             // baseline. An explicit undo restores that exact path only.
             if (released) { this.retainedReviewPaths.add(filePath); }
@@ -15104,7 +15175,7 @@ export class DiffTracker {
             }
             // Callbacks may have updated or removed the review while the
             // candidate baseline was being persisted. Preserve that newer view.
-            const latest = this.trackedChanges.get(filePath);
+            const latest = this.trackedChanges.get(filePath) ?? transaction.undoReview;
             const currentContent = latest?.currentContent ?? this.fileSnapshots.get(filePath)!;
             const currentExists = latest ? !latest.isDeleted : this.baselineExistingFiles.has(filePath);
             this.fileSnapshots.set(filePath, content);
@@ -15238,7 +15309,15 @@ export class DiffTracker {
             if (this.isCurrentEpoch(epoch)) { this.reportPersistenceIssue('Keep transaction failed; prior baseline retained.', error); }
             return false;
         } finally {
-            const invalidTarget = this.isCurrentEpoch(epoch) && transaction.valid && !transaction.valid();
+            const invalidTarget = !committed && this.isCurrentEpoch(epoch) && transaction.valid && !transaction.valid();
+            if (committed && transaction.sqlitePublishing && !this.isRecording && epoch !== this.sessionEpoch) {
+                // Stop already detached the watchers. Rebase only the evidence
+                // it froze, never a disk read from after the stop.
+                const frozen = this.trackedChanges.get(filePath) ?? transaction.undoReview;
+                if (frozen?.reviewKind === 'text' && !frozen.unavailableReason) {
+                    this.updateTrackedDiff(filePath, frozen.currentContent, { baselineChanged: true, currentExists: !frozen.isDeleted });
+                }
+            }
             this.endBaselineTransaction(transaction, committed);
             if (!committed) { await this.rollbackBaselineAcceptancePersistence(transaction, epoch, !!invalidTarget); }
             if (!committed && this.isCurrentEpoch(epoch) && this.isRecording && this.fileSnapshots.has(filePath) &&
@@ -16921,6 +17000,7 @@ export class DiffTracker {
             this.archiveRestoreStopRequested = true;
             await this.archiveRestoreTask;
         }
+        if (this.baselineTransaction?.sqlitePublishing) { await this.baselineTransaction.done; }
         this.advanceEpoch();
         this.disposed = true;
         this._onDidChangeLifecycleState.fire();

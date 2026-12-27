@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { setImmediate as yieldToHost } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import type { ReplicaRequest, ReplicaStatus } from './sessionReplica';
 import { checkpoint, minCheckpointBytes } from './sessionCheckpoint';
@@ -18,6 +19,17 @@ export interface SessionDelta {
 export interface SavedSession extends SessionDelta {
     op: string;
     seq: number;
+}
+
+interface WaitingSave {
+    parent: string;
+    delta: SessionDelta;
+    authorize(gate: Int32Array): boolean;
+}
+
+export interface StagedPublication {
+    chain: string;
+    decide(approved: boolean): void;
 }
 
 type Role = 'main' | 'recovery';
@@ -97,6 +109,7 @@ export class SessionCopy extends SqliteDatabase {
     public header?: string;
     public pending?: VerifiedReceipt;
     public archive?: VerifiedReceipt;
+    private stagedFold?: string;
     private readonly fileId: fs.BigIntStats;
     public readonly walId?: string;
 
@@ -275,9 +288,62 @@ export class SessionCopy extends SqliteDatabase {
     }
 
     public stageApproved(op: string, delta: SessionDelta): VerifiedReceipt {
+        return this.writeApproved(op, delta, 'begin');
+    }
+
+    private writeApproved(op: string, delta: SessionDelta, mode: 'begin' | 'fold'): VerifiedReceipt {
         this.checkIdentity();
         requireValid(op.startsWith('approved:') && delta.edits.every(row => row.revision === this.seq + 1));
-        return this.stage(delta, op, proof(this.head, op, delta), delta.edits.map(split));
+        const digest = proof(this.head, op, delta);
+        const parts = delta.edits.map(split);
+        if (mode === 'begin') { this.beginWrite(); }
+        return this.append(delta, op, digest, parts);
+    }
+
+    public async stageFold(proof: string): Promise<void> {
+        this.checkIdentity();
+        requireValid(!this.stagedFold);
+        await this.index.finishFold(this, proof, 'stage');
+        this.stagedFold = proof;
+    }
+
+    private checkStagedFold(proof: string): void {
+        this.checkIdentity();
+        requireValid(proof && this.stagedFold === proof);
+    }
+
+    public commitFold(proof: string): void {
+        this.checkStagedFold(proof);
+        this.commit();
+        this.stagedFold = undefined;
+    }
+
+    public abortFold(): void {
+        if (this.stagedFold === undefined) { return; }
+        this.stagedFold = undefined;
+        this.rollback();
+    }
+
+    public stagePublication(op: string, delta: SessionDelta, foldProof?: string): StagedPublication {
+        if (foldProof !== undefined) {
+            this.checkStagedFold(foldProof);
+            // Refusing this save must not undo a verified, overdue fold.
+            this.exec('SAVEPOINT waiting_save');
+            this.stagedFold = undefined;
+        } else { requireValid(!this.stagedFold); }
+        const entry = this.writeApproved(op, delta, foldProof === undefined ? 'begin' : 'fold');
+        return {
+            chain: entry.chain,
+            decide: approved => {
+                if (approved) {
+                    this.commit();
+                    this.finish(entry);
+                } else if (foldProof !== undefined) {
+                    this.exec('ROLLBACK TO waiting_save; RELEASE waiting_save');
+                    this.commit();
+                } else { this.rejectWrite(); }
+            }
+        };
     }
 
     public stageArchive(op: string, delta: SessionDelta): VerifiedReceipt {
@@ -288,9 +354,13 @@ export class SessionCopy extends SqliteDatabase {
     }
 
     public stage(delta: SessionDelta, op: string, digest: string, parts: ReturnType<typeof split>[]): VerifiedReceipt {
+        this.beginWrite();
+        return this.append(delta, op, digest, parts);
+    }
+
+    private append(delta: SessionDelta, op: string, digest: string, parts: ReturnType<typeof split>[]): VerifiedReceipt {
         const seq = this.seq + 1;
         const sealed = this.role === 'main' || op.startsWith('approved:');
-        this.beginWrite();
         this.all('INSERT INTO receipt VALUES(?,?,?,?,?,?,?,?,?)',
             seq, op, this.head, digest, delta.header ?? null, delta.bytes, delta.snapshotCount, sealed ? 1 : 0,
             sealed ? Date.now() : null);
@@ -633,7 +703,11 @@ export class SqliteSession {
         return [mirror.value, primary.value];
     }
 
-    public async publish(input: SessionDelta, authorize: (gate: Int32Array) => boolean): Promise<boolean> {
+    public publish(input: SessionDelta, authorize: (gate: Int32Array) => boolean): Promise<boolean> {
+        return this.publishDelta(input, authorize);
+    }
+
+    private async publishDelta(input: SessionDelta, authorize: (gate: Int32Array) => boolean, foldProof?: string): Promise<boolean> {
         this.opening = undefined;
         const gate = new Int32Array(new SharedArrayBuffer(4));
         const decide = () => {
@@ -654,7 +728,8 @@ export class SqliteSession {
         const delta = { ...input, edits: input.edits.map(row => ({ ...row, revision: main.seq + 1 })) };
         const peer = this.replica!;
         try {
-            const [mirror, primary] = await this.parallel({ type: 'stage', op, delta }, () => main.stageApproved(op, delta));
+            const [mirror, primary] = await this.parallel({ type: 'stage', op, delta, foldProof },
+                () => main.stagePublication(op, delta, foldProof));
             requireValid(primary.chain === mirror.chain);
             this.checkReplica();
             // Both transactions are still private. Neither writer may
@@ -662,14 +737,15 @@ export class SqliteSession {
             const confirmation = peer.request({ type: 'decide', gate });
             let approved: boolean;
             try {
-                approved = decide();
-                if (approved) {
-                    main.commit();
-                    main.finish(primary);
-                } else { main.rejectWrite(); }
+                try { approved = decide(); }
+                finally {
+                    // An absent host cannot notify the other writer. Release
+                    // it before our own rollback or FULL commit can block.
+                    Atomics.compareExchange(gate, 0, 0, -1);
+                    Atomics.notify(gate, 0);
+                }
+                primary.decide(approved);
             } finally {
-                Atomics.compareExchange(gate, 0, 0, -1);
-                Atomics.notify(gate, 0);
                 this.replicaStatus = await confirmation;
             }
             this.checkReplica();
@@ -819,12 +895,16 @@ export class SqliteSession {
         return this.pendingCheckpoint;
     }
 
-    public async maintain(shouldYield: () => boolean = () => false): Promise<void> {
+    public async maintain(
+        shouldYield: () => boolean = () => false,
+        waitingSave?: () => WaitingSave | undefined
+    ): Promise<boolean | undefined> {
         if (recoveryDelay(this.window(), Date.now()) !== 0) { return; }
         await this.separate();
         this.checkReplica();
         const peer = this.replica!;
         this.opening = undefined;
+        let saved: boolean | undefined;
         try {
             await SqliteRecovery.foldPair(this.main, {
                 window: this.replicaStatus!.window,
@@ -835,13 +915,35 @@ export class SqliteSession {
                 },
                 finish: async proof => {
                     this.replicaStatus = await peer.request({ type: 'finishFold', proof });
-                }
+                },
+                finishTogether: waitingSave && (async proof => {
+                    // No queue entry may execute between the two checks. Let
+                    // messages that arrived during rewrite/readback become
+                    // visible before either writer starts a standalone sync.
+                    [this.replicaStatus] = await this.parallel({ type: 'stageFold', proof }, () => this.main.stageFold(proof));
+                    await yieldToHost();
+                    this.checkReplica();
+                    const next = waitingSave();
+                    if (next && next.parent === this.head && next.delta.header && next.delta.edits.length) {
+                        saved = await this.publishDelta(next.delta, next.authorize, proof);
+                    } else {
+                        [this.replicaStatus] = await this.parallel({ type: 'commitFold', proof }, () => this.main.commitFold(proof));
+                    }
+                })
             }, this.main.chain, Date.now(), () => {
                 this.checkReplica();
                 return shouldYield();
             });
             this.checkReplica();
-        } catch (error) { this.uncertain = true; throw error; }
+            return saved;
+        } catch (error) {
+            this.uncertain = true;
+            // A successful stage may have a failed peer, or the final owner
+            // check may have thrown before either side saw a decision.
+            this.main.abortFold();
+            await peer.request({ type: 'abortFold' }).catch(() => undefined);
+            throw error;
+        }
     }
 
     public async shutdown(): Promise<void> {

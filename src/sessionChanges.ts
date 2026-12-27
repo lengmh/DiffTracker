@@ -66,6 +66,10 @@ export class SessionChanges {
     private published = 0;
     private readonly pending = new Map<SessionTable, Map<string, PendingEntry>>();
     private readonly sizes = new Map<SessionTable, Map<string, number>>();
+    // Share immutable text with the projection, not a second copy of the row JSON.
+    // A queued edit can outlive its entry in pending, so key its text by edit.
+    private readonly snapshotTexts = new WeakMap<SessionEdit, string>();
+    private readonly publishedSnapshots = new Map<string, { text: string; order: number }>();
     private readonly captures = new WeakSet<SessionCapture>();
     private readonly writes = new WeakSet<SessionWrite>();
     private rowBytes = 0;
@@ -84,7 +88,9 @@ export class SessionChanges {
             sizes.set(row.key, size);
             this.rowBytes += size;
             this.clock = Math.max(this.clock, row.order, row.revision);
-            if (row.table === 'revertHistory' || row.table === 'revertItems') {
+            if (row.table === 'fileSnapshots') {
+                this.publishedSnapshots.set(row.key, { text: this.snapshotText(row), order: row.order });
+            } else if (row.table === 'revertHistory' || row.table === 'revertItems') {
                 this.history.set(row.key, {
                     order: row.order, item: row.table === 'revertItems' ? JSON.parse(row.json) : undefined
                 });
@@ -92,12 +98,28 @@ export class SessionChanges {
         }
     }
 
+    /** Cold rows are decoded once for both the journal and the projection. */
+    public snapshotText(row: SessionEdit): string {
+        const text = this.snapshotTexts.get(row);
+        if (text !== undefined) { return text; }
+        const value = JSON.parse(row.json!);
+        if (!Array.isArray(value) || value.length !== 2 || value[0] !== row.key || typeof value[1] !== 'string') {
+            throw new Error('Invalid session snapshot');
+        }
+        this.snapshotTexts.set(row, value[1]);
+        return value[1];
+    }
+
     public replace(table: DirectTable, key: string, json: string, order: number): void {
         this.record(table, key, json, order);
     }
 
     public put<K extends DirectTable>(table: K, key: string, value: SessionValues[K], order = 0): void {
-        this.record(table, key, JSON.stringify(value), order);
+        const edit = this.record(table, key, JSON.stringify(value), order);
+        if (table === 'fileSnapshots' && Array.isArray(value) && value.length === 2 &&
+            value[0] === key && typeof value[1] === 'string') {
+            this.snapshotTexts.set(edit, value[1]);
+        }
     }
 
     /** Use a live reader for mutable evidence. Nested changes while a write is
@@ -110,13 +132,15 @@ export class SessionChanges {
         this.record(table, key, undefined, 0);
     }
 
-    private record(table: SessionTable, key: string, json: string | undefined, order: number, read?: () => unknown): void {
+    private record(table: SessionTable, key: string, json: string | undefined, order: number, read?: () => unknown): SessionEdit {
         let entries = this.pending.get(table);
         if (!entries) {
             entries = new Map();
             this.pending.set(table, entries);
         }
-        entries.set(key, { edit: Object.freeze({ table, key, json, order, revision: ++this.clock }), read });
+        const edit = Object.freeze({ table, key, json, order, revision: ++this.clock });
+        entries.set(key, { edit, read });
+        return edit;
     }
 
     private refresh(entry: PendingEntry): SessionEdit {
@@ -203,9 +227,14 @@ export class SessionChanges {
         const counts = new Map<SessionTable, number>();
         for (const [name, sizes] of this.sizes) { counts.set(name, sizes.size); }
         let rowBytes = this.rowBytes;
-        const edits = capture.header === undefined ? [] : capture.edits.filter(edit =>
-            edit.revision > this.published && (edit.json !== undefined || this.sizes.get(edit.table)?.has(edit.key))
-        );
+        const edits = capture.header === undefined ? [] : capture.edits.filter(edit => {
+            if (edit.revision <= this.published) { return false; }
+            if (edit.json === undefined) { return this.sizes.get(edit.table)?.has(edit.key); }
+            if (edit.table !== 'fileSnapshots') { return true; }
+            const text = this.snapshotText(edit);
+            const parent = this.publishedSnapshots.get(edit.key);
+            return parent?.order !== edit.order || parent.text !== text;
+        });
         for (const { table, key, json } of edits) {
             const previous = this.sizes.get(table)?.get(key);
             rowBytes += (json === undefined ? 0 : Buffer.byteLength(json)) - (previous ?? 0);
@@ -252,9 +281,15 @@ export class SessionChanges {
         }
         if (capture.header === undefined) {
             this.sizes.clear();
+            this.publishedSnapshots.clear();
             this.rowBytes = 0;
         }
-        for (const { table, key, json } of write.edits) {
+        for (const edit of write.edits) {
+            const { table, key, json } = edit;
+            if (table === 'fileSnapshots') {
+                if (json === undefined) { this.publishedSnapshots.delete(key); }
+                else { this.publishedSnapshots.set(key, { text: this.snapshotText(edit), order: edit.order }); }
+            }
             let sizes = this.sizes.get(table);
             if (!sizes) {
                 sizes = new Map();

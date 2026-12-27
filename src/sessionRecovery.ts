@@ -5,6 +5,11 @@ const maxAgeMs = 10 * 60 * 1000;
 const maxIncrementBytes = 16 * 1024 * 1024;
 export const recoveryQuietMs = 100;
 
+/** Only for elapsed time inside this process. Never persist this clock. */
+export function monotonicMs(): number {
+    return Number(process.hrtime.bigint() / 1_000_000n);
+}
+
 /** The first complete state and the last delta kept for rollback do not
  * count again after a fold. Both inputs come from durable, sealed receipts. */
 export interface RecoveryWindow {
@@ -38,8 +43,8 @@ export class RecoveryTimer {
 
     public constructor(private readonly enqueue: () => void) {}
 
-    public schedule(window: RecoveryWindow, now = Date.now(), notBefore = now): void {
-        const remaining = recoveryDelay(window, now);
+    public schedule(window: RecoveryWindow, now = monotonicMs(), notBefore = now): void {
+        const remaining = recoveryDelay(window, Date.now());
         if (remaining === undefined) {
             this.cancel();
             return;

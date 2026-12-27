@@ -35,6 +35,9 @@ export interface RemoteFold {
     window: RecoveryWindow;
     prepare(chain: string): Promise<string>;
     finish(proof?: string): Promise<void>;
+    /** Both writers are due. Their owner can hold both verified changes
+     * until it chooses a standalone or a combined commit. */
+    finishTogether?(proof: string): Promise<void>;
 }
 
 interface FoldPlan {
@@ -213,6 +216,10 @@ export class SqliteRecovery {
             await yieldToHost();
             if (shouldYield()) { return false; }
             remotePrepared = false;
+            if (mainDue && recoveryDue && b.finishTogether) {
+                await b.finishTogether(main.value);
+                return true;
+            }
             const backup = b.finish(recoveryDue ? mirror.value : undefined);
             // On one thread retain the recovery-first interrupt boundary. On
             // separate threads the two short transactions can overlap.
@@ -300,7 +307,7 @@ export class SqliteRecovery {
         this.updatePin(() => this.remove(name));
     }
 
-    public async finishFold(copy: RecoveryCopy, proof?: string): Promise<void> {
+    public async finishFold(copy: RecoveryCopy, proof?: string, mode: 'commit' | 'stage' = 'commit'): Promise<void> {
         try {
             if (proof === undefined) { return; }
             if (!this.prepared || proof !== this.prepared.proof) { throw new Error('Stale recovery fold'); }
@@ -318,7 +325,7 @@ export class SqliteRecovery {
                     this.owners() !== owners) {
                     throw new Error('Recovery verification failed after folding');
                 }
-                await this.db.commit();
+                if (mode === 'commit') { await this.db.commit(); }
             } catch (error) {
                 this.db.rollback();
                 throw error;

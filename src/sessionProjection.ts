@@ -53,7 +53,7 @@ export class SessionProjection {
         }
         for (const row of rows) {
             if (row.table === 'revertHistory' || row.table === 'revertItems') { continue; }
-            const value = JSON.parse(row.json!);
+            const value = row.table === 'fileSnapshots' ? [row.key, this.changes.snapshotText(row)] : JSON.parse(row.json!);
             this.tables.get(row.table)!.set(row.key, {
                 value, signature: signature(row.table, value), order: row.order, seen: 0
             });
@@ -92,8 +92,12 @@ export class SessionProjection {
                     previous.seen = this.generation;
                     continue;
                 }
-                const json = table === 'fileSnapshots' || table === 'stoppedReviews' ? JSON.stringify(value) : next;
-                this.changes.replace(table, key, json, order);
+                if (table === 'fileSnapshots') {
+                    this.changes.put(table, key, [key, next], order);
+                } else {
+                    const json = table === 'stoppedReviews' ? JSON.stringify(value) : next;
+                    this.changes.replace(table, key, json, order);
+                }
                 entries.set(key, { value, signature: next, order, seen: this.generation });
                 this.unchecked.add(key);
             }
