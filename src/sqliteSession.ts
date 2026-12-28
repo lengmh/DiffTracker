@@ -7,7 +7,7 @@ import type { ReplicaRequest, ReplicaStatus } from './sessionReplica';
 import { checkpoint, minCheckpointBytes } from './sessionCheckpoint';
 import { assembleSession, collections, type SessionEdit, type SessionTable } from './sessionChanges';
 import { planRecoveryFold, recoveryDelay, recoverySnapshot } from './sessionRecovery';
-import { checkDatabaseFiles, regularFile, SqliteDatabase, sqliteEngineId, walIdentity } from './sqliteDatabase';
+import { checkDatabaseFiles, databaseIdentityMatches, regularFile, SqliteDatabase, sqliteEngineId, walIdentity } from './sqliteDatabase';
 import { logicalDigest, recoverySchema, SqliteRecovery, type StoredEdit, type VerifiedReceipt } from './sqliteRecovery';
 
 export interface SessionDelta {
@@ -174,9 +174,7 @@ export class SessionCopy extends SqliteDatabase {
     }
 
     public checkIdentity(): void {
-        const current = regularFile(this.file);
-        if (!current || current.dev !== this.fileId.dev || current.ino !== this.fileId.ino ||
-            (this.walId && this.walId !== walIdentity(this.file))) {
+        if (!databaseIdentityMatches(this.file, this.fileId, this.walId)) {
             throw new WrongSession('The review database changed while open');
         }
     }
@@ -453,9 +451,7 @@ class Replica {
     }
 
     public checkIdentity(walId?: string): void {
-        const stat = regularFile(this.file);
-        requireValid(!this.failure && stat && stat.dev === this.fileId.dev && stat.ino === this.fileId.ino &&
-            (!walId || walId === walIdentity(this.file)));
+        requireValid(!this.failure && databaseIdentityMatches(this.file, this.fileId, walId));
     }
 
     public request(request: ReplicaRequest): Promise<ReplicaStatus> {

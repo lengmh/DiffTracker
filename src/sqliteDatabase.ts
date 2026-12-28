@@ -96,8 +96,20 @@ export function checkDatabaseFiles(file: string, creating = false): boolean {
 
 /** The resident writer pins all three files while the shared WAL is live. */
 export function walIdentity(file: string): string {
+    return liveWalIdentity(file, regularFile(file));
+}
+
+/** The DB inode is part of both checks. Use one fresh observation per check,
+ * never a cached stat from staging, authorization or a previous commit. */
+export function databaseIdentityMatches(file: string, opened: fs.BigIntStats, walId?: string): boolean {
+    const current = regularFile(file);
+    return !!current && current.dev === opened.dev && current.ino === opened.ino &&
+        (!walId || liveWalIdentity(file, current) === walId);
+}
+
+function liveWalIdentity(file: string, database: fs.BigIntStats | undefined): string {
     return ['', '-wal', '-shm'].map(suffix => {
-        const stat = regularFile(file + suffix);
+        const stat = suffix ? regularFile(file + suffix) : database;
         if (!stat) { throw new Error('Missing live review database file'); }
         return `${stat.dev}:${stat.ino}`;
     }).join('/');

@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import { SessionMigration, type LegacyImport } from './sessionMigration';
 import { storeDirectory } from './sessionFiles';
-import { monotonicMs, recoveryDelay, recoveryQuietMs, RecoveryTimer } from './sessionRecovery';
+import { monotonicMs, recoveryDelay, recoveryQuietMs, RecoveryTimer, RecoveryTurn } from './sessionRecovery';
 import { hasSqlite, regularFile } from './sqliteDatabase';
 import type { SessionDelta, SqliteSession } from './sqliteSession';
 import type { SessionLimits } from './sessionProjection';
@@ -28,10 +28,7 @@ interface QueuedRequest {
     result?: { saved: boolean; head: string };
 }
 const queued: QueuedRequest[] = [];
-// Coalesce a short burst of per-file accepts. A continuously busy workspace
-// still gets a bounded turn for maintenance, even if it never becomes idle.
-const maxDeferralMs = 1500;
-let dueSince: number | undefined;
+let due: RecoveryTurn | undefined;
 let lastRequest = 0;
 const checkpointOrder = ['recovery', 'main'] as const;
 let nextCheckpoint = 0;
@@ -57,10 +54,9 @@ const timer = new RecoveryTimer(() => {
         const session = storage.session;
         if (recoveryDelay(session.window(), Date.now()) !== 0) { schedule(); return; }
         const now = monotonicMs();
-        dueSince ??= now;
-        const deadline = dueSince + maxDeferralMs;
-        const forced = now >= deadline;
-        const quiet = !queued.length && now - lastRequest >= recoveryQuietMs;
+        const turn = due ??= new RecoveryTurn(now);
+        const forced = now >= turn.deadline;
+        const quiet = !queued.length && now >= turn.readyAt(lastRequest);
         if (forced || quiet) {
             // Optional writeback must never extend the deferral budget.
             if (!forced && (session.checkpointRunning || startWriteback(session))) {
@@ -70,7 +66,7 @@ const timer = new RecoveryTimer(() => {
             let waiting: QueuedRequest | undefined;
             const saved = await session.maintain(() => {
                 storage.checkActive();
-                return queued.length > 0 && monotonicMs() < deadline;
+                return queued.length > 0 && turn.yieldToRequest(now, monotonicMs());
             }, () => {
                 // The queue cannot advance while this turn is running. Only
                 // consume its first ordinary save, never a barrier or a retry.
@@ -92,7 +88,7 @@ const timer = new RecoveryTimer(() => {
                 waiting.result = { saved, head: session.head };
                 // Both old windows were folded. Even a first delta large
                 // enough to trigger the next fold gets its own quiet budget.
-                dueSince = undefined;
+                due = undefined;
                 nextCheckpoint = 0;
             }
         }
@@ -105,10 +101,14 @@ function schedule(): void {
         const session = storage.session;
         const state = session.window();
         const now = monotonicMs();
-        dueSince = recoveryDelay(state, Date.now()) === 0 ? dueSince ?? now : undefined;
-        if (dueSince === undefined) { nextCheckpoint = 0; }
-        const deadline = (dueSince ?? now) + maxDeferralMs;
-        const earliest = session.checkpointRunning ? deadline : Math.min(lastRequest + recoveryQuietMs, deadline);
+        if (recoveryDelay(state, Date.now()) === 0) {
+            due ??= new RecoveryTurn(now);
+        } else {
+            due = undefined;
+            nextCheckpoint = 0;
+        }
+        const earliest = due && session.checkpointRunning ? due.deadline :
+            due?.readyAt(lastRequest) ?? lastRequest + recoveryQuietMs;
         timer.schedule(state, now, earliest);
     }
 }

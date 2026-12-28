@@ -87,7 +87,9 @@ export const recoverySchema = `
 `;
 
 const active = 'session';
-const indexBatchSize = 256;
+// Bound each maintenance statement to 256 bindings or fewer. Give incoming
+// requests a turn between batches, without relinquishing the transaction.
+const indexBatchSize = 64;
 
 function manifestHeader(name: string, receipt: VerifiedReceipt) {
     const { seq, op, parent, digest, chain, header, bytes, snapshotCount } = receipt;
@@ -114,6 +116,40 @@ function sameBase(actual: VerifiedReceipt, expected: VerifiedReceipt): boolean {
     return actual.edits.length === expected.edits.length &&
         same(manifestHeader(active, actual), manifestHeader(active, expected)) &&
         actual.edits.every((row, i) => same(manifestEdit(row), manifestEdit(expected.edits[i])));
+}
+
+// The replay sort uses insertion order to break ties. Preserve the original
+// layout for older or unusual inputs that do not have a distinct order per row.
+function hasOrderTies(rows: readonly StoredEdit[]): boolean {
+    const orders = new Map<SessionEdit['table'], Set<number>>();
+    for (const row of rows) {
+        let seen = orders.get(row.table);
+        if (!seen) { seen = new Set(); orders.set(row.table, seen); }
+        if (seen.has(row.order)) { return true; }
+        seen.add(row.order);
+    }
+    return false;
+}
+
+// Replaying a deletion shifts the rest of the Map, not the immutable edits.
+// Keep surviving rows at their old dense slots and fill holes with new rows
+// or survivors from the truncated tail. Only this copy's verified rows qualify.
+function retainSlots(prior: VerifiedReceipt, previous: readonly StoredEdit[], current: readonly StoredEdit[]) {
+    const displaced = previous.some((row, slot) => row.sourceSeq <= prior.seq && prior.edits[slot] !== row);
+    if (!displaced || hasOrderTies(previous) || hasOrderTies(current)) { return previous; }
+
+    const remaining = new Set(previous);
+    const layout = new Array<StoredEdit>(previous.length);
+    for (let slot = 0; slot < Math.min(prior.edits.length, previous.length); slot++) {
+        const row = prior.edits[slot];
+        if (remaining.delete(row)) { layout[slot] = row; }
+    }
+    let slot = 0;
+    for (const row of remaining) {
+        while (layout[slot]) { slot++; }
+        layout[slot++] = row;
+    }
+    return layout;
 }
 
 // A deletion and recreation can change iteration order if only one side
@@ -244,7 +280,10 @@ export class SqliteRecovery {
             const history = await copy.verify();
             this.checkHistory(expectedChain, history);
             const { previous, latest, current } = planRecoveryFold(history);
-            const base = { ...history[history.length - 2], edits: previous.edits };
+            const base = {
+                ...history[history.length - 2],
+                edits: retainSlots(history[0], previous.edits, current.edits)
+            };
             const head = { ...history[history.length - 1], edits: current.edits };
             const owners = this.db.all('SELECT name FROM recovery_root WHERE name<>? ORDER BY name', active)
                 .map(([name]) => [name, logicalDigest(this.read(text(name))!)]);
@@ -378,21 +417,33 @@ export class SqliteRecovery {
         // Clear changed slots first. A deletion can shift a live reference
         // to a lower slot, which must not violate the unique owner constraint.
         const unchanged = new Set<number>();
-        for (const [slot, seq, pos] of prior) {
-            const index = ordinal(slot);
-            if (index && index % indexBatchSize === 0) { await yieldToHost(); }
-            const row = root.edits[index];
-            if (row?.sourceSeq === seq && row.sourcePos === pos) {
-                unchanged.add(index);
-            } else {
-                this.db.all('DELETE FROM recovery_ref WHERE name=? AND slot=?', active, index);
+        for (let start = 0; start < prior.length; start += indexBatchSize) {
+            if (start) { await yieldToHost(); }
+            const removed: number[] = [];
+            for (const [slot, seq, pos] of prior.slice(start, start + indexBatchSize)) {
+                const index = ordinal(slot);
+                const row = root.edits[index];
+                if (row?.sourceSeq === seq && row.sourcePos === pos) { unchanged.add(index); }
+                else { removed.push(index); }
+            }
+            if (removed.length) {
+                const slots = removed.map(() => '?').join(',');
+                this.db.all(`DELETE FROM recovery_ref WHERE name=? AND slot IN (${slots})`, active, ...removed);
             }
         }
         this.writeRoot(active, root, true);
-        for (const [slot, row] of root.edits.entries()) {
-            if (slot && slot % indexBatchSize === 0) { await yieldToHost(); }
-            if (!unchanged.has(slot)) {
-                this.db.all('INSERT INTO recovery_ref VALUES(?,?,?,?)', active, slot, row.sourceSeq, row.sourcePos);
+        for (let start = 0; start < root.edits.length; start += indexBatchSize) {
+            if (start) { await yieldToHost(); }
+            const params: (string | number)[] = [];
+            const end = Math.min(start + indexBatchSize, root.edits.length);
+            for (let slot = start; slot < end; slot++) {
+                if (unchanged.has(slot)) { continue; }
+                const row = root.edits[slot];
+                params.push(active, slot, row.sourceSeq, row.sourcePos);
+            }
+            if (params.length) {
+                const values = Array(params.length / 4).fill('(?,?,?,?)').join(',');
+                this.db.all(`INSERT INTO recovery_ref VALUES${values}`, ...params);
             }
         }
     }

@@ -2264,6 +2264,170 @@ if (Module.isBuiltin('node:sqlite')) {
         });
     }
 
+    test('SESSION-FOLD removing an early reference keeps unrelated slots and the archived generation', async () => {
+        const { SqliteSession, materialize } = require('../out/sqliteSession.js');
+        const { SqliteRecovery } = require('../out/sqliteRecovery.js');
+        const { planRecoveryFold } = require('../out/sessionRecovery.js');
+        const { changes, prepare, publish } = changeFixture();
+        const folder = file('fold-slots');
+        fs.mkdirSync(folder);
+        const pair = new SqliteSession(folder, 'owner', true);
+        const put = (i, text) => {
+            const key = `${folder}-${String(i).padStart(3, '0')}.txt`;
+            tracker.fileSnapshots.set(key, text);
+            changes.put('fileSnapshots', key, [key, text], i + 1);
+            return key;
+        };
+        const save = operation => {
+            const write = prepare();
+            assert.ok(pair.save({ header: write.capture.header, edits: write.edits,
+                bytes: write.logicalBytes, snapshotCount: write.snapshotCount }, () => true, operation));
+            return publish(write);
+        };
+        const fold = () => SqliteRecovery.foldPair(pair.main, pair.recovery, pair.main.chain, Date.now() + 600001);
+        const slots = copy => copy.all("SELECT slot,seq,pos FROM recovery_ref WHERE name='session' ORDER BY slot");
+        let archived, previous, current;
+        try {
+            const removed = put(0, 'archived only');
+            for (let i = 1; i < 300; ++i) { put(i, `original ${i}`); }
+            archived = save('archive5');
+            put(299, 'second');
+            save();
+            assert.ok(await fold());
+            const prior = slots(pair.main);
+            assert.equal(prior.length, 300);
+            for (const copy of [pair.main, pair.recovery]) {
+                // A delete and reinsert of identical values would evade a
+                // comparison of final slots. Reject churn on the live prefix.
+                copy.exec(`CREATE TEMP TRIGGER keep_live_references BEFORE DELETE ON recovery_ref
+                    WHEN OLD.name='session' AND OLD.slot BETWEEN 1 AND 298
+                    BEGIN SELECT RAISE(ABORT, 'unrelated recovery reference was rewritten'); END`);
+            }
+            tracker.fileSnapshots.delete(removed);
+            changes.remove('fileSnapshots', removed);
+            previous = save();
+            put(299, 'third');
+            current = save();
+            // The local adapter commits the recovery side first. Fail the
+            // main side after changing its slots, then reconcile on retry.
+            pair.main.exec(`CREATE TEMP TRIGGER interrupt_prune BEFORE DELETE ON receipt
+                BEGIN SELECT RAISE(ABORT, 'interrupted reference prune'); END`);
+            await assert.rejects(fold(), /interrupted reference prune/);
+            assert.deepEqual(slots(pair.main), prior);
+            assert.equal(slots(pair.recovery).length, 299);
+            pair.main.exec('DROP TRIGGER interrupt_prune');
+            assert.ok(await fold());
+            for (const copy of [pair.main, pair.recovery]) {
+                const after = slots(copy);
+                assert.equal(after.length, 299);
+                const kept = after.filter(([slot, seq, pos]) => prior[slot][1] === seq && prior[slot][2] === pos);
+                assert.equal(kept.length, 298, 'only the vacated slot needs a different live reference');
+            }
+        } finally { pair.close(); }
+        const reopened = new SqliteSession(folder, 'owner', false, false);
+        try {
+            for (const copy of [reopened.main, reopened.recovery]) {
+                const restored = planRecoveryFold(copy.verify());
+                assert.deepEqual(materialize(restored.previous), previous);
+                assert.deepEqual(materialize(restored.current), current);
+                assert.deepEqual(materialize(copy.readPinnedArchive()), archived);
+            }
+        } finally { reopened.close(); }
+    });
+
+    test('SESSION-FOLD tied legacy mode order survives a deletion and a failed reference batch', async () => {
+        const { SqliteSession, materialize } = require('../out/sqliteSession.js');
+        const { SqliteRecovery } = require('../out/sqliteRecovery.js');
+        const { changes, prepare, publish } = changeFixture();
+        const folder = file('fold-ties');
+        fs.mkdirSync(folder);
+        const pair = new SqliteSession(folder, 'owner', true);
+        const keys = Array.from({ length: 90 }, (_, i) => `${folder}-${String(i).padStart(2, '0')}.txt`);
+        const save = () => {
+            const write = prepare();
+            assert.ok(pair.save({ header: write.capture.header, edits: write.edits,
+                bytes: write.logicalBytes, snapshotCount: write.snapshotCount }, () => true));
+            return publish(write);
+        };
+        const fold = () => SqliteRecovery.foldPair(pair.main, pair.recovery, pair.main.chain, Date.now() + 600001);
+        try {
+            for (const key of keys) {
+                tracker.fileSnapshots.set(key, 'text');
+                changes.put('fileSnapshots', key, [key, 'text']);
+                tracker.fileModes.set(key, 420);
+                changes.put('fileModes', key, [key, 420]);
+            }
+            const original = save();
+            const last = keys.at(-1);
+            tracker.fileSnapshots.set(last, 'changed');
+            changes.put('fileSnapshots', last, [last, 'changed']);
+            save();
+            for (const copy of [pair.main, pair.recovery]) {
+                copy.exec(`CREATE TEMP TRIGGER interrupt_references BEFORE INSERT ON recovery_ref
+                    WHEN NEW.name='session' AND NEW.slot=100
+                    BEGIN SELECT RAISE(ABORT, 'interrupted reference update'); END`);
+            }
+            await assert.rejects(fold(), /interrupted reference update/);
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.equal(copy.first('SELECT count(*) FROM recovery_ref'), 0);
+                assert.deepEqual(materialize(copy.verify()[0]), original);
+                copy.exec('DROP TRIGGER interrupt_references');
+            }
+            assert.ok(await fold());
+            tracker.fileSnapshots.delete(keys[0]);
+            tracker.fileModes.delete(keys[0]);
+            changes.remove('fileSnapshots', keys[0]);
+            changes.remove('fileModes', keys[0]);
+            const previous = save();
+            tracker.fileSnapshots.set(last, 'final');
+            changes.put('fileSnapshots', last, [last, 'final']);
+            const current = save();
+            assert.ok(await fold());
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.deepEqual(materialize(copy.index.read()), previous);
+            }
+            assert.deepEqual(materialize(pair.read()), current);
+        } finally { pair.close(); }
+    });
+
+    test('SESSION-FOLD interrupted preparation backs off without renewing the deadline', () => {
+        const { RecoveryTurn } = require('../out/sessionRecovery.js');
+        const turn = new RecoveryTurn(1000);
+        assert.equal(turn.readyAt(1000), 1100);
+        // One interrupted verification can be an isolated request.
+        assert.equal(turn.yieldToRequest(1100, 1240), true);
+        assert.equal(turn.readyAt(1250), 1350);
+        // Repeated interruptions cost 140 + 200 ms in this window.
+        assert.equal(turn.yieldToRequest(1350, 1550), true);
+        assert.equal(turn.readyAt(1560), 2000);
+        assert.equal(turn.readyAt(1680), 2120);
+        // More traffic must not buy another 1.5 seconds.
+        assert.equal(turn.readyAt(2490), 2500);
+        assert.equal(turn.yieldToRequest(2120, 2500), false);
+        assert.equal(new RecoveryTurn(2600).readyAt(2600), 2700);
+    });
+
+    test('SESSION-FOLD damage to a pinned body during rewrite rolls back before authorization', async () => {
+        const { storage, store, pair, archive, before, content } = await dueFoldFixture();
+        const original = pair.window();
+        try {
+            const main = pair.main;
+            main.exec(`CREATE TEMP TRIGGER damage_pinned_body AFTER DELETE ON receipt BEGIN
+                UPDATE body SET checksum='damaged' WHERE id IN (
+                    SELECT e.body1 FROM recovery_ref r JOIN edit e ON r.seq=e.seq AND r.pos=e.pos
+                    WHERE r.name='archive' AND e.tab='fileSnapshots'
+                ); END`);
+            await assert.rejects(pair.maintain(() => false, () => assert.fail('invalid fold offered a save')),
+                /Review storage verification failed/);
+            assert.deepEqual(main.index.window(), original);
+        } finally { await store.close(); }
+        const reopened = await openWalStore(storage);
+        try {
+            assert.equal((await reopened.session.readActive()).op, before.op);
+            assert.equal(content(await reopened.session.readActiveArchive()), content(archive));
+        } finally { await reopened.close(); }
+    });
+
     async function dueFoldFixture(both = true) {
         const { storage, main, backup, target } = await activatedFixture();
         for (const file of both ? [main, backup] : [main]) {

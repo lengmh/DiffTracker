@@ -13445,13 +13445,13 @@ export class DiffTracker {
         if (typeof rootIdentity.caseSensitive !== 'boolean') {
             return 'Cannot verify workspace path case-sensitivity; action blocked';
         }
-        let targetIsDirectory = false;
-        try { targetIsDirectory = fs.lstatSync(filePath).isDirectory(); }
+        let target: fs.Stats | undefined;
+        try { target = fs.lstatSync(filePath); }
         catch (error) { if (!isFileNotFound(error)) { return 'Cannot verify the resource workspace boundary; action blocked'; } }
         if (isHardUnmonitorableRelativePath(
             relativePath,
             rootIdentity,
-            targetIsDirectory,
+            target?.isDirectory() ?? false,
             identityBudget
         )) {
             this.assertPathIdentityBudget(identityBudget);
@@ -13459,7 +13459,12 @@ export class DiffTracker {
         }
         this.assertPathIdentityBudget(identityBudget);
         try {
-            const realRoot = fs.realpathSync(folder.uri.fsPath);
+            // On Windows resolve existing local files through the OS instead of
+            // walking the same path prefix twice in JS. Still resolve both paths
+            // afresh and reject link components, even inside the workspace.
+            const realpath = process.platform === 'win32' && target?.isFile() && /^[a-z]:[\\/]/i.test(filePath)
+                ? fs.realpathSync.native : fs.realpathSync;
+            const realRoot = realpath(folder.uri.fsPath);
             // Reject aliases even when they stay inside the workspace. Checking
             // ancestors also covers directory links and dangling target links.
             for (let component = path.resolve(filePath); isWithin(folder.uri.fsPath, component); component = path.dirname(component)) {
@@ -13479,7 +13484,7 @@ export class DiffTracker {
                     existing = parent;
                 }
             }
-            const realExisting = fs.realpathSync(existing);
+            const realExisting = realpath(existing);
             if (realExisting !== realRoot && !isWithin(realRoot, realExisting)) {
                 // Native Windows paths can spell the same root differently
                 // (drive casing or short/long names), especially when the

@@ -34,6 +34,31 @@ export function recoveryDelay(window: RecoveryWindow, now: number): number | und
     return Math.max(0, maxAgeMs - Math.max(0, now - firstIncrementAt));
 }
 
+/** One due window. A single interruption may be isolated. For repeated
+ * interruptions, charge the wasted verification time to the next idle wait,
+ * never to a foreground write or to the original deferral deadline. */
+export class RecoveryTurn {
+    public readonly deadline: number;
+    private interruptions = 0;
+    private interruptedMs = 0;
+
+    public constructor(now: number) {
+        this.deadline = now + 1500;
+    }
+
+    public readyAt(lastRequest: number): number {
+        const extra = this.interruptions > 1 ? this.interruptedMs : 0;
+        return Math.min(lastRequest + recoveryQuietMs + extra, this.deadline);
+    }
+
+    public yieldToRequest(start: number, now: number): boolean {
+        if (now >= this.deadline) { return false; }
+        this.interruptions++;
+        this.interruptedMs += now - start;
+        return true;
+    }
+}
+
 /** The writer refreshes this after opening, sealing or rolling back a batch.
  * The callback queues work on that same writer. It must recheck the durable
  * window under the write lock, since the head may have changed in the queue. */
