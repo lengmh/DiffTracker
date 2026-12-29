@@ -240,6 +240,12 @@ async function scenario(phase, report) {
         }
     }
     await committedBaselines();
+    if (phase === 'candidate-recording-reload' || stopped) {
+        const frozen = new Map(state().stoppedReviews.map(item => [item.filePath, item]));
+        for (const [name, expected] of [['pending.txt', PENDING], ['offline.txt', OFFLINE], ['watched.txt', WATCHED]]) {
+            assert.equal(frozen.get(file(name))?.currentContent, expected, `persisted stopped text: ${name}`);
+        }
+    }
     // Verify expected fixture bytes, including every file not edited by this
     // phase. Neither review entry nor migration is permitted to write content.
     assert.equal(read('pending.txt').toString(), PENDING);

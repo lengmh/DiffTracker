@@ -13,6 +13,148 @@ const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
+function bodyReader(db) {
+    const select = db.prepare('SELECT * FROM body WHERE id=?');
+    const checked = new Map();
+    return id => {
+        assert.ok(Number.isSafeInteger(id), 'missing body slot');
+        if (!checked.has(id)) {
+            const body = select.get(id);
+            assert.ok(body && (body.codec === 'utf8' || body.codec === 'utf16le'), 'invalid body slot');
+            assert.equal(body.data.length, body.len, 'body length');
+            assert.equal(createHash('sha256').update(`${body.codec}:${body.len}:`)
+                .update(body.data).digest('hex'), body.checksum, 'body checksum');
+            const bytes = Buffer.from(body.data);
+            const text = bytes.toString(body.codec);
+            assert.ok(Buffer.from(text, body.codec).equals(bytes), 'lossy body decoding');
+            if (body.codec === 'utf16le') {
+                assert.ok(Buffer.from(text, 'utf8').toString('utf8') !== text, 'noncanonical body encoding');
+            }
+            checked.set(id, text);
+        }
+        return checked.get(id);
+    };
+}
+
+function decodeValue(row, readBody) {
+    const present = row.detail !== null;
+    const expectsBody1 = present && ['fileSnapshots', 'stoppedReviews', 'revertItems'].includes(row.tab);
+    assert.equal(row.body1 !== null, expectsBody1, 'unexpected first body slot');
+    assert.equal(row.body2 !== null, expectsBody1 && row.tab === 'revertItems', 'unexpected second body slot');
+    if (!present) { return undefined; }
+    const value = JSON.parse(row.detail);
+    if (row.tab === 'fileSnapshots') {
+        assert.equal(value[1], null);
+        value[1] = readBody(row.body1);
+    } else if (row.tab === 'stoppedReviews') {
+        assert.equal(value.currentContent, null);
+        value.currentContent = readBody(row.body1);
+    } else if (row.tab === 'revertItems') {
+        assert.equal(value.before.content, null);
+        assert.equal(value.after.content, null);
+        value.before.content = readBody(row.body1);
+        value.after.content = readBody(row.body2);
+    }
+    return value;
+}
+
+// Check the logical references, not just the bodies. Two intact bodies can
+// be misassigned in exactly the same way in both copies. Folded rows belong
+// to the recovery manifest; later edits are covered by individual receipts.
+function verifiedHistory(db, store) {
+    const readBody = bodyReader(db);
+    const current = new Map();
+    const hash = fields => createHash('sha256').update(JSON.stringify(fields));
+    function replay(rows, digest, folded) {
+        for (const [index, row] of rows.entries()) {
+            assert.equal(folded ? row.slot : row.pos, index);
+            assert.equal(row.revision, row.seq);
+            assert.ok(Number.isSafeInteger(row.ord) && row.ord >= 0);
+            const key = JSON.parse(row.k);
+            assert.equal(typeof key, 'string');
+            const value = decodeValue(row, readBody);
+            const fields = [row.tab, key, row.revision, row.ord, JSON.stringify(value)];
+            if (folded) {
+                assert.notEqual(value, undefined);
+                fields.unshift(row.seq, row.pos);
+            }
+            digest.update(JSON.stringify(fields));
+            if (!current.has(row.tab)) { current.set(row.tab, new Map()); }
+            const table = current.get(row.tab);
+            if (value === undefined) { table.delete(key); }
+            else { table.set(key, { key, order: row.ord, value }); }
+        }
+        return digest.digest('hex');
+    }
+    const roots = db.prepare('SELECT * FROM recovery_root').all();
+    assert.ok(roots.length <= 1, 'unexpected retention in installed fixture');
+    const root = roots[0];
+    if (root) {
+        assert.equal(root.name, 'session');
+        const rows = db.prepare(`SELECT r.slot,e.* FROM recovery_ref r JOIN edit e USING(seq,pos)
+            WHERE r.name='session' ORDER BY r.slot`).all();
+        assert.ok(rows.every(row => row.seq <= root.seq));
+        const manifest = hash([root.name, root.seq, root.op, root.parent, root.digest, root.chain,
+            root.header, root.bytes, root.snapshots]);
+        assert.equal(replay(rows, manifest, true), root.manifest, 'recovery manifest');
+    }
+    let seq = root?.seq ?? 0;
+    let head = root?.op ?? 'genesis';
+    let chain = root?.chain ?? 'genesis';
+    const edits = db.prepare('SELECT * FROM edit WHERE seq=? ORDER BY pos');
+    const receipts = db.prepare('SELECT * FROM receipt ORDER BY seq').all();
+    assert.ok(!root || receipts.length, 'missing tail after fold');
+    for (const receipt of receipts) {
+        assert.equal(receipt.sealed, 1);
+        assert.equal(receipt.seq, ++seq);
+        assert.equal(receipt.parent, head);
+        if (receipt.header === null) { current.clear(); }
+        const digest = hash([head, receipt.op, receipt.header, receipt.bytes, receipt.snapshots]);
+        assert.equal(replay(edits.all(seq), digest, false), receipt.proof, 'receipt proof');
+        chain = hash([store.identity, seq, chain, receipt.proof]).digest('hex');
+        head = receipt.op;
+    }
+    assert.equal(head, store.head);
+    assert.equal(chain, store.chain);
+    return { current, latest: receipts.at(-1) };
+}
+
+function readFixture(db, store) {
+    const { current, latest } = verifiedHistory(db, store);
+    if (!latest?.header) { return undefined; }
+    const state = JSON.parse(latest.header);
+    const byOrder = (a, b) => a.order - b.order;
+    const byKey = (a, b) => a.key.localeCompare(b.key) || byOrder(a, b);
+    const records = current.get('revertHistory');
+    for (const [name, entries] of current) {
+        if (name === 'revertItems' || !entries.size) { continue; }
+        assert.deepEqual(state[name], [], 'expected empty collection in header');
+        const ordered = name === 'revertHistory' || name === 'fileModes';
+        for (const { key, value } of [...entries.values()].sort(ordered ? byOrder : byKey)) {
+            if (name === 'revertHistory') {
+                const [kind, id, createdAt] = JSON.parse(key);
+                assert.equal(kind, 'record');
+                assert.deepEqual(value, { id, createdAt, items: [] });
+            } else if (name === 'stoppedReviews') { assert.equal(value.filePath, key); }
+            else if (name === 'gitContexts') { assert.equal(value.repoRoot, key); }
+            else { assert.equal(typeof value === 'string' ? value : value[0], key); }
+            state[name].push(value);
+        }
+    }
+    const items = current.get('revertItems');
+    for (const { key, value } of [...(items?.values() ?? [])].sort(byOrder)) {
+        const [owner, kind, filePath] = JSON.parse(key);
+        assert.equal(kind, 'item');
+        assert.equal(value.filePath, filePath);
+        assert.ok(records?.has(owner), 'orphan Undo item');
+        records.get(owner).value.items.push(value);
+    }
+    assert.ok(state.revertHistory.every(record => record.items.length), 'empty Undo record');
+    assert.equal(state.fileSnapshots.length, latest.snapshots);
+    assert.equal(Buffer.byteLength(JSON.stringify(state)), latest.bytes, 'logical session bytes');
+    return state;
+}
+
 function inspectCopy(directory, role, identity, scratch) {
     const { DatabaseSync } = require('node:sqlite');
     const source = path.join(directory, role + '.sqlite');
@@ -40,41 +182,9 @@ function inspectCopy(directory, role, identity, scratch) {
         const store = db.prepare('SELECT * FROM store').get();
         assert.equal(store.identity, identity);
         assert.equal(store.role, role);
+        assert.equal(store.format, 1);
         assert.equal(store.archive, null, 'the installed fixture never archives a review');
-        assert.equal(db.prepare('SELECT count(*) AS n FROM receipt WHERE sealed=0').get().n, 0);
-        if (store.head === 'genesis') { return undefined; }
-        const receipt = db.prepare('SELECT * FROM receipt ORDER BY seq DESC LIMIT 1').get();
-        assert.equal(receipt.op, store.head);
-        assert.equal(receipt.sealed, 1);
-        const header = JSON.parse(receipt.header);
-        const rows = db.prepare(`SELECT e.tab,e.k,e.detail,e.body1 FROM edit e
-            WHERE (EXISTS (SELECT 1 FROM recovery_ref r WHERE r.name='session' AND r.seq=e.seq AND r.pos=e.pos)
-                OR EXISTS (SELECT 1 FROM receipt r WHERE r.seq=e.seq AND r.sealed=1))
-            AND e.seq > COALESCE((SELECT max(seq) FROM receipt WHERE header IS NULL),0)
-            ORDER BY e.seq,e.pos`).all();
-        const text = db.prepare('SELECT * FROM body WHERE id=?');
-        for (const name of ['fileSnapshots','baselineExistingFiles','opaqueBaselineFiles']) {
-            const entries = new Map();
-            for (const row of rows) {
-                if (row.tab !== name) { continue; }
-                const key = JSON.parse(row.k);
-                if (row.detail === null) { entries.delete(key); continue; }
-                const value = JSON.parse(row.detail);
-                assert.equal(name === 'baselineExistingFiles' ? value : value[0], key);
-                if (name === 'fileSnapshots') {
-                    const body = text.get(row.body1);
-                    assert.ok(body.codec === 'utf8' || body.codec === 'utf16le');
-                    assert.equal(body.data.length, body.len);
-                    assert.equal(createHash('sha256').update(`${body.codec}:${body.len}:`)
-                        .update(body.data).digest('hex'), body.checksum);
-                    value[1] = Buffer.from(body.data).toString(body.codec);
-                }
-                entries.set(key, value);
-            }
-            header[name] = [...entries].sort(([a],[b]) => a.localeCompare(b)).map(([, item]) => item);
-        }
-        assert.equal(header.fileSnapshots.length, receipt.snapshots);
-        return { state: header, head: store.head, chain: store.chain };
+        return { state: readFixture(db, store), head: store.head, chain: store.chain };
     } finally { db.close(); }
 }
 
@@ -84,8 +194,20 @@ exports.readInstalledReview = function readInstalledReview(statePath) {
     assert.equal(path.basename(home), 'review-sessions-v1');
     const raw = fs.readFileSync(statePath);
     const identity = createHash('sha256').update(raw).digest('hex');
-    const { directory } = JSON.parse(raw);
+    const { directory, storeId } = JSON.parse(raw);
     assert.match(directory, /^store-[0-9a-f-]{36}$/);
+    const folder = path.join(home, directory);
+    const stat = fs.lstatSync(folder, { bigint: true });
+    assert.ok(stat.isDirectory(), 'activation must name a directory');
+    assert.equal(storeId, `${stat.dev}/${stat.ino}/${stat.birthtimeNs}`, 'activation directory identity');
+    const activationPath = path.join(home, 'activation.json');
+    const activation = fs.readFileSync(activationPath, 'utf8');
+    const witness = JSON.parse(activation);
+    assert.equal(witness.raw, raw.toString('utf8'), 'activation manifest');
+    assert.equal(witness.storeId, storeId, 'activation store identity');
+    assert.ok(Number.isSafeInteger(witness.switchedBy) && witness.switchedBy > 0, 'activation process');
+    assert.equal(witness.checksum, createHash('sha256')
+        .update(JSON.stringify([witness.raw, storeId, witness.switchedBy])).digest('hex'), 'activation checksum');
     assert.equal(fs.readFileSync(path.join(home, 'activated'), 'utf8'), identity);
     assert.equal(fs.readFileSync(path.join(storage, 'session-state.unsaved'), 'utf8'),
         'Code Diff Tracker review storage has moved to SQLite.\n' + identity);
@@ -95,10 +217,11 @@ exports.readInstalledReview = function readInstalledReview(statePath) {
     assert.ok(!fs.existsSync(path.join(home, 'incomplete')) && !fs.existsSync(path.join(home, 'handoff.json')));
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'difftracker-evidence-'));
     try {
-        const a = inspectCopy(path.join(home, directory), 'main', identity, scratch);
-        const b = inspectCopy(path.join(home, directory), 'recovery', identity, scratch);
+        const a = inspectCopy(folder, 'main', identity, scratch);
+        const b = inspectCopy(folder, 'recovery', identity, scratch);
         assert.deepEqual(a, b, 'independent copies must agree');
         assert.deepEqual(fs.readFileSync(statePath), raw);
+        assert.equal(fs.readFileSync(activationPath, 'utf8'), activation, 'activation changed during inspection');
         return a?.state;
     } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 };

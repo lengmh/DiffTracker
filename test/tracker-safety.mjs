@@ -2672,6 +2672,107 @@ if (Module.isBuiltin('node:sqlite')) {
         assert.equal(disk(sibling), 'unrelated');
     });
 
+    for (const [fault, expected] of [
+        ['stopped body', /body checksum/], ['Undo before', /body checksum/],
+        ['Undo after', /receipt proof/], ['both Undo references', /receipt proof/],
+        ['noncanonical Undo encoding', /noncanonical body encoding/],
+        ['Undo order', /receipt proof/], ['Undo header', /receipt proof/],
+        ['folded Undo reference', /recovery manifest/], ['missing slot', /second body slot/],
+        ['activation checksum', /activation checksum/], ['activation identity', /activation store identity/]
+    ]) {
+        test(`SESSION-READER independent installed check rejects a damaged ${fault}`, async () => {
+            const { readInstalledReview } = require('./installed/driver/extension.cjs');
+            const { DatabaseSync } = require('node:sqlite');
+            const storage = Uri.file(file('installed-evidence'));
+            await tracker.dispose();
+            tracker = new DiffTracker(storage, 'sqlite');
+            assert.equal(await tracker.restorePersistedState(), 'absent');
+            tracker.isRecording = tracker.externalWatcherEnabled = tracker.snapshotInitialized = true;
+            const target = file('reverted.txt'), pendingFile = file('pending.txt');
+            const pendingBaseline = 'before\ud800'; // Requires a lossless UTF-16LE body.
+            seed(target, 'base', 'user edit');
+            seed(pendingFile, pendingBaseline, 'frozen edit');
+            await scan(target);
+            await scan(pendingFile);
+            assert.ok(succeeded(await tracker.revertFile(target)));
+            assert.ok(await tracker.flushPendingPersistence());
+            tracker.stopRecording();
+            assert.ok(await tracker.flushPendingPersistence());
+            await tracker.dispose();
+
+            const folder = sessionDirectory(storage);
+            const home = path.dirname(folder);
+            const current = path.join(home, 'current.json');
+            const activation = path.join(home, 'activation.json');
+            if (fault === 'folded Undo reference') {
+                // A different fold position is valid. The older Undo body is
+                // now covered by the main manifest, not its deleted receipt.
+                const { SessionCopy } = require('../out/sqliteSession.js');
+                const identity = createHash('sha256').update(disk(current)).digest('hex');
+                const copy = new SessionCopy(path.join(folder, 'main.sqlite'), identity, 'main', false);
+                try {
+                    const proof = await copy.index.prepareFold(copy, copy.chain);
+                    await copy.index.finishFold(copy, proof);
+                } finally { copy.close(); }
+            }
+            // The product has closed. Keep the independent test mutations in
+            // an open WAL so the checker must also read uncheckpointed bytes.
+            const main = new DatabaseSync(path.join(folder, 'main.sqlite'));
+            const recovery = new DatabaseSync(path.join(folder, 'recovery.sqlite'));
+            try {
+                for (const db of [main, recovery]) { db.exec('BEGIN IMMEDIATE; COMMIT'); }
+                const saved = readInstalledReview(current);
+                assert.equal(saved.isRecording, false);
+                assert.equal(new Map(saved.fileSnapshots).get(pendingFile), pendingBaseline);
+                assert.deepEqual(saved.revertHistory.map(record => record.items.map(item =>
+                    [item.filePath, item.before.content, item.after.content])), [[[target, 'user edit', 'base']]]);
+                assert.equal(saved.stoppedReviews.find(item => item.filePath === pendingFile).currentContent, 'frozen edit');
+                if (fault.startsWith('activation')) {
+                    const witness = JSON.parse(disk(activation));
+                    if (fault === 'activation checksum') { witness.checksum = '0'.repeat(64); }
+                    else {
+                        witness.storeId = 'unrelated directory';
+                        witness.checksum = createHash('sha256').update(JSON.stringify([
+                            witness.raw, witness.storeId, witness.switchedBy
+                        ])).digest('hex');
+                    }
+                    fs.writeFileSync(activation, JSON.stringify(witness));
+                } else if (fault === 'missing slot') {
+                    for (const db of [main, recovery]) {
+                        assert.equal(db.prepare("UPDATE edit SET body2=NULL WHERE tab='revertItems'").run().changes, 1);
+                    }
+                } else if (fault === 'noncanonical Undo encoding') {
+                    // The logical text, both receipt chains and both checksums still agree.
+                    const data = Buffer.from('user edit', 'utf16le');
+                    const checksum = createHash('sha256').update(`utf16le:${data.length}:`).update(data).digest('hex');
+                    for (const db of [main, recovery]) {
+                        const { body1 } = db.prepare("SELECT body1 FROM edit WHERE tab='revertItems'").get();
+                        assert.equal(db.prepare("UPDATE body SET codec='utf16le',len=?,checksum=?,data=? WHERE id=?")
+                            .run(data.length, checksum, data, body1).changes, 1);
+                    }
+                } else if (fault === 'Undo order') {
+                    assert.equal(main.prepare("UPDATE edit SET ord=ord+1 WHERE tab='revertItems'").run().changes, 1);
+                } else if (fault === 'Undo header') {
+                    assert.equal(main.prepare(`UPDATE edit SET detail=json_set(detail,'$.id','other')
+                        WHERE tab='revertHistory'`).run().changes, 1);
+                } else if (fault === 'Undo after' || fault === 'both Undo references' || fault === 'folded Undo reference') {
+                    // Both bodies have valid checksums. Even the same wrong
+                    // reference in *both* copies must invalidate the receipt.
+                    for (const db of fault === 'both Undo references' ? [main, recovery] : [main]) {
+                        assert.equal(db.prepare("UPDATE edit SET body2=body1 WHERE tab='revertItems' AND body2<>body1").run().changes, 1);
+                    }
+                } else {
+                    const tab = fault === 'stopped body' ? 'stoppedReviews' : 'revertItems';
+                    for (const db of [main, recovery]) {
+                        const { body1 } = db.prepare('SELECT body1 FROM edit WHERE tab=? AND body1 IS NOT NULL').get(tab);
+                        assert.equal(db.prepare('UPDATE body SET data=zeroblob(len) WHERE id=?').run(body1).changes, 1);
+                    }
+                }
+                assert.throws(() => readInstalledReview(current), expected);
+            } finally { main.close(); recovery.close(); }
+        });
+    }
+
     test('SESSION-WAL neither writer publishes without an explicit shared grant', async () => {
         const { storage, target } = await activatedFixture();
         const store = await openWalStore(storage);
