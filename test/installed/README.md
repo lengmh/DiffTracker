@@ -6,10 +6,13 @@ independently pinned same-ID upgrade input.
 
 ## Exact final VSIX gate
 
-On Linux with Node 22+, `unzip`, Git, and a working VS Code/Xvfb environment:
+Use Linux with Node 22+, `unzip`, Git, and a working VS Code/Xvfb environment.
+Before either packaging path below, [build and test the two SQLite modules](../../docs/development.md#building-the-bundled-sqlite-engine)
+from the same source. Put both x64 modules and their `.node.build` stamps in `out/`.
 
 ```sh
 npm ci
+node native/build.mjs --check-package
 node --test test/installed/harness.test.mjs test/installed/final-artifact.test.mjs
 VERSION=$(node -p "require('./package.json').version")
 VSIX="/tmp/code-diff-tracker-$VERSION.vsix"
@@ -37,15 +40,16 @@ It does not rebuild or repack the input. Bytes are rechecked at installation and
 phase boundaries and after all five phases. A replaced input cannot acquire a
 new expected digest merely by being reread.
 
-The release workflow builds once and runs this gate against that exact output
-before any artifact upload, tag or release operation, for both dry runs and real
-releases. Its publish job checks the downloaded package and five-phase summary
+The release workflow builds the VSIX once and runs this gate against that exact
+output before uploading release files, tagging or publishing. Only intermediate
+native builds and their stamps are transferred between jobs beforehand.
+The publish job checks the downloaded package and five-phase summary
 against independent build job outputs and the trusted workflow commit/run/attempt.
 A fresh checkout suffices for that final evidence check; no package rebuild is
 performed. See [the maintainer workflow](../../docs/releasing.md).
 
-PR Verification exercises the same external-artifact path, but its evidence and
-VSIX remain CI-only, marked DO NOT PUBLISH. A PR pass does not authorize or replace
+PR Verification exercises the same external-artifact path. Its `DO-NOT-PUBLISH`
+evidence and the `code-diff-tracker-vsix` download are both CI-only. A PR pass does not authorize or replace
 the later Release run's validation of its own newly built bytes.
 
 ## Internal-only compatibility path
@@ -93,7 +97,8 @@ candidate on current Stable using the same workspace profile.
    to on. This profile explicitly turns it off to capture text and opaque
    baselines, externally edit both, and verify rendered pending reviews and
    the public text review/provider. The upgrade profile leaves the filter
-   unconfigured and checks that the candidate uses the default.
+   unconfigured and checks that the candidate uses the default. Both isolated
+   user profiles opt into `diffTracker.useSQLiteStorage`.
 2. Candidate recording recovery: restore pending text/opaque state, reconcile an
    offline text edit, observe a new external edit through production watchers,
    then stop through the public command and wait for persistence.
@@ -107,11 +112,20 @@ candidate on current Stable using the same workspace profile.
 
 The Changes tree is observed read-only through the disposable renderer's loopback
 CDP endpoint. Node filesystem edits do not open the physical document or invoke
-Recheck. Public Native Review snapshots verify before/current content. Session
-JSON is read, never seeded or edited. Only candidate first install explicitly uses
+Recheck. Public Native Review snapshots verify before/current content. The
+driver checks both databases on disposable copies that include the WAL.
+It verifies the retained session manifest and receipt chain in each copy, then
+compares the confirmed heads and decoded sessions, not physical body IDs. It
+checks baseline and stopped-review text, both Undo slots when present, and the
+activation witness against the manifest and directory identity. The five phases do not
+create an Undo record: separate `SESSION-READER` regressions exercise those
+slots and corrupt copies. The released session and its retained original must be
+byte-identical. Only candidate first install explicitly uses
 public Start to initialize its fresh baseline. Reload and upgrade do not use Start
 to manufacture recovery. No Clear, Rebuild, Revert or migration
-command manufactures a recovery result. Primary/unsaved/archive checks and exact
+command manufactures a recovery result. The old `session-state.unsaved` name
+holds a downgrade guard after migration. An incomplete SQLite write has its
+own marker. Independent storage checks and exact
 fixture bytes guard against destructive fallback.
 
 Reports include installed path, version, entrypoint hash, production activation,

@@ -182,6 +182,20 @@ When recording starts, Code Diff Tracker:
 
 ## Storage and Cleanup
 
+### Per-file storage (opt-in)
+
+JSON remains the default. To try SQLite, enable `diffTracker.useSQLiteStorage` in the user settings for the machine running the extension, then reload the window. Close other windows using the same workspace first. Each workspace migrates when opened. Turning the setting off stops **new** migrations. A migrated workspace always opens its SQLite store.
+
+On Windows x64 and glibc-based Linux x64, including Ubuntu in WSL, the VSIX includes the SQLite engine. You do not need to install SQLite. Each workspace keeps its own two databases and write-ahead logs in extension storage, separate from the installed extension.
+
+Keep and Acknowledge write changed records to the primary and recovery databases in parallel. Both must confirm the save. This avoids repeatedly copying unrelated text, but small reviews can still be slower on slow storage. Each database retains the current and previous confirmed states, Undo and the latest archive. It schedules consolidation after 50 confirmed increments, 16 MiB of new text in those increments, or 10 minutes from the first outstanding increment, whichever comes first. Freed pages can be reused without shrinking the files. Keep the databases, their journals and the migration records together.
+
+The old JSON files remain in extension storage. After a successful restart you can select **View Cleanup Preview** or run **Code Diff Tracker: Clean Up Legacy Review Data…**. Check the names and estimated space, then choose **Keep All Copies** or **Delete Listed Copies**. Closing the dialog retains everything. Only verified, migrated copies can be deleted. Reopen the preview to retry files that were in use. Cleaning up removes those older rollback copies and leaves current reviews, Undo, archives, comments and project files intact.
+
+Use a build with a compatible driver to reopen a migrated workspace. Older versions cannot read its new progress. If recovery is blocked, preserve the extension storage, close other windows and run **Code Diff Tracker: Retry Saved Review Recovery**. If exactly one storage marker is missing and both databases and the migration records agree, the dialog lists the missing file. Choose **Repair Missing Marker** to recreate only that file, or **Leave Unchanged** to cancel. Recovery does not overwrite conflicting markers or merge a new JSON session written by an older version. Never replace either database with a saved JSON file.
+
+### Storage limits
+
 - Review state lives in VS Code's workspace-scoped extension storage on the extension host. In Remote-WSL, that host is in WSL. Supported text baselines store full original content, including unchanged files in the captured scope; opaque files store identity metadata, not binary copies. This is not an unlimited copy of every edit. Undo retains up to 10 operations, each potentially covering several files.
 - The 50 MiB limit applies to one serialized session, **not the whole storage directory**. The primary state and last-good copy can use roughly twice that session's size; a temporary write can add another copy. The latest archive and recovery backups can add more.
 - To reduce future baseline size, exclude unneeded build output, dependencies or logs through **Manage Monitoring Scope**, then review and explicitly apply the proposed scope. Exclusion is not a guarantee that all historical or recovery copies are deleted.
@@ -258,7 +272,7 @@ Restoration supports one workspace root and one repository, with matching root i
 
 Restoration preserves the archive's recording state. Active archives resume tracking; stopped archives receive one bounded reconciliation, including later-added files, and remain stopped. Temporary watchers verify the restore transaction and are released for a stopped session. A stopped current session can still restore an active archive. **Start Recording** creates a fresh baseline from current files; it does not resume an archived baseline.
 
-Only the latest archive is available: each Archive and Rebuild replaces `session-state.archive.json`. Before Restore replaces the live session, it saves the entire current session separately as `session-state.pre-restore.json`. These are extension-host workspace-storage files, not files in the project. In Remote-WSL, they belong to the WSL extension host; do not swap Windows-side JSON files. Interrupted restoration recovers the validated pre-restore session or blocks with the preserved evidence intact.
+Archive and Rebuild replaces the latest archive. JSON storage uses `session-state.archive.json` and saves the current state to `session-state.pre-restore.json` before restoring an archive. SQLite keeps the archive in both databases and verifies the previous state before publishing a replacement. Remote-WSL uses the WSL extension host's storage. Recovery pauses if the saved progress cannot be verified.
 
 ### Created and deleted files
 

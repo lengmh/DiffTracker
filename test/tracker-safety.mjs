@@ -783,7 +783,9 @@ test('existing V1 persistence preserves absent versus empty baseline and paused 
     await tracker.flushPersistState();
     const saved=JSON.parse(fs.readFileSync(path.join(storage,'session-state.json'),'utf8'));
     assert.equal(saved.version,5); assert.equal(saved.isRecording,false); assert.equal(saved.baselineState,'ready');
-    const loaded=await tracker.loadPersistedState(); assert.equal(loaded.isRecording,false);
+    const candidate=await tracker.sessionStore.load();
+    assert.equal(candidate.kind,'primary');
+    const loaded=candidate.state; assert.equal(loaded.isRecording,false);
     assert.ok(loaded.baselineExistingFiles.includes(empty)); assert.equal(loaded.baselineExistingFiles.includes(absent),false);
     assert.ok(loaded.fileSnapshots.some(([p,t])=>p===absent&&t===''));
 });
@@ -804,6 +806,3058 @@ test('DT-06 atomic persistence keeps a last-good state and recovers a corrupted 
     assert.equal(await tracker.restorePersistedState(),'recovered',tracker.getPersistenceIssue());
     assert.equal(tracker.getOriginalContent(p),'baseline'); assert.equal(pending(p)?.currentContent,'pending');
     assert.match(tracker.getPersistenceIssue()??'',/last-good/i);
+});
+// Compare incremental writes with the independent legacy JSON writer.
+function changeFixture() {
+    const { SessionChanges, assembleSession } = require('../out/sessionChanges.js');
+    const changes = new SessionChanges();
+    tracker.storageUri = Uri.file(file('changes-storage'));
+    tracker.effectiveMonitoringScope = tracker.createLegacyEffectiveScopeForRoots(tracker.getWorkspaceRoots());
+    const limits = { maxPersistedBytes: tracker.maxPersistedBytes, maxPersistedSnapshots: tracker.maxPersistedSnapshots };
+    const capture = () => changes.capture(tracker.captureSessionHeader());
+    const prepare = (input = capture()) => changes.prepare(input, limits);
+    const check = write => {
+        const expected = tracker.buildPersistedState();
+        assert.equal(write.logicalBytes, expected ? Buffer.byteLength(JSON.stringify(expected)) : 0);
+        assert.equal(write.snapshotCount, expected?.fileSnapshots.length ?? 0);
+    };
+    const committed = [];
+    const verify = write => {
+        try {
+            check(write);
+            const rows = [...committed, ...write.edits];
+            const actual = write.capture.header === undefined ? undefined : assembleSession(write.capture.header, rows);
+            const state = tracker.buildPersistedState();
+            assert.deepEqual(actual, state && JSON.parse(JSON.stringify(state)));
+            return actual;
+        } catch (error) {
+            changes.invalidate();
+            throw error;
+        }
+    };
+    const publish = write => {
+        const state = verify(write);
+        assert.equal(changes.publish(write), true);
+        if (state) { committed.push(...write.edits); }
+        else { committed.length = 0; }
+        return state;
+    };
+    return { changes, limits, capture, prepare, check, verify, publish };
+}
+
+test('SESSION-RECOVERY a quiet workspace folds at ten minutes, a busy one at fifty sealed deltas', () => {
+    const { recoveryDelay } = require('../out/sessionRecovery.js');
+    const firstIncrementAt = 1700000000000;
+    const window = { increments: 49, firstIncrementAt };
+    assert.equal(recoveryDelay({ increments: 0 }, firstIncrementAt), undefined);
+    assert.equal(recoveryDelay(window, firstIncrementAt + 599999), 1);
+    assert.equal(recoveryDelay(window, firstIncrementAt + 600000), 0);
+    assert.equal(recoveryDelay({ ...window, increments: 50 }, firstIncrementAt), 0);
+    assert.equal(recoveryDelay({ ...window, incrementBytes: 16 * 1024 * 1024 - 1 }, firstIncrementAt), 600000);
+    assert.equal(recoveryDelay({ ...window, incrementBytes: 16 * 1024 * 1024 }, firstIncrementAt), 0);
+    assert.throws(() => recoveryDelay({ ...window, incrementBytes: -1 }, firstIncrementAt));
+    assert.equal(recoveryDelay({ ...window, increments: 1 }, firstIncrementAt + 7 * 86400000), 0);
+    assert.equal(recoveryDelay(window, firstIncrementAt - 3600000), 600000);
+    assert.throws(() => recoveryDelay({ increments: 1 }, firstIncrementAt));
+    assert.throws(() => recoveryDelay({ ...window, increments: -1 }, firstIncrementAt));
+});
+
+test('SESSION-RECOVERY two folds preserve long-lived baselines, partial Undo, an archive and deletion', () => {
+    const { planRecoveryFold, recoverySnapshot } = require('../out/sessionRecovery.js');
+    const { assembleSession } = require('../out/sessionChanges.js');
+    const { changes, prepare, publish } = changeFixture();
+    const stable = file('stable.txt'), hot = file('hot.txt'), removed = file('removed.txt');
+    const set = (p, text) => {
+        tracker.fileSnapshots.set(p, text);
+        changes.put('fileSnapshots', p, [p, text]);
+    };
+    const item = filePath => ({
+        filePath, baselineRevision: 'rev', saveMode: 'disk',
+        before: { exists: true, content: `before ${filePath}` }, after: { exists: true, content: 'base' }
+    });
+    let frames = [];
+    const read = frame => assembleSession(frame.header, frame.edits);
+    const save = seq => {
+        changes.setHistory(tracker.revertHistory);
+        const write = prepare();
+        const state = publish(write);
+        frames.push({ seq, op: `save-${seq}`, parent: `save-${seq - 1}`, sealed: true,
+            header: write.capture.header, edits: write.edits, bytes: write.logicalBytes, snapshotCount: write.snapshotCount });
+        return state;
+    };
+    set(stable, '\ufeff不变\r\n\ud800');
+    set(hot, 'base');
+    set(removed, '');
+    tracker.revertHistory = [{ id: 'batch', createdAt: '2026-01-01', items: [item(stable), item(hot)] }];
+    let current = save(1);
+    const archive = recoverySnapshot(frames);
+    const archived = current;
+    for (let seq = 2; seq <= 101; seq++) {
+        const previous = current;
+        set(hot, `change ${seq}`);
+        if (seq === 51) {
+            tracker.fileSnapshots.delete(removed);
+            changes.remove('fileSnapshots', removed);
+            tracker.revertHistory[0].items.pop();
+        }
+        if (seq === 101) { set(removed, 'recreated'); }
+        current = save(seq);
+        if (seq === 52) {
+            const tombstone = frames[1].edits.find(row => row.key === removed);
+            const stale = { ...tombstone, json: JSON.stringify([removed, '']) };
+            const replay = { ...frames[2], edits: [...frames[2].edits, stale],
+                bytes: frames[2].bytes + Buffer.byteLength(stale.json) + 1, snapshotCount: 3 };
+            assert.throws(() => planRecoveryFold([frames[0], frames[1], replay]), /stale/i);
+        }
+        if (seq !== 51 && seq !== 101) { continue; }
+        const fold = planRecoveryFold(frames);
+        assert.deepEqual(read(fold.previous), previous);
+        assert.deepEqual(read(fold.current), current);
+        assert.deepEqual(read(archive), archived);
+        assert.equal(fold.current.edits.find(row => row.key === stable), archive.edits.find(row => row.key === stable));
+        frames = [fold.previous, fold.latest];
+    }
+    assert.deepEqual(read(recoverySnapshot(frames)), current);
+    assert.equal(current.revertHistory[0].items.length, 1);
+    assert.equal(read(archive).revertHistory[0].items.length, 2);
+    const [base, last] = frames;
+    for (const change of [{ sealed: false }, { seq: last.seq + 1 }, { parent: 'foreign' },
+        { bytes: last.bytes - 1 }, { snapshotCount: 0 }, { edits: [...last.edits, last.edits[0]] }]) {
+        assert.throws(() => planRecoveryFold([base, { ...last, ...change }]));
+    }
+});
+
+test('SESSION-RECOVERY clearing a session cannot bring back earlier rows on a later fold', () => {
+    const { planRecoveryFold } = require('../out/sessionRecovery.js');
+    const { changes, prepare, publish } = changeFixture();
+    const frames = [];
+    const save = () => {
+        const write = prepare();
+        publish(write);
+        const seq = frames.length + 1;
+        frames.push({ seq, op: String(seq), parent: String(seq - 1), sealed: true, header: write.capture.header,
+            edits: write.edits, bytes: write.logicalBytes, snapshotCount: write.snapshotCount });
+    };
+    const old = file('old.txt'), fresh = file('new.txt');
+    tracker.fileSnapshots.set(old, 'old');
+    changes.put('fileSnapshots', old, [old, 'old']);
+    save();
+    tracker.isRecording = false;
+    tracker.snapshotInitialized = false;
+    tracker.fileSnapshots.clear();
+    save();
+    assert.equal(planRecoveryFold(frames).current.header, undefined);
+    tracker.isRecording = true;
+    tracker.snapshotInitialized = true;
+    tracker.fileSnapshots.set(fresh, 'new');
+    changes.put('fileSnapshots', fresh, [fresh, 'new']);
+    save();
+    const { previous, current } = planRecoveryFold(frames);
+    assert.deepEqual(previous.edits, []);
+    assert.deepEqual(current.edits.map(edit => edit.key), [fresh]);
+});
+
+// The test runner can provide SQLite without changing the desktop extension's
+// runtime requirements. Older extension hosts exercise the portable cases above.
+if (Module.isBuiltin('node:sqlite')) {
+    const sessionDirectory = storage => {
+        const home = path.join(storage.fsPath, 'review-sessions-v1');
+        return path.join(home, JSON.parse(disk(path.join(home, 'current.json'))).directory);
+    };
+    async function legacyFixture(version = 5) {
+        const target = file('pending.txt'), storage = Uri.file(file('legacy-storage'));
+        seed(target, 'original\n', 'pending\n');
+        tracker.effectiveMonitoringScope = tracker.createLegacyEffectiveScopeForRoots(tracker.getWorkspaceRoots());
+        tracker.storageUri = storage;
+        const source = tracker.buildPersistedState();
+        tracker.storageUri = undefined;
+        await tracker.dispose();
+        fs.mkdirSync(storage.fsPath);
+        const primary = path.join(storage.fsPath, 'session-state.json');
+        const backup = path.join(storage.fsPath, 'session-state.last-good.json');
+        const archive = path.join(storage.fsPath, 'session-state.archive.json');
+        const bytes = JSON.stringify(version === 1 ? {
+            version, isRecording: true, fileSnapshots: source.fileSnapshots, baselineExistingFiles: [target]
+        } : { ...source, version, migratedFromV1: true });
+        fs.writeFileSync(primary, bytes);
+        fs.writeFileSync(backup, bytes);
+        fs.writeFileSync(archive, JSON.stringify({ ...source, fileSnapshots: [[target, 'archived\n']] }));
+        tracker = new DiffTracker(storage, 'sqlite');
+        return { storage, target, primary, archive, backup, bytes };
+    }
+
+    for (const version of [1, 2, 3, 4, 5]) {
+        test(`SESSION-SQLITE migrates V${version} and a separate archive without granting false provenance`, async () => {
+            const { storage, target, primary, backup, archive, bytes } = await legacyFixture(version);
+            assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+            assert.equal(tracker.sessionStore.incremental, true);
+            assert.equal(tracker.mayAdoptLegacyGitContexts, version === 1);
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            assert.equal(pending(target)?.currentContent, 'pending\n');
+            assert.equal(await tracker.previewLegacyCleanup(), undefined, 'no cleanup on the migration startup');
+            const directory = sessionDirectory(storage);
+            for (const source of [primary, backup, archive]) {
+                assert.ok(!fs.existsSync(source));
+                const preserved = disk(path.join(directory, 'legacy', path.basename(source)));
+                if (source !== archive) { assert.equal(preserved, bytes); }
+            }
+            assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+            await tracker.dispose();
+            const old = new DiffTracker(storage);
+            try { assert.equal(await old.restorePersistedState(), 'blocked', 'a downgraded client cannot reopen old progress'); }
+            finally { await old.dispose(); }
+            tracker = new DiffTracker(storage, 'sqlite');
+            assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+            assert.equal(tracker.mayAdoptLegacyGitContexts, false);
+            assert.equal(tracker.getOriginalContent(target), 'pending\n');
+            const saved = await tracker.sessionStore.readArchive();
+            assert.equal(saved.kind, 'valid');
+            assert.equal(new Map(saved.state.fileSnapshots).get(target), 'archived\n');
+        });
+    }
+
+    test('SESSION-SQLITE disabling new migrations preserves JSON until opt-in and never reopens a stale copy', async () => {
+        const { storage, target, primary } = await legacyFixture();
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.sessionStore.incremental, false);
+        assert.equal(fs.existsSync(path.join(storage.fsPath, 'review-sessions-v1')), false);
+        await tracker.dispose();
+        assert.equal(new Map(JSON.parse(disk(primary)).fileSnapshots).get(target), 'original\n');
+        tracker = new DiffTracker(storage, 'sqlite');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.sessionStore.incremental, true);
+        assert.equal(tracker.getOriginalContent(target), 'pending\n');
+        assert.equal(fs.existsSync(primary), false);
+        await tracker.dispose();
+        const home = path.dirname(sessionDirectory(storage));
+        fs.renameSync(path.join(home, 'current.json'), path.join(home, 'current.offline'));
+        fs.renameSync(path.join(storage.fsPath, 'session-state.unsaved'), path.join(home, 'fence.offline'));
+        fs.writeFileSync(primary, 'old client');
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'blocked');
+        assert.equal(await tracker.discardRecoveryState(), false);
+        assert.equal(disk(primary), 'old client');
+    });
+
+    async function activatedFixture() {
+        const { storage, primary, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        await tracker.dispose();
+        const directory = sessionDirectory(storage);
+        const home = path.dirname(directory);
+        const marker = name => path.join(name === 'session-state.unsaved' ? storage.fsPath : home, name);
+        const main = path.join(directory, 'main.sqlite');
+        const backup = path.join(directory, 'recovery.sqlite');
+        const hashes = () => [main, backup].map(file => createHash('sha256').update(fs.readFileSync(file)).digest('hex'));
+        const blocked = async () => {
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'blocked');
+            assert.equal(tracker.isRecoveryBlocked(), true);
+            return tracker.previewStorageRepair();
+        };
+        return { marker, main, backup, hashes, blocked, primary, target, storage };
+    }
+
+    for (const name of ['current.json', 'activated', 'session-state.unsaved']) {
+        test(`SESSION-SQLITE only explicit verified repair recreates missing ${name}`, async () => {
+            const { marker, hashes, blocked, target } = await activatedFixture();
+            const file = marker(name);
+            const before = fs.readFileSync(file);
+            const originals = hashes();
+            fs.renameSync(file, file + '.offline');
+            const preview = await blocked();
+            assert.equal(preview?.name, name);
+            assert.deepEqual(hashes(), originals, 'the preview does not rewrite either database');
+            assert.equal(fs.existsSync(file), false);
+            let checks = 0;
+            const declined = await tracker.retrySavedSessionRecovery({ ...preview, current: () => ++checks === 1 });
+            assert.equal(declined.status, 'blocked', 'the last host check may still withdraw consent');
+            assert.equal(checks, 2);
+            assert.equal(fs.existsSync(file), false);
+            assert.deepEqual(hashes(), originals);
+            const result = await tracker.retrySavedSessionRecovery({ ...preview, current: () => true });
+            assert.equal(result.status, 'restored', result.reason);
+            assert.equal(tracker.isRecoveryBlocked(), false);
+            assert.equal(tracker.getIsRecording(), false);
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            assert.equal(pending(target)?.currentContent, 'pending\n');
+            assert.equal((await tracker.sessionStore.readArchive()).kind, 'valid');
+            assert.deepEqual(fs.readFileSync(file), before);
+            assert.deepEqual(fs.readFileSync(file + '.offline'), before);
+            assert.equal(await tracker.previewStorageRepair(), undefined);
+        });
+
+        test(`SESSION-SQLITE a changed or linked ${name} is not a missing marker`, async () => {
+            const { marker, hashes, blocked } = await activatedFixture();
+            const file = marker(name);
+            const originals = hashes();
+            fs.renameSync(file, file + '.original');
+            fs.writeFileSync(file, name === 'activated' ? 'a'.repeat(64) : 'incomplete');
+            assert.equal(await blocked(), undefined);
+            await tracker.dispose();
+            assert.equal(disk(file), name === 'activated' ? 'a'.repeat(64) : 'incomplete');
+            fs.renameSync(file, file + '.damaged');
+            fs.linkSync(file + '.original', file);
+            assert.equal(await blocked(), undefined);
+            await tracker.dispose();
+            assert.deepEqual(hashes(), originals);
+            assert.equal(fs.statSync(file).nlink, 2);
+        });
+    }
+
+    test('SESSION-SQLITE marker repair refuses a stale preview, legacy fork or missing second witness', async () => {
+        const { marker, hashes, blocked, primary, backup } = await activatedFixture();
+        const originals = hashes();
+        const current = marker('current.json');
+        const activated = marker('activated');
+        fs.renameSync(current, current + '.offline');
+        const preview = await blocked();
+        assert.ok(preview);
+        fs.renameSync(activated, activated + '.offline');
+        assert.equal(await tracker.previewStorageRepair(), undefined, 'one witness is not enough');
+        fs.copyFileSync(activated + '.offline', activated);
+        const stale = await tracker.retrySavedSessionRecovery({ ...preview, current: () => true });
+        assert.equal(stale.status, 'blocked', 'identical contents do not authorize a substituted file');
+        assert.equal(fs.existsSync(current), false);
+        const next = await tracker.previewStorageRepair();
+        assert.ok(next);
+        let checked = false;
+        const changed = await tracker.retrySavedSessionRecovery({
+            ...next, current: () => {
+                if (checked) { fs.writeFileSync(primary, 'downgraded writer'); }
+                checked = true;
+                return true;
+            }
+        });
+        assert.equal(changed.status, 'blocked');
+        assert.equal(disk(primary), 'downgraded writer');
+        assert.equal(await tracker.previewStorageRepair(), undefined);
+        fs.renameSync(primary, primary + '.offline');
+        fs.renameSync(backup, backup + '.offline');
+        assert.equal(await tracker.previewStorageRepair(), undefined);
+        assert.equal(fs.existsSync(backup), false, 'do not repair the database to prove marker ownership');
+        fs.renameSync(backup + '.offline', backup);
+        assert.deepEqual(hashes(), originals);
+        const witness = marker('activation.json');
+        fs.renameSync(witness, witness + '.offline');
+        assert.equal(await tracker.previewStorageRepair(), undefined);
+        assert.equal(fs.existsSync(current), false);
+    });
+
+    test('SESSION-SQLITE marker repair cannot choose between split receipts, a damaged body or an incomplete save', async () => {
+        const { DatabaseSync } = require('node:sqlite');
+        const { marker, main, blocked } = await activatedFixture();
+        const file = marker('session-state.unsaved');
+        fs.renameSync(file, file + '.offline');
+        const incomplete = marker('incomplete');
+        fs.writeFileSync(incomplete, disk(marker('activated')));
+        assert.equal(await blocked(), undefined);
+        fs.renameSync(incomplete, incomplete + '.offline');
+        assert.ok(await tracker.previewStorageRepair());
+        // Finish each out-of-band edit before the product's read-only check.
+        const edit = action => {
+            const db = new DatabaseSync(main);
+            try { return action(db); } finally { db.close(); }
+        };
+        const head = edit(db => {
+            const head = db.prepare('SELECT head FROM store').get().head;
+            db.prepare('UPDATE store SET head=?').run('different');
+            return head;
+        });
+        assert.equal(await tracker.previewStorageRepair(), undefined);
+        edit(db => {
+            db.prepare('UPDATE store SET head=?').run(head);
+            db.exec('UPDATE body SET data=zeroblob(len)');
+        });
+        assert.equal(await tracker.previewStorageRepair(), undefined);
+        assert.equal(fs.existsSync(file), false);
+    });
+
+    test('SESSION-SQLITE losing every top-level switch record cannot reactivate a stale JSON branch', async () => {
+        const { marker, primary, storage, hashes } = await activatedFixture();
+        const before = hashes();
+        const legacy = path.join(sessionDirectory(storage), 'legacy', 'session-state.json');
+        for (const name of ['current.json', 'activation.json', 'activated', 'session-state.unsaved']) {
+            fs.renameSync(marker(name), marker(name) + '.offline');
+        }
+        fs.copyFileSync(legacy, primary);
+        for (const mode of ['existing', 'sqlite']) {
+            tracker = new DiffTracker(storage, mode);
+            assert.equal(await tracker.restorePersistedState(), 'blocked', mode);
+            assert.equal(await tracker.previewStorageRepair(), undefined);
+            assert.equal(await tracker.discardRecoveryState(), false);
+            await tracker.dispose();
+            assert.deepEqual(hashes(), before);
+            assert.equal(disk(primary), disk(legacy));
+            assert.equal(fs.existsSync(marker('current.json')), false);
+        }
+    });
+
+    test('SESSION-SQLITE repairing an empty store does not invent a baseline or keep recovery blocked', async () => {
+        const storage = Uri.file(file('empty-storage'));
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'sqlite');
+        assert.equal(await tracker.restorePersistedState(), 'absent');
+        await tracker.dispose();
+        const marker = path.join(storage.fsPath, 'review-sessions-v1', 'activated');
+        fs.renameSync(marker, marker + '.offline');
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'blocked');
+        const preview = await tracker.previewStorageRepair();
+        assert.equal(preview?.name, 'activated');
+        const result = await tracker.retrySavedSessionRecovery({ ...preview, current: () => true });
+        assert.equal(result.status, 'absent', result.reason);
+        assert.equal(tracker.isRecoveryBlocked(), false);
+        assert.equal(tracker.getIsRecording(), false);
+        assert.equal(tracker.getTrackedChanges().length, 0);
+        assert.equal(disk(marker), disk(marker + '.offline'));
+    });
+
+    test('SESSION-SQLITE early shutdown and repeated disposal never restore the JSON writer', async () => {
+        const { storage, primary, bytes, target } = await legacyFixture();
+        await tracker.dispose(true);
+        assert.equal(disk(primary), bytes, 'shutdown before discovery must leave the old session intact');
+        tracker = new DiffTracker(storage, 'sqlite');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+        await Promise.all([tracker.dispose(true), tracker.dispose()]);
+        await tracker.dispose(true);
+        assert.equal(fs.existsSync(primary), false);
+        assert.equal(await tracker.flushPendingPersistence(), false);
+        assert.equal(fs.existsSync(primary), false);
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+        assert.equal(tracker.getOriginalContent(target), 'pending\n');
+    });
+
+    test('SESSION-SQLITE skips corrupted primary, excludes changed files and refuses a new legacy branch', async () => {
+        const { storage, target, primary, bytes } = await legacyFixture();
+        fs.writeFileSync(primary, 'bad JSON');
+        assert.equal(await tracker.restorePersistedState(), 'recovered', tracker.getPersistenceIssue());
+        assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+        await tracker.dispose();
+        const folder = sessionDirectory(storage);
+        assert.equal(disk(path.join(folder, 'legacy', path.basename(primary))), 'bad JSON');
+        fs.writeFileSync(primary, bytes);
+        tracker = new DiffTracker(storage, 'sqlite');
+        assert.equal(await tracker.restorePersistedState(), 'blocked');
+        assert.equal(await tracker.flushPendingPersistence(), false);
+        assert.equal(await tracker.discardRecoveryState(), false);
+        assert.equal(disk(primary), bytes);
+        fs.renameSync(primary, primary + '.conflict');
+        assert.equal((await tracker.retrySavedSessionRecovery()).status, 'restored');
+        assert.equal(tracker.getOriginalContent(target), 'pending\n');
+    });
+
+    test('SESSION-SQLITE competing writer cannot discard, load stale JSON or write over a retry', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        const other = new DiffTracker(storage, 'sqlite');
+        try {
+            assert.equal(await other.restorePersistedState(), 'blocked');
+            assert.equal(await other.discardRecoveryState(), false);
+            assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+            await tracker.dispose();
+            tracker = other;
+            const result = await tracker.retrySavedSessionRecovery();
+            assert.equal(result.status, 'restored', result.reason);
+            assert.equal(tracker.getOriginalContent(target), 'pending\n');
+        } finally { if (tracker !== other) { await other.dispose(); } }
+    });
+
+    test('SESSION-SQLITE stale batch member preserves the accepted prefix and other eligible files', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        const stale = file('second.txt'), valid = file('third.txt'), binary = file('resource.bin');
+        seed(stale, 'initial', 'review');
+        seed(valid, 'third', 'accepted');
+        await scan(stale);
+        await scan(valid);
+        const content = Buffer.from([0, 9, 0, 8]);
+        fs.writeFileSync(binary, content);
+        await tracker.onExternalFileCreated(Uri.file(binary));
+        const tokens = [target, stale, valid].map(name => tracker.getReviewToken(name));
+        fs.writeFileSync(stale, 'later');
+        await scan(stale);
+        const result = await tracker.acceptAllPendingChanges(tokens, [tracker.getOpaqueReviewToken(binary)], []);
+        assert.equal(result.accepted, 2, JSON.stringify(result));
+        assert.equal(result.acknowledged, 1);
+        assert.equal(result.conflicts, 1);
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'sqlite');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getOriginalContent(target), 'pending\n');
+        assert.equal(tracker.getOriginalContent(valid), 'accepted');
+        assert.equal(tracker.getOriginalContent(stale), 'initial');
+        assert.equal(pending(stale)?.currentContent, 'later');
+        assert.equal(tracker.opaqueBaselineFiles.get(binary)?.fingerprint, createHash('sha256').update(content).digest('hex'));
+        assert.deepEqual(fs.readFileSync(binary), content);
+    });
+
+    // The store's message handler releases the shared decision synchronously.
+    // A second listener can interrupt after the grant but before either reply
+    // is processed, without relying on disk speed or sleeping in the host.
+    function interruptGrantedSave(interrupt) {
+        const worker = tracker.sessionStore.worker.worker;
+        let grants = 0;
+        const observe = ({ ready }) => {
+            if (!ready || Atomics.load(ready, 0) !== 1) { return; }
+            worker.off('message', observe);
+            ++grants;
+            interrupt();
+        };
+        worker.on('message', observe);
+        return () => assert.equal(grants, 1, 'must interrupt a positive decision');
+    }
+
+    for (const transition of ['stop', 'dispose']) {
+        test(`SESSION-ORDER ${transition} cannot replace an authorized scope before its receipts`, async () => {
+            const { storage } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.ok(await tracker.flushPendingPersistence());
+            const scope = { mode: 'rules', roots: tracker.currentWorkspaceRootIdentities(), includes: [], excludes: [] };
+            const scopeRevision = createHash('sha256').update(JSON.stringify({ model: 1, ...scope })).digest('hex');
+            let closing;
+            const check = interruptGrantedSave(() => {
+                if (transition === 'stop') { tracker.stopRecording(); }
+                else { closing = tracker.dispose(true); }
+            });
+            const applied = await tracker.applyConfiguredMonitoringScope(
+                { kind: 'configured', ...scope, scopeRevision }, false, () => true);
+            check();
+            assert.equal(applied.status, 'applied', JSON.stringify(applied));
+            await closing;
+            assert.equal(tracker.getEffectiveMonitoringScope().scopeRevision, scopeRevision);
+            if (transition === 'stop') {
+                assert.equal(tracker.getIsRecording(), false);
+                assert.ok(await tracker.flushPendingPersistence());
+            }
+            await tracker.dispose();
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+            assert.equal(tracker.getEffectiveMonitoringScope().scopeRevision, scopeRevision);
+            if (transition === 'stop') { assert.equal(tracker.getIsRecording(), false); }
+        });
+    }
+
+    test('SESSION-ORDER Stop during a granted Keep freezes the accepted baseline and other pending paths', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        const other = file('other.txt');
+        seed(other, 'before', 'pending when stopped');
+        await scan(other);
+        assert.ok(await tracker.flushPendingPersistence());
+        const check = interruptGrantedSave(() => tracker.stopRecording());
+        const result = await tracker.keepAllChangesInFile(target);
+        check();
+        assert.ok(succeeded(result), JSON.stringify(result));
+        assert.equal(tracker.getIsRecording(), false);
+        assert.equal(tracker.getOriginalContent(target), 'pending\n');
+        assert.equal(pending(target), undefined);
+        assert.ok(await tracker.flushPendingPersistence(), tracker.getPersistenceIssue());
+        await tracker.dispose();
+        fs.writeFileSync(other, 'different after Stop');
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+        assert.equal(tracker.getIsRecording(), false);
+        assert.equal(tracker.getOriginalContent(target), 'pending\n');
+        assert.equal(pending(target), undefined);
+        assert.equal(pending(other)?.currentContent, 'pending when stopped');
+    });
+
+    for (const finish of ['debounce', 'shutdown', 'reset', 'start']) {
+        test(`SESSION-ORDER mandatory coverage pause during a granted Keep: ${finish}`, async () => {
+            const { storage, target } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.ok(await tracker.flushPendingPersistence());
+            const marker = path.join(storage.fsPath, 'review-sessions-v1', 'incomplete');
+            const find = vscode.workspace.findFiles;
+            const worker = tracker.sessionStore.worker;
+            const request = worker.request.bind(worker);
+            let closing, head, denyReplacement = false;
+            const listener = tracker.onDidChangeRecordingState(recording => {
+                if (!recording && finish === 'shutdown') { closing = tracker.dispose(true); }
+            });
+            worker.request = async (message, authorize) => {
+                const result = await request(message, denyReplacement && message.type === 'save' ? () => false : authorize);
+                if (!head && message.type === 'save' && result.saved) {
+                    // Hold delivery, not the database decision. The pause must
+                    // be observed before the Keep owner receives its result.
+                    head = result.head;
+                    await waitUntil(() => !tracker.getIsRecording(), 3000);
+                }
+                return result;
+            };
+            try {
+                const check = interruptGrantedSave(() => {
+                    vscode.workspace.findFiles = async (pattern, ...args) => {
+                        if (pattern.pattern === '**/.gitignore') { throw error('NoPermissions'); }
+                        return find(pattern, ...args);
+                    };
+                    emitWatcher('change', Uri.file(path.join(root, '.gitignore')));
+                });
+                assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+                check();
+                assert.equal(tracker.getIsRecording(), false);
+                assert.equal(tracker.getOriginalContent(target), 'pending\n');
+                assert.match(head, /^approved:/);
+            } finally {
+                vscode.workspace.findFiles = find;
+                listener.dispose();
+            }
+            if (finish === 'shutdown') {
+                assert.ok(closing);
+                await closing;
+            } else {
+                await tracker.persistStateWriteQueue;
+                assert.ok(fs.existsSync(marker));
+                if (finish === 'debounce') {
+                    await waitUntil(() => !tracker.persistTimer, 3000);
+                    await tracker.persistStateWriteQueue;
+                    assert.match(tracker.getPersistenceIssue() ?? '', /monitoring policy refresh/i);
+                    assert.equal(await tracker.flushPendingPersistence(), false);
+                    const paused = await request({ type: 'load' });
+                    assert.equal(paused.incomplete, true);
+                    assert.equal(paused.head, head, 'a pause is not permission to publish another generation');
+                } else if (finish === 'reset') {
+                    denyReplacement = true;
+                    assert.equal(await tracker.resetBaselineToCurrentState(), false);
+                    assert.ok(fs.existsSync(marker), 'a rejected replacement must leave the barrier intact');
+                    denyReplacement = false;
+                    assert.ok(await tracker.resetBaselineToCurrentState());
+                } else {
+                    listedFiles = [Uri.file(target)];
+                    assert.ok(tracker.startRecording());
+                    await waitUntil(() => tracker.getBaselineState() === 'ready', 10000);
+                }
+                await tracker.dispose();
+            }
+            const replaced = finish === 'reset' || finish === 'start';
+            assert.equal(fs.existsSync(marker), !replaced);
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), replaced ? 'restored' : 'blocked');
+            assert.equal(tracker.isRecoveryBlocked(), !replaced);
+            assert.equal(tracker.getIsRecording(), finish === 'start');
+        });
+    }
+
+    test('SESSION-ORDER a newer observation before Stop survives a granted Keep without a later disk read', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.ok(await tracker.flushPendingPersistence());
+        const check = interruptGrantedSave(() => {
+            tracker.updateTrackedDiff(target, 'newer observation\n', { currentExists: true });
+            tracker.stopRecording();
+            fs.writeFileSync(target, 'not part of the frozen review');
+        });
+        assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+        check();
+        assert.equal(tracker.getOriginalContent(target), 'pending\n');
+        assert.equal(pending(target)?.currentContent, 'newer observation\n');
+        assert.ok(await tracker.flushPendingPersistence());
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(pending(target)?.originalContent, 'pending\n');
+        assert.equal(pending(target)?.currentContent, 'newer observation\n');
+    });
+
+    test('SESSION-ORDER Stop during a granted Acknowledge does not restore the accepted resource', async () => {
+        const { storage } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        const target = file('acknowledged.bin');
+        const bytes = Buffer.from([0, 2, 0, 3]);
+        fs.writeFileSync(target, bytes);
+        await tracker.onExternalFileCreated(Uri.file(target));
+        assert.ok(await tracker.flushPendingPersistence());
+        const check = interruptGrantedSave(() => tracker.stopRecording());
+        const result = await tracker.acknowledgeOpaqueChange(target, tracker.getOpaqueReviewToken(target));
+        check();
+        assert.ok(succeeded(result), JSON.stringify(result));
+        assert.equal(pending(target), undefined);
+        assert.ok(await tracker.flushPendingPersistence());
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getIsRecording(), false);
+        assert.equal(pending(target), undefined);
+        assert.equal(tracker.opaqueBaselineFiles.get(target)?.fingerprint, createHash('sha256').update(bytes).digest('hex'));
+    });
+
+    for (const lost of [false, true]) {
+        test(`SESSION-ORDER Stop during Undo Keep preserves the reviewed evidence, lost reply=${lost}`, async () => {
+            const { storage, target } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+            assert.equal(pending(target), undefined);
+            assert.ok(await tracker.flushPendingPersistence());
+            const worker = tracker.sessionStore.worker;
+            const request = worker.request.bind(worker);
+            if (lost) {
+                worker.request = async (message, authorize) => {
+                    const receipt = await request(message, authorize);
+                    if (message.type === 'save' && receipt.saved) { throw new Error('lost Undo receipt'); }
+                    return receipt;
+                };
+            }
+            const check = interruptGrantedSave(() => tracker.stopRecording());
+            const result = await tracker.undoLastKeep();
+            check();
+            assert.equal(succeeded(result), !lost);
+            assert.equal(tracker.getIsRecording(), false);
+            assert.equal(tracker.getOriginalContent(target), lost ? 'pending\n' : 'original\n');
+            assert.equal(pending(target)?.currentContent, lost ? undefined : 'pending\n');
+            assert.equal(await tracker.flushPendingPersistence(), !lost);
+            await tracker.dispose();
+            if (!lost) { fs.writeFileSync(target, 'unobserved after Stop'); }
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            assert.equal(pending(target)?.currentContent, 'pending\n');
+        });
+    }
+
+    test('SESSION-ORDER a newer clean observation supersedes the missing Undo row at Stop', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+        assert.ok(await tracker.flushPendingPersistence());
+        const check = interruptGrantedSave(() => {
+            tracker.updateTrackedDiff(target, 'original\n', { currentExists: true });
+            tracker.stopRecording();
+        });
+        assert.ok(succeeded(await tracker.undoLastKeep()));
+        check();
+        assert.equal(tracker.getOriginalContent(target), 'original\n');
+        assert.equal(pending(target), undefined);
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getIsRecording(), false);
+        assert.equal(pending(target), undefined);
+    });
+
+    for (const reason of ['stop', 'expired']) {
+        test(`SESSION-ORDER ${reason} before authorization cannot publish a prepared Keep`, async () => {
+            const { storage, target } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.ok(await tracker.flushPendingPersistence());
+            const worker = tracker.sessionStore.worker.worker;
+            let gate;
+            const beforeDecision = message => {
+                if (!message.ready) { return; }
+                worker.off('message', beforeDecision);
+                gate = message.ready;
+                if (reason === 'stop') { tracker.stopRecording(); }
+                else { message.expiresAt = 0; }
+            };
+            worker.prependListener('message', beforeDecision);
+            const result = await tracker.keepAllChangesInFile(target);
+            assert.equal(succeeded(result), false);
+            assert.equal(Atomics.load(gate, 0), -1);
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            assert.ok(await tracker.flushPendingPersistence(), tracker.getPersistenceIssue());
+            await tracker.dispose();
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            assert.equal(pending(target)?.currentContent, 'pending\n');
+        });
+    }
+
+    test('SESSION-ORDER a lost archive receipt blocks writes until a verified reopen', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        const worker = tracker.sessionStore.worker;
+        const request = worker.request.bind(worker);
+        let archived = false, laterWrites = 0;
+        worker.request = async (message, authorize) => {
+            if (archived && message.type === 'save') { ++laterWrites; }
+            const result = await request(message, authorize);
+            if (message.type === 'archive') { archived = true; throw new Error('lost archive receipt'); }
+            return result;
+        };
+        assert.equal(await tracker.archiveCurrentSession(), false);
+        assert.ok(archived);
+        assert.equal(await tracker.flushPendingPersistence(), false);
+        assert.equal(laterWrites, 0, 'must not publish with an unknown parent');
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getOriginalContent(target), 'original\n');
+        assert.equal((await tracker.sessionStore.readArchive()).kind, 'valid');
+    });
+
+    for (const outcome of ['confirmed', 'write failed', 'lost reply', 'partial batch']) {
+        test(`SESSION-UNDO reports file changes separately from history: ${outcome}`, async () => {
+            const { storage, target } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            const partial = outcome === 'partial batch';
+            const other = file('conflict.txt');
+            if (partial) {
+                seed(other, 'before', 'after');
+                await scan(other);
+                assert.equal((await tracker.revertAllChanges()).succeeded, 2);
+                fs.writeFileSync(other, 'newer edit');
+            } else { assert.ok(succeeded(await tracker.revertFile(target))); }
+            assert.equal(disk(target), 'original\n');
+            assert.ok(await tracker.flushPendingPersistence());
+
+            const worker = tracker.sessionStore.worker;
+            const request = worker.request.bind(worker);
+            const marker = path.join(storage.fsPath, 'review-sessions-v1', 'activated');
+            let attempts = 0;
+            worker.request = async (message, authorize) => {
+                if (message.type !== 'save' || !message.delta.edits.some(row => row.table === 'revertItems')) {
+                    return request(message, authorize);
+                }
+                attempts++;
+                if (outcome === 'write failed' || partial) {
+                    fs.renameSync(marker, marker + '.offline');
+                    try { return await request(message, authorize); }
+                    finally { fs.renameSync(marker + '.offline', marker); }
+                }
+                if (outcome === 'lost reply') {
+                    // Drop the committed reply before the request sees it.
+                    // The real worker exit must reject the outstanding save.
+                    const lose = reply => {
+                        if (!reply.value?.saved) { return; }
+                        worker.worker.off('message', lose);
+                        reply.id = -1;
+                        worker.worker.postMessage({ request: { type: 'close' }, id: -1 });
+                    };
+                    worker.worker.prependListener('message', lose);
+                }
+                return request(message, authorize);
+            };
+            const result = await tracker.undoLastRevert();
+            assert.equal(attempts, 1);
+            assert.equal(result.succeeded, 1);
+            assert.equal(result.failed, Number(partial));
+            assert.equal(result.results.find(row => row.filePath === target).status, 'success');
+            assert.equal(disk(target), 'pending\n');
+            if (partial) {
+                assert.equal(disk(other), 'newer edit');
+                assert.equal(result.results.find(row => row.filePath === other).status, 'conflict');
+            }
+            if (outcome === 'confirmed') { assert.equal(result.persistenceIssue, undefined); }
+            else {
+                assert.match(result.persistenceIssue, /Undo history.*[Rr]eload/);
+                assert.equal(tracker.sessionStore.blocked, true);
+                if (outcome === 'lost reply') { assert.match(worker.failure.message, /worker exited/); }
+            }
+            await tracker.dispose();
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.equal(tracker.revertHistory.length, Number(outcome === 'write failed' || partial));
+            assert.equal(pending(target)?.currentContent, 'pending\n');
+            assert.equal(disk(target), 'pending\n');
+            if (partial) { assert.equal(disk(other), 'newer edit'); }
+        });
+    }
+
+    test('SESSION-ORDER a flush issued during archive takes its parent from the archive receipt', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        const worker = tracker.sessionStore.worker;
+        const request = worker.request.bind(worker);
+        let stopped;
+        worker.request = (message, authorize) => {
+            const result = request(message, authorize);
+            if (message.type === 'archive') {
+                tracker.stopRecording();
+                stopped = tracker.flushPendingPersistence();
+            }
+            return result;
+        };
+        assert.ok(await tracker.archiveCurrentSession());
+        assert.ok(stopped);
+        assert.ok(await stopped, tracker.getPersistenceIssue());
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getIsRecording(), false);
+        assert.equal(pending(target)?.currentContent, 'pending\n');
+        const archive = await tracker.sessionStore.readArchive();
+        assert.equal(archive.kind, 'valid');
+        assert.equal(archive.state.isRecording, true);
+    });
+
+    for (const approve of [false, true]) {
+        test(`SESSION-ORDER queued restoration compares against the actual parent, first grant=${approve}`, async () => {
+            const { storage, target } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.ok(await tracker.flushPendingPersistence());
+            const worker = tracker.sessionStore.worker;
+            const request = worker.request.bind(worker);
+            const load = () => request({ type: 'load' }).then(result => result.saved);
+            const before = await load();
+            const edits = [];
+            let decisions = 0;
+            worker.request = (message, authorize) => {
+                if (message.type !== 'save') { return request(message, authorize); }
+                edits.push(message.delta.edits.map(row => row.key));
+                return request(message, () => (++decisions > 1 || approve) && authorize());
+            };
+            tracker.fileSnapshots.set(target, 'modified\n');
+            const first = tracker.flushPendingPersistence();
+            tracker.fileSnapshots.set(target, 'original\n');
+            const back = tracker.flushPendingPersistence();
+            assert.equal(await first, approve);
+            assert.ok(await back);
+            assert.equal(decisions, 2, 'even a net-zero capture needs final authorization');
+            assert.deepEqual(edits, [[target], approve ? [target] : []]);
+            const after = await load();
+            assert.equal(after.seq, before.seq + (approve ? 2 : 0));
+            if (!approve) { assert.equal(after.op, before.op); }
+            tracker.fileSnapshots.set(target, 'modified\n');
+            assert.ok(await tracker.flushPendingPersistence());
+            assert.equal((await load()).seq, after.seq + 1, 'a later real change still commits');
+            await tracker.dispose();
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.equal(tracker.getOriginalContent(target), 'modified\n');
+        });
+    }
+
+    function inStorageProcess(storage, body, expected = 0) {
+        const script = `
+            const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
+            const { SessionMigration } = require('./out/sessionMigration.js');
+            const root = process.argv[1];
+            const store = new SessionMigration(root, {maxPersistedBytes:50 * 1024 * 1024, maxPersistedSnapshots:10000});
+            (async () => { try { ${body} } finally { await store.close(); } })()
+                .catch(error => { console.error(error); process.exitCode = 1; });
+        `;
+        const result = spawnSync(process.execPath, ['-e', script, storage.fsPath], {
+            cwd: path.dirname(path.dirname(require.resolve('../out/sessionMigration.js'))),
+            encoding: 'utf8', windowsHide: true, timeout: 30_000
+        });
+        assert.equal(result.status, expected, result.error?.message ?? result.stderr);
+    }
+
+    function legacyImport(primary, archive) {
+        const entry = name => {
+            const raw = fs.readFileSync(name);
+            return { state: tracker.parsePersistedState(JSON.parse(raw)), digest: createHash('sha256').update(raw).digest('hex') };
+        };
+        return { session: { ...entry(primary), recovered: false }, archive: entry(archive) };
+    }
+
+    function interruptSetup(storage, input, role, point) {
+        inStorageProcess(storage, `
+            assert.equal(store.open(), 'import');
+            const { SqliteDatabase } = require('./out/sqliteDatabase.js');
+            const exec = SqliteDatabase.prototype.exec;
+            const point = ${JSON.stringify(point)};
+            SqliteDatabase.prototype.exec = function (sql) {
+                if (path.basename(this.file) !== '${role}.sqlite') { return exec.call(this, sql); }
+                if (point === 'empty' || (point === 'before-schema' && sql.includes('CREATE TABLE store(')) ||
+                    (point === 'before-commit' && sql === 'COMMIT')) { process.exit(86); }
+                const result = exec.call(this, sql);
+                if (point === 'after-commit' && sql === 'COMMIT') { process.exit(86); }
+                return result;
+            };
+            store.migrate(${JSON.stringify(input)});
+        `, 86);
+    }
+
+    for (const role of ['main', 'recovery']) {
+        for (const point of ['empty', 'before-schema', 'before-commit', 'after-commit']) {
+            test(`SESSION-SETUP resumes an interrupted ${role} creation at ${point}`, async () => {
+                const { storage, target, primary, backup, archive } = await legacyFixture();
+                const sources = [primary, backup, archive].map(file => [file, disk(file)]);
+                interruptSetup(storage, legacyImport(primary, archive), role, point);
+                const home = path.join(storage.fsPath, 'review-sessions-v1');
+                const reservation = disk(path.join(home, 'preparing.json'));
+                const original = path.join(home, JSON.parse(reservation).directory);
+                const file = path.join(original, role + '.sqlite');
+                const before = fs.readFileSync(file);
+                const journals = fs.readdirSync(original).filter(name => /-(wal|journal)$/.test(name))
+                    .map(name => [name, fs.readFileSync(path.join(original, name))]);
+                assert.equal(before.length === 0, point === 'empty');
+                for (const [name, bytes] of sources) { assert.equal(disk(name), bytes); }
+                assert.ok(!fs.existsSync(path.join(home, 'handoff.json')) && !fs.existsSync(path.join(home, 'current.json')));
+
+                assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+                const active = sessionDirectory(storage);
+                if (point === 'after-commit') {
+                    assert.equal(active, original, 'committed schema, including one still in WAL, must be reused');
+                } else {
+                    assert.notEqual(active, original);
+                    assert.deepEqual(fs.readFileSync(file), before, 'do not overwrite an unidentified database');
+                    for (const [name, bytes] of journals) {
+                        assert.deepEqual(fs.readFileSync(path.join(original, name)), bytes, name);
+                    }
+                    const retained = fs.readdirSync(home).filter(name => name.startsWith('retained-'));
+                    assert.equal(retained.length, 1);
+                    assert.equal(disk(path.join(home, retained[0])), reservation);
+                }
+                for (const [name, bytes] of sources) { assert.equal(disk(path.join(active, 'legacy', path.basename(name))), bytes); }
+                assert.equal(await tracker.previewLegacyCleanup(), undefined);
+                await tracker.dispose();
+                tracker = new DiffTracker(storage, 'existing');
+                assert.equal(await tracker.restorePersistedState(), 'restored');
+                assert.equal(sessionDirectory(storage), active);
+                assert.equal(tracker.getOriginalContent(target), 'original\n');
+                assert.equal(pending(target)?.currentContent, 'pending\n');
+                const saved = await tracker.sessionStore.readArchive();
+                assert.equal(saved.kind, 'valid');
+                assert.equal(new Map(saved.state.fileSnapshots).get(target), 'archived\n');
+            });
+        }
+    }
+
+    test('SESSION-SETUP the empty recovery and its verified main stay reserved through retirement', async () => {
+        const { storage, target, primary, archive } = await legacyFixture();
+        const input = legacyImport(primary, archive);
+        interruptSetup(storage, input, 'recovery', 'before-commit');
+        inStorageProcess(storage, `
+            assert.equal(store.open(), 'import');
+            const rename = fs.renameSync;
+            let checked = 0;
+            fs.renameSync = (from, to) => {
+                if (path.basename(from) === 'preparing.json' && path.basename(to).startsWith('retained-')) {
+                    const dir = JSON.parse(fs.readFileSync(from, 'utf8')).directory;
+                    for (const role of ['main', 'recovery']) {
+                        const file = path.join(path.dirname(from), dir, role + '.sqlite');
+                        const probe = require('node:child_process').spawnSync(process.execPath, ['-e', \`
+                            const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]);
+                            try { require('node:assert/strict').throws(() => db.exec('PRAGMA user_version=99'), /locked/); }
+                            finally { db.close(); }
+                        \`, file], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+                        assert.equal(probe.status, 0, probe.stderr);
+                        checked++;
+                    }
+                }
+                return rename(from, to);
+            };
+            store.migrate(${JSON.stringify(input)});
+            assert.equal(checked, 2);
+        `);
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getOriginalContent(target), 'original\n');
+    });
+
+    test('SESSION-SETUP a foreign schema version is not evidence of a fresh reservation', async () => {
+        const { storage, primary, archive, bytes } = await legacyFixture();
+        interruptSetup(storage, legacyImport(primary, archive), 'main', 'before-schema');
+        const home = path.join(storage.fsPath, 'review-sessions-v1');
+        const reservation = disk(path.join(home, 'preparing.json'));
+        const file = path.join(home, JSON.parse(reservation).directory, 'main.sqlite');
+        const { SqliteDatabase } = require('../out/sqliteDatabase.js');
+        const other = new SqliteDatabase(file, false);
+        try { other.exec('PRAGMA user_version=99'); }
+        finally { other.close(); }
+        const before = fs.readFileSync(file);
+        assert.equal(await tracker.restorePersistedState(), 'blocked');
+        assert.equal(disk(path.join(home, 'preparing.json')), reservation);
+        assert.deepEqual(fs.readFileSync(file), before);
+        assert.equal(disk(primary), bytes);
+        assert.equal(fs.existsSync(path.join(home, 'current.json')), false);
+    });
+
+    for (const point of ['archive5', 'clear', 'before-journal', 'journal', 'first-file', 'switch']) {
+        test(`SESSION-SQLITE interrupted migration resumes exactly once at ${point}`, async () => {
+            const { storage, target, primary, backup, archive, bytes } = await legacyFixture();
+            const input = legacyImport(primary, archive);
+            const stop = { 'before-journal': 'handoff.json', journal: 'handoff.json',
+                'first-file': 'session-state.json', switch: 'current.json' }[point];
+            const interrupt = () => inStorageProcess(storage, `
+                assert.equal(store.open(), 'import');
+                const { SqliteSession } = require('./out/sqliteSession.js');
+                const save = SqliteSession.prototype.save;
+                SqliteSession.prototype.save = function (...args) {
+                    const result = save.apply(this, args);
+                    if (args[2] === ${JSON.stringify(point)}) { process.exit(86); }
+                    return result;
+                };
+                const rename = fs.renameSync;
+                fs.renameSync = (from, to) => {
+                    if (${point === 'before-journal'} && path.basename(to) === 'handoff.json') { process.exit(86); }
+                    rename(from, to);
+                    if (path.basename(to) === ${JSON.stringify(stop)}) { process.exit(86); }
+                };
+                store.migrate(${JSON.stringify(input)});
+            `, 86);
+            interrupt();
+            if (point === 'before-journal') {
+                const home = path.join(storage.fsPath, 'review-sessions-v1');
+                const candidates = () => fs.readdirSync(home).filter(name => name.startsWith('store-'));
+                const [first] = candidates();
+                const copies = () => ['main', 'recovery'].map(role => {
+                    const file = path.join(home, first, `${role}.sqlite`);
+                    const stat = fs.statSync(file, { bigint: true });
+                    return [stat.ino, stat.size, createHash('sha256').update(fs.readFileSync(file)).digest('hex')];
+                });
+                const written = copies();
+                interrupt();
+                assert.deepEqual(candidates(), [first], 'retry must not make another unregistered pair');
+                assert.deepEqual(copies(), written, 'retry must reuse the verified import without rewriting it');
+                assert.equal(fs.existsSync(path.join(home, 'handoff.json')), false);
+                assert.equal(fs.existsSync(path.join(storage.fsPath, 'session-state.unsaved')), false);
+            }
+            if (point !== 'first-file' && point !== 'switch') {
+                assert.equal(disk(primary), bytes);
+                assert.equal(disk(backup), bytes);
+            }
+            assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+            const directory = sessionDirectory(storage);
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            assert.equal(pending(target)?.currentContent, 'pending\n');
+            assert.equal(fs.readdirSync(path.join(directory, 'legacy')).length, 3);
+            assert.equal(fs.readdirSync(path.dirname(directory)).filter(name => name.startsWith('store-')).length, 1);
+            assert.ok(!fs.existsSync(primary) && !fs.existsSync(backup) && !fs.existsSync(archive));
+            assert.equal(disk(path.join(directory, 'legacy', path.basename(primary))), bytes);
+            const witness = JSON.parse(disk(path.join(path.dirname(directory), 'activation.json')));
+            assert.equal(witness.raw, disk(path.join(path.dirname(directory), 'current.json')));
+            assert.equal(witness.switchedBy, process.pid, 'resuming an import is not a post-switch restart');
+            await tracker.dispose();
+            tracker = new DiffTracker(storage, 'sqlite');
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.equal(await tracker.previewLegacyCleanup(), undefined, 'a new worker in the same host cannot offer cleanup');
+            assert.equal(sessionDirectory(storage), directory);
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+        });
+    }
+
+    function interruptBeforeHandoff(storage, input) {
+        inStorageProcess(storage, `
+            assert.equal(store.open(), 'import');
+            const rename = fs.renameSync;
+            fs.renameSync = (from, to) => {
+                if (path.basename(to) === 'handoff.json') { process.exit(86); }
+                rename(from, to);
+            };
+            store.migrate(${JSON.stringify(input)});
+        `, 86);
+    }
+
+    for (const damage of ['empty', 'malformed']) {
+        test(`SESSION-SETUP a verified import can still repair the recovery file when ${damage}`, async () => {
+            const { storage, target, primary, archive } = await legacyFixture();
+            interruptBeforeHandoff(storage, legacyImport(primary, archive));
+            const home = path.join(storage.fsPath, 'review-sessions-v1');
+            const folder = path.join(home, JSON.parse(disk(path.join(home, 'preparing.json'))).directory);
+            fs.writeFileSync(path.join(folder, 'recovery.sqlite'), damage === 'empty' ? '' : 'not a database');
+            assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+            assert.equal(sessionDirectory(storage), folder);
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            assert.equal((await tracker.sessionStore.readArchive()).kind, 'valid');
+        });
+    }
+
+    test('SESSION-SQLITE an interrupted import cannot reuse changed legacy data or a substituted directory', async () => {
+        const { storage, target, primary, backup, archive, bytes } = await legacyFixture();
+        interruptBeforeHandoff(storage, legacyImport(primary, archive));
+        const home = path.join(storage.fsPath, 'review-sessions-v1');
+        const reserved = JSON.parse(disk(path.join(home, 'preparing.json')));
+        const folder = path.join(home, reserved.directory);
+        const old = folder + '.parked';
+        fs.renameSync(folder, old);
+        fs.mkdirSync(folder);
+        assert.equal(await tracker.restorePersistedState(), 'blocked');
+        assert.equal(disk(primary), bytes);
+        assert.deepEqual(fs.readdirSync(folder), []);
+        await tracker.dispose();
+        fs.renameSync(folder, folder + '.substitute');
+        fs.renameSync(old, folder);
+        const updated = { ...JSON.parse(bytes), fileSnapshots: [[target, 'new source\n']] };
+        fs.writeFileSync(primary, JSON.stringify(updated));
+        tracker = new DiffTracker(storage, 'sqlite');
+        assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+        assert.equal(tracker.getOriginalContent(target), 'new source\n');
+        assert.notEqual(sessionDirectory(storage), folder);
+        assert.ok(fs.existsSync(path.join(folder, 'main.sqlite')));
+        assert.ok(fs.existsSync(path.join(folder, 'recovery.sqlite')));
+        assert.equal(disk(path.join(sessionDirectory(storage), 'legacy', path.basename(backup))), bytes);
+        const retained = fs.readdirSync(home).filter(name => name.startsWith('retained-'));
+        assert.equal(retained.length, 1);
+        assert.deepEqual(JSON.parse(disk(path.join(home, retained[0]))), reserved);
+    });
+
+    for (const operation of ['keep', 'restore']) {
+        test(`SESSION-SQLITE resolves a verified legacy ${operation} intent before taking inventory`, async () => {
+            const { storage, primary, target, bytes } = await legacyFixture();
+            const before = path.join(storage.fsPath, `session-state.pre-${operation}.json`);
+            const intent = path.join(storage.fsPath, `session-state.${operation}-in-progress.json`);
+            const candidate = JSON.parse(bytes);
+            candidate.fileSnapshots = [[target, 'unapproved\n']];
+            fs.writeFileSync(primary, JSON.stringify(candidate));
+            fs.writeFileSync(before, bytes);
+            fs.writeFileSync(intent, JSON.stringify({ version: 1, backupSha256: createHash('sha256').update(bytes).digest('hex') }));
+            fs.writeFileSync(path.join(storage.fsPath, 'session-state.unsaved'), 'interrupted');
+            assert.equal(await tracker.restorePersistedState(), 'recovered', tracker.getPersistenceIssue());
+            assert.equal(tracker.sessionStore.incremental, true);
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            assert.equal(fs.existsSync(intent), false);
+            assert.equal(fs.existsSync(primary), false);
+            await tracker.dispose();
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.equal(pending(target)?.currentContent, 'pending\n');
+        });
+    }
+
+    test('SESSION-SQLITE dual legacy intents block migration without altering any source', async () => {
+        const { storage, primary, backup, bytes } = await legacyFixture();
+        for (const kind of ['keep', 'restore']) {
+            fs.writeFileSync(path.join(storage.fsPath, `session-state.${kind}-in-progress.json`), 'unknown');
+        }
+        assert.equal(await tracker.restorePersistedState(), 'blocked');
+        assert.equal(await tracker.flushPendingPersistence(), false);
+        assert.equal(disk(primary), bytes);
+        assert.equal(disk(backup), bytes);
+        assert.equal(fs.existsSync(path.join(storage.fsPath, 'review-sessions-v1', 'current.json')), false);
+    });
+
+    test('SESSION-SQLITE process death at the archive decision never publishes an unapproved candidate', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        await tracker.dispose();
+        inStorageProcess(storage, `
+            assert.equal(store.open(), 'active');
+            const pair = store.session;
+            const current = pair.read();
+            const row = current.edits.find(entry => entry.table === 'fileSnapshots');
+            const json = JSON.stringify([row.key, 'unapproved']);
+            store.markFailure(pair.head);
+            await pair.publish({
+                bytes: current.bytes + Buffer.byteLength(json) - Buffer.byteLength(row.json),
+                snapshotCount: current.snapshotCount, header: current.header, edits: [{ ...row, json }]
+            }, () => process.exit(87));
+        `, 87);
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+        assert.equal(tracker.getOriginalContent(target), 'original\n');
+        assert.equal(pending(target)?.currentContent, 'pending\n');
+        assert.equal((await tracker.sessionStore.readArchive()).kind, 'valid');
+    });
+
+    for (const point of ['prepared', 'decision', 'confirmed', 'complete']) {
+        test(`SESSION-SQLITE resident archive switch keeps the primary decision at ${point}`, async () => {
+            const { storage, target } = await activatedFixture();
+            inStorageProcess(storage, `
+                assert.equal(await store.open(true), 'active');
+                const pair = store.session;
+                const peer = pair.replica;
+                const send = peer.request.bind(peer);
+                const prior = await pair.readActive();
+                const old = await pair.readActiveArchive();
+                assert.notEqual(old.op, prior.op);
+                peer.request = async message => {
+                    if (message.type === 'confirmArchive' && '${point}' === 'decision') { process.exit(86); }
+                    const result = await send(message);
+                    if (message.type === 'stageArchive' && '${point}' === 'prepared') { process.exit(86); }
+                    if (message.type === 'confirmArchive' && '${point}' === 'confirmed') { process.exit(86); }
+                    return result;
+                };
+                await pair.archiveActive(() => store.checkActive());
+                assert.equal(pair.replica, peer);
+                assert.equal((await pair.readActiveArchive()).op, pair.head);
+                assert.equal((await pair.readActive()).seq, prior.seq + 1);
+            `, point === 'complete' ? 0 : 86);
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            const archived = await tracker.sessionStore.readArchive();
+            assert.equal(archived.kind, 'valid');
+            assert.equal(new Map(archived.state.fileSnapshots).get(target), point === 'prepared' ? 'archived\n' : 'original\n');
+            assert.equal(pending(target)?.currentContent, 'pending\n');
+        });
+    }
+
+    for (const resident of [false, true]) {
+        test(`SESSION-SQLITE archive rejects lost ownership after staging with resident=${resident}`, async () => {
+            const { storage, target } = await activatedFixture();
+            inStorageProcess(storage, `
+                assert.equal(await store.open(${resident}), 'active');
+                const pair = store.session;
+                const prior = await pair.readActive();
+                const old = await pair.readActiveArchive();
+                assert.notEqual(old.op, prior.op);
+                const stage = pair.main.stage.bind(pair.main);
+                const fence = path.join(root, 'session-state.unsaved');
+                let prepared = false;
+                pair.main.stage = (...args) => {
+                    const receipt = stage(...args);
+                    fs.renameSync(fence, fence + '.held');
+                    prepared = true;
+                    return receipt;
+                };
+                try {
+                    await assert.rejects(pair.archiveActive(() => store.checkActive()));
+                    assert.equal(prepared, true);
+                } finally {
+                    if (prepared) { fs.renameSync(fence + '.held', fence); }
+                }
+                await assert.rejects(pair.readActive(), 'must reopen before trusting either decision');
+            `);
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            const archived = await tracker.sessionStore.readArchive();
+            assert.equal(archived.kind, 'valid');
+            assert.equal(new Map(archived.state.fileSnapshots).get(target), 'archived\n');
+            assert.equal(pending(target)?.currentContent, 'pending\n');
+        });
+    }
+
+    test('SESSION-SQLITE cleanup waits for restart, rejects stale consent, reports partial failure and preserves live recovery', async () => {
+        const { storage, target, primary, backup } = await legacyFixture();
+        const comments = path.join(storage.fsPath, 'review-comments');
+        fs.mkdirSync(comments);
+        fs.writeFileSync(path.join(comments, 'keep.json'), 'unchanged');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(await tracker.offerLegacyCleanup(), false);
+        const other = file('undo-kept.txt');
+        seed(other, 'original\n', 'edited\n');
+        await scan(other);
+        assert.ok(succeeded(await tracker.revertFile(other)));
+        await tracker.dispose();
+        const directory = sessionDirectory(storage);
+        const legacy = path.join(directory, 'legacy');
+        inStorageProcess(storage, `
+            assert.equal(store.open(), 'active');
+            assert.equal(store.offer(), true);
+            assert.equal(store.offer(), false);
+            const preview = store.preview();
+            assert.equal(preview.files.length, 3);
+            assert.throws(() => store.cleanup(preview.token, () => false));
+            assert.deepEqual(store.preview(), preview);
+            const dir = ${JSON.stringify(legacy)};
+            const file = path.join(dir, 'session-state.json');
+            fs.renameSync(file, file + '.original');
+            fs.copyFileSync(file + '.original', file);
+            assert.throws(() => store.cleanup(preview.token, () => true));
+            assert.equal(store.preview().files.length, 2, 'identical bytes in a different file must not be deleted');
+            fs.renameSync(file, file + '.substitute');
+            fs.renameSync(file + '.original', file);
+            const unlink = fs.unlinkSync;
+            fs.unlinkSync = name => {
+                if (name === file) { throw Object.assign(new Error('in use'), {code:'EBUSY'}); }
+                unlink(name);
+            };
+            const partial = store.cleanup(store.preview().token, () => true);
+            fs.unlinkSync = unlink;
+            assert.equal(partial.removed.length, 2);
+            assert.deepEqual(partial.retained, ['session-state.json']);
+            assert.throws(() => store.cleanup(preview.token, () => true));
+            assert.ok(fs.existsSync(file));
+        `);
+        assert.ok(fs.existsSync(path.join(legacy, path.basename(primary))));
+        assert.ok(!fs.existsSync(path.join(legacy, path.basename(backup))));
+        inStorageProcess(storage, `
+            assert.equal(store.open(), 'active');
+            assert.equal(store.offer(), false);
+            const next = store.preview();
+            assert.equal(next.files.length, 1);
+            assert.deepEqual(store.cleanup(next.token, () => true), {removed:['session-state.json'], retained:[]});
+            assert.equal(store.preview().files.length, 0);
+        `);
+        assert.deepEqual(fs.readdirSync(legacy), ['session-state.json.substitute']);
+        assert.equal(disk(path.join(comments, 'keep.json')), 'unchanged');
+        fs.writeFileSync(path.join(directory, 'main.sqlite'), 'damaged database');
+        tracker = new DiffTracker(storage, 'sqlite');
+        assert.equal(await tracker.restorePersistedState(), 'recovered', tracker.getPersistenceIssue());
+        assert.equal(pending(target)?.currentContent, 'pending\n');
+        assert.equal((await tracker.sessionStore.readArchive()).kind, 'valid');
+        assert.equal((await tracker.undoLastRevert()).succeeded, 1);
+        assert.equal(disk(other), 'edited\n');
+    });
+
+    test('SESSION-SQLITE no deletion through hard links or a substituted legacy directory', async () => {
+        const { storage, primary, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        await tracker.dispose();
+        const legacy = path.join(sessionDirectory(storage), 'legacy');
+        const old = path.join(legacy, path.basename(primary));
+        fs.renameSync(old, old + '.original');
+        fs.linkSync(target, old);
+        inStorageProcess(storage, `
+            assert.equal(store.open(), 'active');
+            const preview = store.preview();
+            assert.deepEqual(preview.retained, ['session-state.json']);
+            const dir = ${JSON.stringify(legacy)};
+            fs.renameSync(dir, dir + '.moved');
+            fs.mkdirSync(dir);
+            assert.throws(() => store.cleanup(preview.token, () => true));
+            assert.equal(fs.readdirSync(dir + '.moved').length, 4);
+        `);
+        assert.equal(disk(target), 'pending\n');
+        tracker = new DiffTracker(storage, 'sqlite');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getOriginalContent(target), 'original\n');
+    });
+
+    test('SESSION-SQLITE quota and SQLite disk-full failures leave the last confirmed baseline usable', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        const previous = tracker.maxPersistedBytes;
+        tracker.maxPersistedBytes = 1;
+        assert.equal(succeeded(await tracker.keepAllChangesInFile(target)), false);
+        assert.equal(tracker.getOriginalContent(target), 'original\n');
+        tracker.maxPersistedBytes = previous;
+        assert.ok(await tracker.flushPendingPersistence());
+        await tracker.dispose();
+        const folder = sessionDirectory(storage);
+        const { SqliteSession, materialize } = require('../out/sqliteSession.js');
+        const raw = disk(path.join(path.dirname(folder), 'current.json'));
+        const identity = createHash('sha256').update(raw).digest('hex');
+        const pair = new SqliteSession(folder, identity, false);
+        try {
+            const current = pair.read();
+            const limit = pair.main.first('PRAGMA page_count');
+            assert.equal(pair.main.first('PRAGMA max_page_count=' + limit), limit);
+            const changed = current.edits.find(row => row.table === 'fileSnapshots' && row.key === target);
+            const json = JSON.stringify([target, 'x'.repeat(1_000_000)]);
+            let authorized = false;
+            await assert.rejects(pair.publish({
+                header: current.header, snapshotCount: 1,
+                bytes: current.bytes + Buffer.byteLength(json) - Buffer.byteLength(changed.json),
+                edits: [{ ...changed, json }]
+            }, () => { authorized = true; return true; }), /full/i);
+            assert.equal(authorized, false);
+        } finally { await pair.rejoin(false); pair.close(); }
+        const reopened = new SqliteSession(folder, identity, false);
+        try { assert.equal(new Map(materialize(reopened.read()).fileSnapshots).get(target), 'original\n'); }
+        finally { reopened.close(); }
+        tracker = new DiffTracker(storage, 'sqlite');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(pending(target)?.currentContent, 'pending\n');
+    });
+
+    for (const side of ['main', 'recovery']) {
+        test(`SESSION-SQLITE one approved ${side} commit can repair only its exact parent`, async () => {
+            const { SessionCopy, SqliteSession, materialize } = require('../out/sqliteSession.js');
+            const { importSession } = require('../out/sessionProjection.js');
+            const { storage, target } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            const limits = { maxPersistedSnapshots: tracker.maxPersistedSnapshots, maxPersistedBytes: tracker.maxPersistedBytes };
+            const source = tracker.buildPersistedState();
+            const initial = importSession(source, limits, value => tracker.parsePersistedState(value));
+            const folder = file('split-commit');
+            fs.mkdirSync(folder);
+            const pair = new SqliteSession(folder, 'owner', true);
+            try { assert.ok(pair.save(initial, () => true)); } finally { pair.close(); }
+            const copy = new SessionCopy(path.join(folder, side + '.sqlite'), 'owner', side, false);
+            try {
+                const changed = importSession({ ...source, fileSnapshots: [[target, 'approved\n']] }, limits,
+                    value => tracker.parsePersistedState(value));
+                copy.stageApproved('approved:interrupted', {
+                    ...changed, edits: changed.edits.map(row => ({ ...row, revision: 2 }))
+                });
+                copy.exec('COMMIT');
+            } finally { copy.close(); }
+            const reopened = new SqliteSession(folder, 'owner', false);
+            try {
+                assert.equal(new Map(materialize(reopened.read()).fileSnapshots).get(target), 'approved\n');
+                assert.equal(reopened.head, 'approved:interrupted');
+            } finally { reopened.close(); }
+            const wrong = file('other-storage');
+            fs.mkdirSync(wrong);
+            const divergent = new SqliteSession(wrong, 'owner', true);
+            try { assert.ok(divergent.save(initial, () => true)); } finally { divergent.close(); }
+            fs.copyFileSync(path.join(wrong, 'main.sqlite'), path.join(folder, 'main.sqlite'));
+            assert.throws(() => new SqliteSession(folder, 'owner', false), /verification failed/);
+            assert.ok(fs.existsSync(sessionDirectory(storage)));
+        });
+    }
+
+    const bundledFile = path.join(path.dirname(require.resolve('../out/sqliteDatabase.js')),
+        `sqlite-${process.platform}-${process.arch}.node`);
+    const bundled = fs.existsSync(bundledFile) ? require(bundledFile) : undefined;
+    const [sqliteMajor, sqliteMinor, sqlitePatch] = (process.versions.sqlite ?? '').split('.').map(Number);
+    const concurrentWal = !!bundled || (sqliteMajor === 3 && (sqliteMinor > 51 || (sqliteMinor === 51 && sqlitePatch >= 3)));
+
+    // Use independent connections but only one SQLite library per live file:
+    // separate copies in one POSIX process can silently drop each other's locks.
+    function walPeer(file, readOnly = false) {
+        if (bundled) {
+            const handle = bundled.open(file, readOnly ? 1 : 2);
+            return {
+                exec: sql => bundled.query(handle, sql),
+                first: sql => bundled.query(handle, sql, [])[0][0],
+                close: () => bundled.close(handle)
+            };
+        }
+        const { DatabaseSync } = require('node:sqlite');
+        const db = new DatabaseSync(file, { readOnly });
+        return {
+            exec: sql => db.exec(sql),
+            first: sql => Object.values(db.prepare(sql).get())[0],
+            close: () => db.close()
+        };
+    }
+
+    async function openWalStore(storage) {
+        const { SessionMigration } = require('../out/sessionMigration.js');
+        const store = new SessionMigration(storage.fsPath, { maxPersistedBytes: 50 * 1024 * 1024, maxPersistedSnapshots: 10000 });
+        assert.equal(await store.open(true), 'active');
+        return store;
+    }
+
+    const snapshotDecision = approved => gate => {
+        Atomics.store(gate, 0, approved ? 1 : -1);
+        Atomics.notify(gate, 0);
+        return approved;
+    };
+
+    async function publishSnapshot(pair, body, decide = snapshotDecision(true)) {
+        const before = await pair.readActive();
+        const edit = before.edits.find(row => row.table === 'fileSnapshots');
+        const json = JSON.stringify([edit.key, body]);
+        return pair.publish({ ...before, edits: [{ ...edit, json }],
+            bytes: before.bytes + Buffer.byteLength(json) - Buffer.byteLength(edit.json) }, decide);
+    }
+
+    function bodyFixture() {
+        const { SqliteSession } = require('../out/sqliteSession.js');
+        const { SqliteRecovery } = require('../out/sqliteRecovery.js');
+        const { changes, prepare, publish } = changeFixture();
+        const folder = file('body-store');
+        fs.mkdirSync(folder);
+        const pair = new SqliteSession(folder, 'owner', true);
+        const put = (name, text) => {
+            const key = path.join(folder, name);
+            tracker.fileSnapshots.set(key, text);
+            changes.put('fileSnapshots', key, [key, text]);
+            return key;
+        };
+        const save = (operation, approve = () => true) => {
+            changes.setHistory(tracker.revertHistory);
+            const write = prepare();
+            const saved = pair.save({ header: write.capture.header, edits: write.edits,
+                bytes: write.logicalBytes, snapshotCount: write.snapshotCount }, approve, operation);
+            return saved ? publish(write) : undefined;
+        };
+        const fold = () => SqliteRecovery.foldPair(pair.main, pair.recovery, pair.main.chain, Date.now() + 600001);
+        return { folder, pair, changes, put, save, fold };
+    }
+
+    test('SESSION-BODY rejecting a shared candidate preserves both slots of a retained Undo item', () => {
+        const { pair, put, save } = bodyFixture();
+        const { materialize } = require('../out/sqliteSession.js');
+        try {
+            const filePath = put('owner.txt', 'baseline');
+            tracker.revertHistory = [{ id: 'undo', createdAt: '2026-01-01', items: [{
+                filePath, baselineRevision: 'one', saveMode: 'disk',
+                before: { exists: true, content: 'before' }, after: { exists: true, content: 'after' }
+            }] }];
+            const state = save();
+            const copy = pair.recovery;
+            const retained = copy.one("SELECT body1,body2 FROM edit WHERE tab='revertItems'");
+            const keys = [put('a.txt', 'before'), put('b.txt', 'after')];
+            put('unshared.txt', 'discard me');
+            assert.equal(save('save', () => {
+                // Model a valid unsealed receipt that aliases already owned
+                // bytes. Its logical proof does not depend on physical IDs.
+                for (const [i, key] of keys.entries()) {
+                    const id = copy.first('SELECT body1 FROM edit WHERE seq=2 AND k=?', JSON.stringify(key));
+                    copy.all('UPDATE edit SET body1=? WHERE seq=2 AND k=?', retained[i], JSON.stringify(key));
+                    if (id !== retained[i]) { copy.all('DELETE FROM body WHERE id=?', id); }
+                }
+                assert.equal(copy.verify().length, 1);
+                assert.equal(copy.pending.seq, 2);
+                return false;
+            }), undefined);
+            assert.equal(copy.first('SELECT count(*) FROM body'), 3);
+            assert.deepEqual(materialize(pair.read()), state);
+        } finally { pair.close(); }
+    });
+
+    test('SESSION-BODY exact text shares storage, not existence, path, version or review decisions', async () => {
+        const { pair, changes, put, save } = bodyFixture();
+        const { materialize } = require('../out/sqliteSession.js');
+        try {
+            const texts = ['same', 'same', '', '', 'same\n', 'same\r\n', '\ufeffsame', '\ud800', '\ud800', '\ufffd', 'Same'];
+            const keys = texts.map((text, i) => put(`file-${i}.txt`, text));
+            tracker.baselineExistingFiles.add(keys[2]);
+            changes.put('baselineExistingFiles', keys[2], keys[2]);
+            const before = save('archive5');
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.equal(copy.first('SELECT count(*) FROM body'), new Set(texts).size);
+                assert.equal(copy.first('SELECT count(*) FROM body WHERE len=0'), 1);
+                assert.equal(copy.first("SELECT count(*) FROM body WHERE codec='utf16le'"), 1);
+            }
+            assert.equal(await publishSnapshot(pair, 'same\n', snapshotDecision(false)), false);
+            assert.deepEqual(materialize(await pair.readActive()), before);
+            assert.ok(await publishSnapshot(pair, 'same\n'));
+            const current = materialize(await pair.readActive());
+            assert.equal(new Map(current.fileSnapshots).get(keys[0]), 'same\n');
+            assert.equal(new Map(current.fileSnapshots).get(keys[1]), 'same');
+            assert.deepEqual(current.baselineExistingFiles, [keys[2]]);
+            assert.deepEqual(materialize(await pair.readActiveArchive()), before);
+            await pair.rejoin();
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.equal(copy.first('SELECT count(*) FROM body'), new Set(texts).size);
+                assert.deepEqual(copy.all('SELECT revision FROM edit WHERE k=? ORDER BY seq', JSON.stringify(keys[0])), [[1], [2]]);
+                assert.deepEqual(copy.all('SELECT revision FROM edit WHERE k=?', JSON.stringify(keys[1])), [[1]]);
+            }
+        } finally { await pair.rejoin(false); pair.close(); }
+    });
+
+    test('SESSION-BODY an equal lookup key with different bytes never supplies the before-image', () => {
+        const { pair, put, save } = bodyFixture();
+        const { materialize } = require('../out/sqliteSession.js');
+        try {
+            const data = Buffer.from('salt');
+            const key = createHash('sha256').update('utf8:4:').update('mint').digest('hex');
+            put('unrelated.txt', 'first generation');
+            save();
+            for (const copy of [pair.main, pair.recovery]) {
+                // A synthetic index candidate, not a second valid receipt.
+                copy.all("INSERT INTO body VALUES(2,'utf8',4,?,?)", key, data);
+            }
+            put('a.txt', 'mint');
+            put('b.txt', 'mint');
+            const current = save();
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.equal(copy.first('SELECT count(*) FROM body WHERE checksum=?', key), 2);
+                assert.equal(copy.first('SELECT count(*) FROM edit WHERE body1=2 OR body2=2'), 0);
+                copy.all('DELETE FROM body WHERE id=2');
+            }
+            assert.deepEqual(materialize(pair.read()), current);
+        } finally { pair.close(); }
+    });
+
+    test('SESSION-BODY an empty baseline and a confirmed creation retain different permissions after restart', async () => {
+        const storage = Uri.file(file('empty-and-new'));
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'sqlite');
+        assert.equal(await tracker.restorePersistedState(), 'absent');
+        tracker.isRecording = tracker.externalWatcherEnabled = tracker.snapshotInitialized = true;
+        const empty = file('existing.txt'), created = file('created.txt');
+        seed(empty, '', 'changed');
+        await scan(empty);
+        fs.writeFileSync(created, 'created');
+        await tracker.onExternalFileCreated(Uri.file(created));
+        assert.ok(await tracker.flushPendingPersistence());
+        assert.equal(tracker.getOriginalContent(created), '');
+        assert.equal(tracker.baselineExistingFiles.has(created), false);
+        await tracker.dispose();
+        const { DatabaseSync } = require('node:sqlite');
+        for (const role of ['main', 'recovery']) {
+            const db = new DatabaseSync(path.join(sessionDirectory(storage), role + '.sqlite'), { readOnly: true });
+            try {
+                const rows = db.prepare(`SELECT e.body1 FROM edit e JOIN body b ON b.id=e.body1
+                    WHERE e.tab='fileSnapshots' AND e.k IN (?,?) AND b.len=0`).all(JSON.stringify(empty), JSON.stringify(created));
+                assert.equal(rows.length, 2);
+                assert.equal(rows[0].body1, rows[1].body1);
+            } finally { db.close(); }
+        }
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+        assert.equal(tracker.baselineExistingFiles.has(empty), true);
+        assert.equal(tracker.baselineExistingFiles.has(created), false);
+        assert.equal((await tracker.revertFile(created)).status, 'conflict');
+        assert.ok(succeeded(await tracker.revertFile(empty)));
+        assert.equal(disk(empty), '');
+        assert.equal(disk(created), 'created');
+        assert.ok(pending(created));
+    });
+
+    test('SESSION-BODY a shared body survives archive rotation, previous Undo and an interrupted final release', async () => {
+        const { SqliteSession, materialize } = require('../out/sqliteSession.js');
+        const { SqliteRecovery } = require('../out/sqliteRecovery.js');
+        const { planRecoveryFold } = require('../out/sessionRecovery.js');
+        const { folder, pair, put, save, fold } = bodyFixture();
+        const count = copy => copy.first('SELECT count(*) FROM body WHERE data=?', Buffer.from('shared'));
+        let previous, current;
+        try {
+            const filePath = put('one.txt', 'shared');
+            put('two.txt', 'shared');
+            const archived = save('archive5');
+            put('one.txt', 'next');
+            put('two.txt', 'next');
+            tracker.revertHistory = [{ id: 'undo', createdAt: '2026-01-01', items: [{
+                filePath, baselineRevision: 'old', saveMode: 'disk',
+                before: { exists: true, content: 'next' }, after: { exists: true, content: 'shared' }
+            }] }];
+            const undo = save();
+            assert.ok(await fold());
+            assert.deepEqual(materialize(pair.readArchive()), archived);
+            tracker.revertHistory = [];
+            previous = save('archive5');
+            assert.ok(await fold());
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.equal(count(copy), 1);
+                assert.equal(copy.first("SELECT count(*) FROM edit WHERE body1 IN (SELECT id FROM body WHERE data=?)",
+                    Buffer.from('shared')), 0);
+                assert.deepEqual(materialize(planRecoveryFold(copy.verify()).previous), undo);
+            }
+            put('one.txt', 'last');
+            current = save();
+            pair.main.exec(`CREATE TEMP TRIGGER stop_release BEFORE DELETE ON body
+                WHEN OLD.data=CAST('shared' AS BLOB) BEGIN SELECT RAISE(ABORT, 'interrupted release'); END`);
+            await assert.rejects(fold(), /interrupted release/);
+            assert.equal(count(pair.main), 1);
+            assert.equal(count(pair.recovery), 0);
+        } finally { pair.close(); }
+        const reopened = new SqliteSession(folder, 'owner', false, false);
+        try {
+            assert.deepEqual(materialize(reopened.read()), current);
+            assert.deepEqual(materialize(reopened.readArchive()), previous);
+            assert.ok(await SqliteRecovery.foldPair(reopened.main, reopened.recovery, reopened.main.chain, Date.now() + 600001));
+            for (const copy of [reopened.main, reopened.recovery]) {
+                assert.equal(count(copy), 0);
+                assert.deepEqual(materialize(planRecoveryFold(copy.verify()).previous), previous);
+            }
+        } finally { reopened.close(); }
+    });
+
+    test('SESSION-BODY old duplicate references upgrade only in a verified, retryable transaction', async () => {
+        const { pair, put, save, fold } = bodyFixture();
+        const { materialize } = require('../out/sqliteSession.js');
+        const indexed = copy => copy.first("SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='body_checksum'");
+        const copies = () => [pair.main, pair.recovery];
+        const count = copy => copy.first('SELECT count(*) FROM body WHERE data=?', Buffer.from('old'));
+        try {
+            put('a.txt', 'old');
+            const second = put('b.txt', 'old');
+            const archived = save('archive5');
+            put('c.txt', 'other');
+            const current = save();
+            for (const copy of copies()) {
+                // Recreate the prior physical layout. The logical receipts
+                // and archive manifest must still validate before the upgrade.
+                copy.exec(`DROP INDEX body_checksum;
+                    INSERT INTO body(codec,len,checksum,data) SELECT codec,len,checksum,data FROM body WHERE id=1`);
+                copy.all('UPDATE edit SET body1=last_insert_rowid() WHERE k=?', JSON.stringify(second));
+                assert.equal(count(copy), 2);
+            }
+            assert.deepEqual(materialize(pair.read()), current);
+            assert.equal(await publishSnapshot(pair, 'other', snapshotDecision(false)), false);
+            await pair.rejoin();
+            for (const copy of copies()) { assert.equal(indexed(copy), 0); }
+            pair.main.exec(`CREATE TEMP TRIGGER fail_merge BEFORE UPDATE OF body1 ON edit
+                BEGIN SELECT RAISE(ABORT, 'merge interrupted'); END`);
+            await assert.rejects(fold(), /merge interrupted/);
+            assert.equal(indexed(pair.main), 0);
+            assert.equal(count(pair.main), 2);
+            assert.equal(count(pair.recovery), 1);
+            pair.main.exec('DROP TRIGGER fail_merge');
+            assert.ok(await fold());
+            for (const copy of copies()) {
+                assert.equal(indexed(copy), 1);
+                assert.equal(count(copy), 1);
+                assert.deepEqual(materialize(copy.readPinnedArchive()), archived);
+            }
+            assert.deepEqual(materialize(pair.read()), current);
+        } finally { await pair.rejoin(false); pair.close(); }
+    });
+
+    test('SESSION-BODY interrupted multi-batch collection restores earlier batches and respects an independent pin', async () => {
+        const { pair, put, save, fold } = bodyFixture();
+        const { materialize } = require('../out/sqliteSession.js');
+        try {
+            put('reader.txt', 'held');
+            const held = save();
+            for (const copy of [pair.main, pair.recovery]) { copy.index.pin('reader', copy.verify()); }
+            for (let i = 0; i < 145; i++) { put(`${i}.txt`, `replace-${i}`); }
+            put('extra.txt', 'held');
+            save();
+            put('reader.txt', 'current');
+            put('extra.txt', 'current');
+            for (let i = 0; i < 145; i++) { put(`${i}.txt`, 'current'); }
+            save();
+            put('last.txt', 'current');
+            const current = save();
+            pair.main.exec(`CREATE TEMP TRIGGER interrupt_late BEFORE DELETE ON body
+                WHEN OLD.data=CAST('replace-130' AS BLOB) BEGIN SELECT RAISE(ABORT, 'late interruption'); END`);
+            await assert.rejects(fold(), /late interruption/);
+            assert.equal(pair.main.first('SELECT count(*) FROM body'), 147);
+            assert.equal(pair.recovery.first('SELECT count(*) FROM body'), 2);
+            pair.main.exec('DROP TRIGGER interrupt_late');
+            assert.ok(await fold());
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.deepEqual(materialize(copy.index.read('reader')), held);
+                assert.equal(copy.first('SELECT count(*) FROM body'), 2);
+                copy.index.release('reader');
+            }
+            assert.deepEqual(materialize(pair.read()), current);
+            put('next.txt', 'current');
+            save();
+            assert.ok(await fold());
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.equal(copy.first('SELECT count(*) FROM body'), 1);
+            }
+        } finally { pair.close(); }
+    });
+
+    test('SESSION-BODY stopped non-text observations cannot donate a text before-image or gain review authority', async () => {
+        const { storage, target, primary, backup } = await legacyFixture();
+        const source = JSON.parse(disk(primary));
+        const opaque = file('binary.dat'), unknown = file('unread.txt'), large = file('large.txt');
+        const size = 6 * 1024 * 1024;
+        source.isRecording = false;
+        source.opaqueBaselineFiles = [[opaque, { reason: 'Binary content is unsupported', size: 20, mtime: 1 }]];
+        source.unresolvedBaselineFiles = [[unknown, 'unreadable']];
+        source.largeFileReminders = [[large, {
+            observed: { exists: true, size }, acknowledged: { exists: false }, retainedReview: true
+        }]];
+        source.stoppedReviews = [
+            { filePath: target, reviewKind: 'text', currentContent: 'pending\n' },
+            { filePath: opaque, reviewKind: 'opaque', currentContent: 'original\n' },
+            { filePath: unknown, reviewKind: 'unknown', currentContent: 'original\n', unavailableReason: 'unreadable' },
+            { filePath: large, reviewKind: 'opaque', currentContent: '', largeFileReminder: {
+                pending: true, retainedReview: true, currentExists: true, currentSize: size
+            } }
+        ].map(item => ({ ...item, isDeleted: false, timestamp: 1 }));
+        for (const path of [primary, backup]) { fs.writeFileSync(path, JSON.stringify(source)); }
+        assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+        assert.equal(pending(unknown).reviewKind, 'unknown');
+        assert.equal(pending(opaque).reviewKind, 'opaque');
+        assert.equal(pending(large).largeFileReminder.currentSize, size);
+        for (const key of [unknown, opaque, large]) {
+            assert.equal(tracker.fileSnapshots.has(key), false);
+            assert.equal(succeeded(await tracker.revertFile(key)), false);
+            assert.equal(fs.existsSync(key), false);
+        }
+        await tracker.dispose();
+        const { SqliteSession } = require('../out/sqliteSession.js');
+        const { SqliteRecovery } = require('../out/sqliteRecovery.js');
+        const folder = sessionDirectory(storage);
+        const identity = createHash('sha256').update(disk(path.join(path.dirname(folder), 'current.json'))).digest('hex');
+        const pair = new SqliteSession(folder, identity, false, false);
+        try {
+            assert.ok(await SqliteRecovery.foldPair(pair.main, pair.recovery, pair.main.chain, Date.now() + 600001));
+            for (const copy of [pair.main, pair.recovery]) {
+                const ids = [target, opaque, unknown].map(key => copy.first('SELECT body1 FROM edit WHERE tab=? AND k=? ORDER BY seq DESC LIMIT 1',
+                    key === target ? 'fileSnapshots' : 'stoppedReviews', JSON.stringify(key)));
+                assert.equal(new Set(ids).size, 3);
+            }
+        } finally { pair.close(); }
+    });
+
+    test('SESSION-BODY missing and corrupt shared Undo bytes block recovery without guessing from disk', async () => {
+        const storage = Uri.file(file('damaged-storage'));
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'sqlite');
+        assert.equal(await tracker.restorePersistedState(), 'absent');
+        tracker.isRecording = tracker.externalWatcherEnabled = tracker.snapshotInitialized = true;
+        const target = file('undo.txt'), sibling = file('sibling.txt');
+        seed(target, 'base', 'shared');
+        seed(sibling, 'shared', 'unrelated');
+        await scan(target);
+        await scan(sibling);
+        assert.ok(await tracker.flushPendingPersistence());
+        assert.ok(succeeded(await tracker.revertFile(target)));
+        assert.equal(disk(target), 'base');
+        await tracker.dispose();
+        const { DatabaseSync } = require('node:sqlite');
+        for (const role of ['main', 'recovery']) {
+            const db = new DatabaseSync(path.join(sessionDirectory(storage), role + '.sqlite'));
+            try {
+                const { id } = db.prepare("SELECT body1 AS id FROM edit WHERE tab='revertItems'").get();
+                assert.equal(db.prepare("SELECT body1 FROM edit WHERE tab='fileSnapshots' AND k=?").get(JSON.stringify(sibling)).body1, id);
+                if (role === 'main') {
+                    db.exec('PRAGMA foreign_keys=OFF');
+                    db.prepare('DELETE FROM body WHERE id=?').run(id);
+                } else { db.prepare('UPDATE body SET data=zeroblob(len) WHERE id=?').run(id); }
+            } finally { db.close(); }
+        }
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'blocked');
+        assert.ok(tracker.getPersistenceIssue());
+        assert.equal(tracker.revertHistory.length, 0);
+        assert.equal((await tracker.undoLastRevert()).succeeded, 0);
+        assert.equal(disk(target), 'base');
+        assert.equal(disk(sibling), 'unrelated');
+    });
+
+    for (const [fault, expected] of [
+        ['stopped body', /body checksum/], ['Undo before', /body checksum/],
+        ['Undo after', /receipt proof/], ['both Undo references', /receipt proof/],
+        ['noncanonical Undo encoding', /noncanonical body encoding/],
+        ['Undo order', /receipt proof/], ['Undo header', /receipt proof/],
+        ['folded Undo reference', /recovery manifest/], ['missing slot', /second body slot/],
+        ['activation checksum', /activation checksum/], ['activation identity', /activation store identity/]
+    ]) {
+        test(`SESSION-READER independent installed check rejects a damaged ${fault}`, async () => {
+            const { readInstalledReview } = require('./installed/driver/extension.cjs');
+            const { DatabaseSync } = require('node:sqlite');
+            const storage = Uri.file(file('installed-evidence'));
+            await tracker.dispose();
+            tracker = new DiffTracker(storage, 'sqlite');
+            assert.equal(await tracker.restorePersistedState(), 'absent');
+            tracker.isRecording = tracker.externalWatcherEnabled = tracker.snapshotInitialized = true;
+            const target = file('reverted.txt'), pendingFile = file('pending.txt');
+            const pendingBaseline = 'before\ud800'; // Requires a lossless UTF-16LE body.
+            seed(target, 'base', 'user edit');
+            seed(pendingFile, pendingBaseline, 'frozen edit');
+            await scan(target);
+            await scan(pendingFile);
+            assert.ok(succeeded(await tracker.revertFile(target)));
+            assert.ok(await tracker.flushPendingPersistence());
+            tracker.stopRecording();
+            assert.ok(await tracker.flushPendingPersistence());
+            await tracker.dispose();
+
+            const folder = sessionDirectory(storage);
+            const home = path.dirname(folder);
+            const current = path.join(home, 'current.json');
+            const activation = path.join(home, 'activation.json');
+            if (fault === 'folded Undo reference') {
+                // A different fold position is valid. The older Undo body is
+                // now covered by the main manifest, not its deleted receipt.
+                const { SessionCopy } = require('../out/sqliteSession.js');
+                const identity = createHash('sha256').update(disk(current)).digest('hex');
+                const copy = new SessionCopy(path.join(folder, 'main.sqlite'), identity, 'main', false);
+                try {
+                    const proof = await copy.index.prepareFold(copy, copy.chain);
+                    await copy.index.finishFold(copy, proof);
+                } finally { copy.close(); }
+            }
+            // The product has closed. Keep the independent test mutations in
+            // an open WAL so the checker must also read uncheckpointed bytes.
+            const main = new DatabaseSync(path.join(folder, 'main.sqlite'));
+            const recovery = new DatabaseSync(path.join(folder, 'recovery.sqlite'));
+            try {
+                for (const db of [main, recovery]) { db.exec('BEGIN IMMEDIATE; COMMIT'); }
+                const saved = readInstalledReview(current);
+                assert.equal(saved.isRecording, false);
+                assert.equal(new Map(saved.fileSnapshots).get(pendingFile), pendingBaseline);
+                assert.deepEqual(saved.revertHistory.map(record => record.items.map(item =>
+                    [item.filePath, item.before.content, item.after.content])), [[[target, 'user edit', 'base']]]);
+                assert.equal(saved.stoppedReviews.find(item => item.filePath === pendingFile).currentContent, 'frozen edit');
+                if (fault.startsWith('activation')) {
+                    const witness = JSON.parse(disk(activation));
+                    if (fault === 'activation checksum') { witness.checksum = '0'.repeat(64); }
+                    else {
+                        witness.storeId = 'unrelated directory';
+                        witness.checksum = createHash('sha256').update(JSON.stringify([
+                            witness.raw, witness.storeId, witness.switchedBy
+                        ])).digest('hex');
+                    }
+                    fs.writeFileSync(activation, JSON.stringify(witness));
+                } else if (fault === 'missing slot') {
+                    for (const db of [main, recovery]) {
+                        assert.equal(db.prepare("UPDATE edit SET body2=NULL WHERE tab='revertItems'").run().changes, 1);
+                    }
+                } else if (fault === 'noncanonical Undo encoding') {
+                    // The logical text, both receipt chains and both checksums still agree.
+                    const data = Buffer.from('user edit', 'utf16le');
+                    const checksum = createHash('sha256').update(`utf16le:${data.length}:`).update(data).digest('hex');
+                    for (const db of [main, recovery]) {
+                        const { body1 } = db.prepare("SELECT body1 FROM edit WHERE tab='revertItems'").get();
+                        assert.equal(db.prepare("UPDATE body SET codec='utf16le',len=?,checksum=?,data=? WHERE id=?")
+                            .run(data.length, checksum, data, body1).changes, 1);
+                    }
+                } else if (fault === 'Undo order') {
+                    assert.equal(main.prepare("UPDATE edit SET ord=ord+1 WHERE tab='revertItems'").run().changes, 1);
+                } else if (fault === 'Undo header') {
+                    assert.equal(main.prepare(`UPDATE edit SET detail=json_set(detail,'$.id','other')
+                        WHERE tab='revertHistory'`).run().changes, 1);
+                } else if (fault === 'Undo after' || fault === 'both Undo references' || fault === 'folded Undo reference') {
+                    // Both bodies have valid checksums. Even the same wrong
+                    // reference in *both* copies must invalidate the receipt.
+                    for (const db of fault === 'both Undo references' ? [main, recovery] : [main]) {
+                        assert.equal(db.prepare("UPDATE edit SET body2=body1 WHERE tab='revertItems' AND body2<>body1").run().changes, 1);
+                    }
+                } else {
+                    const tab = fault === 'stopped body' ? 'stoppedReviews' : 'revertItems';
+                    for (const db of [main, recovery]) {
+                        const { body1 } = db.prepare('SELECT body1 FROM edit WHERE tab=? AND body1 IS NOT NULL').get(tab);
+                        assert.equal(db.prepare('UPDATE body SET data=zeroblob(len) WHERE id=?').run(body1).changes, 1);
+                    }
+                }
+                assert.throws(() => readInstalledReview(current), expected);
+            } finally { main.close(); recovery.close(); }
+        });
+    }
+
+    test('SESSION-WAL neither writer publishes without an explicit shared grant', async () => {
+        const { storage, target } = await activatedFixture();
+        const store = await openWalStore(storage);
+        try {
+            const pair = store.session;
+            const before = pair.head;
+            for (const response of [undefined, true]) {
+                let cell;
+                assert.equal(await publishSnapshot(pair, 'not authorized', gate => {
+                    cell = gate;
+                    return response;
+                }), false);
+                assert.equal(Atomics.compareExchange(cell, 0, 0, 1), -1, 'late grants must be refused');
+                assert.equal((await pair.readActive()).op, before);
+            }
+        } finally { await store.close(); }
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getOriginalContent(target), 'original\n');
+    });
+
+    test('SESSION-WAL both resident copies exclude another writer between decisions', async () => {
+        const { storage, main, backup } = await activatedFixture();
+        const store = await openWalStore(storage);
+        try {
+            const pair = store.session;
+            if (bundled) {
+                assert.equal(pair.main.first('SELECT sqlite_version()'), '3.55.0');
+                assert.equal(pair.main.first('SELECT sqlite_source_id()'), bundled.sourceId);
+                assert.equal(pair.main.first("SELECT sqlite_compileoption_used('THREADSAFE=1')"), 1);
+                assert.equal(pair.main.first("SELECT sqlite_compileoption_used('OMIT_LOAD_EXTENSION')"), 1);
+            }
+            const before = pair.head;
+            for (const approved of [false, true]) {
+                assert.equal(await publishSnapshot(pair, 'after', snapshotDecision(approved)), approved);
+                assert.equal(pair.head !== before, approved);
+                for (const file of [main, backup]) {
+                    const other = walPeer(file);
+                    try {
+                        assert.throws(() => other.exec('BEGIN IMMEDIATE'), /locked/);
+                        other.exec('PRAGMA query_only=ON');
+                        const read = () => other.first('SELECT head FROM store');
+                        if (concurrentWal) {
+                            assert.equal(read(), pair.head);
+                            assert.equal(other.first('PRAGMA main.wal_checkpoint(PASSIVE)'), 0);
+                        } else {
+                            assert.throws(read, /locked/, 'old engines must retain the private WAL index');
+                        }
+                    } finally { other.close(); }
+                }
+            }
+        } finally { await store.close(); }
+        for (const file of [main, backup]) {
+            for (const suffix of ['-wal', '-shm']) { assert.ok(!fs.existsSync(file + suffix)); }
+        }
+    });
+
+    test('SESSION-WAL separate idle turns backfill both large journals only on safe engines', async () => {
+        const { storage, main, backup, target } = await activatedFixture();
+        const { DatabaseSync } = require('node:sqlite');
+        const files = [main, backup];
+        for (const file of files) {
+            const db = new DatabaseSync(file);
+            try { db.exec('UPDATE receipt SET confirmed_at=1 WHERE sealed=1'); }
+            finally { db.close(); }
+        }
+        const store = await openWalStore(storage);
+        const body = 'x'.repeat(2 * 1024 * 1024);
+        const backfilled = () => files.every(file => fs.statSync(file).size >= body.length);
+        try {
+            const pair = store.session;
+            assert.equal(await publishSnapshot(pair, body), true);
+            assert.ok(files.every(file => fs.statSync(file).size < body.length && fs.statSync(file + '-wal').size > body.length));
+            for (const role of ['recovery', 'main']) {
+                const work = pair.startCheckpoint(role);
+                assert.equal(!!work, concurrentWal);
+                await work;
+                const file = role === 'main' ? main : backup;
+                assert.equal(fs.statSync(file).size >= body.length, concurrentWal);
+                if (role === 'recovery') { assert.ok(fs.statSync(main).size < body.length); }
+            }
+            await pair.maintain();
+            assert.equal(pair.window().increments, 0);
+            assert.equal(backfilled(), concurrentWal);
+            assert.equal((await pair.readActive()).op, pair.head);
+        } finally { await store.close(); }
+        assert.ok(backfilled());
+        for (const file of files) {
+            for (const suffix of ['-wal', '-shm']) { assert.ok(!fs.existsSync(file + suffix)); }
+        }
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getOriginalContent(target), body);
+    });
+
+    if (concurrentWal) {
+        test('SESSION-WAL a foreign commit in the writer handoff prevents confirmation and reuse', async () => {
+            const { storage, main, target } = await activatedFixture();
+            const store = await openWalStore(storage);
+            try {
+                const pair = store.session;
+                const exec = pair.main.exec.bind(pair.main);
+                let injected = false;
+                pair.main.exec = sql => {
+                    exec(sql);
+                    if (sql !== 'COMMIT' || injected) { return; }
+                    const other = walPeer(main);
+                    try { other.exec('UPDATE receipt SET confirmed_at=confirmed_at+1 WHERE sealed=1'); }
+                    finally { other.close(); }
+                    injected = true;
+                };
+                await assert.rejects(publishSnapshot(pair, 'authorized'), /outside its writer/);
+                assert.ok(injected);
+                await assert.rejects(pair.readActive());
+                let authorized = false;
+                await assert.rejects(pair.publish({ edits: [], bytes: 0, snapshotCount: 0 }, () => { authorized = true; return true; }));
+                assert.equal(authorized, false);
+                const other = walPeer(main);
+                try { assert.throws(() => other.exec('BEGIN IMMEDIATE'), /locked/); }
+                finally { other.close(); }
+            } finally { await store.close(); }
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.equal(tracker.getOriginalContent(target), 'authorized');
+        });
+
+        test('SESSION-WAL a pinned reader cannot produce a false clean shutdown', async () => {
+            const { storage, backup } = await activatedFixture();
+            const store = await openWalStore(storage);
+            const reader = walPeer(backup, true);
+            let head;
+            try {
+                reader.exec('BEGIN; SELECT head FROM store');
+                assert.ok(await publishSnapshot(store.session, 'retained'));
+                head = store.session.head;
+                await assert.rejects(store.close(), /journal.*still open/i);
+                assert.ok(fs.statSync(backup + '-wal').size > 0);
+            } finally { reader.close(); }
+            const next = await openWalStore(storage);
+            try { assert.equal((await next.session.readActive()).op, head); }
+            finally { await next.close(); }
+            for (const suffix of ['-wal', '-shm']) { assert.ok(!fs.existsSync(backup + suffix)); }
+        });
+    }
+
+    test('SESSION-FOLD removing an early reference keeps unrelated slots and the archived generation', async () => {
+        const { SqliteSession, materialize } = require('../out/sqliteSession.js');
+        const { SqliteRecovery } = require('../out/sqliteRecovery.js');
+        const { planRecoveryFold } = require('../out/sessionRecovery.js');
+        const { changes, prepare, publish } = changeFixture();
+        const folder = file('fold-slots');
+        fs.mkdirSync(folder);
+        const pair = new SqliteSession(folder, 'owner', true);
+        const put = (i, text) => {
+            const key = `${folder}-${String(i).padStart(3, '0')}.txt`;
+            tracker.fileSnapshots.set(key, text);
+            changes.put('fileSnapshots', key, [key, text], i + 1);
+            return key;
+        };
+        const save = operation => {
+            const write = prepare();
+            assert.ok(pair.save({ header: write.capture.header, edits: write.edits,
+                bytes: write.logicalBytes, snapshotCount: write.snapshotCount }, () => true, operation));
+            return publish(write);
+        };
+        const fold = () => SqliteRecovery.foldPair(pair.main, pair.recovery, pair.main.chain, Date.now() + 600001);
+        const slots = copy => copy.all("SELECT slot,seq,pos FROM recovery_ref WHERE name='session' ORDER BY slot");
+        let archived, previous, current;
+        try {
+            const removed = put(0, 'archived only');
+            for (let i = 1; i < 300; ++i) { put(i, `original ${i}`); }
+            archived = save('archive5');
+            put(299, 'second');
+            save();
+            assert.ok(await fold());
+            const prior = slots(pair.main);
+            assert.equal(prior.length, 300);
+            for (const copy of [pair.main, pair.recovery]) {
+                // A delete and reinsert of identical values would evade a
+                // comparison of final slots. Reject churn on the live prefix.
+                copy.exec(`CREATE TEMP TRIGGER keep_live_references BEFORE DELETE ON recovery_ref
+                    WHEN OLD.name='session' AND OLD.slot BETWEEN 1 AND 298
+                    BEGIN SELECT RAISE(ABORT, 'unrelated recovery reference was rewritten'); END`);
+            }
+            tracker.fileSnapshots.delete(removed);
+            changes.remove('fileSnapshots', removed);
+            previous = save();
+            put(299, 'third');
+            current = save();
+            // The local adapter commits the recovery side first. Fail the
+            // main side after changing its slots, then reconcile on retry.
+            pair.main.exec(`CREATE TEMP TRIGGER interrupt_prune BEFORE DELETE ON receipt
+                BEGIN SELECT RAISE(ABORT, 'interrupted reference prune'); END`);
+            await assert.rejects(fold(), /interrupted reference prune/);
+            assert.deepEqual(slots(pair.main), prior);
+            assert.equal(slots(pair.recovery).length, 299);
+            pair.main.exec('DROP TRIGGER interrupt_prune');
+            assert.ok(await fold());
+            for (const copy of [pair.main, pair.recovery]) {
+                const after = slots(copy);
+                assert.equal(after.length, 299);
+                const kept = after.filter(([slot, seq, pos]) => prior[slot][1] === seq && prior[slot][2] === pos);
+                assert.equal(kept.length, 298, 'only the vacated slot needs a different live reference');
+            }
+        } finally { pair.close(); }
+        const reopened = new SqliteSession(folder, 'owner', false, false);
+        try {
+            for (const copy of [reopened.main, reopened.recovery]) {
+                const restored = planRecoveryFold(copy.verify());
+                assert.deepEqual(materialize(restored.previous), previous);
+                assert.deepEqual(materialize(restored.current), current);
+                assert.deepEqual(materialize(copy.readPinnedArchive()), archived);
+            }
+        } finally { reopened.close(); }
+    });
+
+    test('SESSION-FOLD tied legacy mode order survives a deletion and a failed reference batch', async () => {
+        const { SqliteSession, materialize } = require('../out/sqliteSession.js');
+        const { SqliteRecovery } = require('../out/sqliteRecovery.js');
+        const { changes, prepare, publish } = changeFixture();
+        const folder = file('fold-ties');
+        fs.mkdirSync(folder);
+        const pair = new SqliteSession(folder, 'owner', true);
+        const keys = Array.from({ length: 90 }, (_, i) => `${folder}-${String(i).padStart(2, '0')}.txt`);
+        const save = () => {
+            const write = prepare();
+            assert.ok(pair.save({ header: write.capture.header, edits: write.edits,
+                bytes: write.logicalBytes, snapshotCount: write.snapshotCount }, () => true));
+            return publish(write);
+        };
+        const fold = () => SqliteRecovery.foldPair(pair.main, pair.recovery, pair.main.chain, Date.now() + 600001);
+        try {
+            for (const key of keys) {
+                tracker.fileSnapshots.set(key, 'text');
+                changes.put('fileSnapshots', key, [key, 'text']);
+                tracker.fileModes.set(key, 420);
+                changes.put('fileModes', key, [key, 420]);
+            }
+            const original = save();
+            const last = keys.at(-1);
+            tracker.fileSnapshots.set(last, 'changed');
+            changes.put('fileSnapshots', last, [last, 'changed']);
+            save();
+            for (const copy of [pair.main, pair.recovery]) {
+                copy.exec(`CREATE TEMP TRIGGER interrupt_references BEFORE INSERT ON recovery_ref
+                    WHEN NEW.name='session' AND NEW.slot=100
+                    BEGIN SELECT RAISE(ABORT, 'interrupted reference update'); END`);
+            }
+            await assert.rejects(fold(), /interrupted reference update/);
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.equal(copy.first('SELECT count(*) FROM recovery_ref'), 0);
+                assert.deepEqual(materialize(copy.verify()[0]), original);
+                copy.exec('DROP TRIGGER interrupt_references');
+            }
+            assert.ok(await fold());
+            tracker.fileSnapshots.delete(keys[0]);
+            tracker.fileModes.delete(keys[0]);
+            changes.remove('fileSnapshots', keys[0]);
+            changes.remove('fileModes', keys[0]);
+            const previous = save();
+            tracker.fileSnapshots.set(last, 'final');
+            changes.put('fileSnapshots', last, [last, 'final']);
+            const current = save();
+            assert.ok(await fold());
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.deepEqual(materialize(copy.index.read()), previous);
+            }
+            assert.deepEqual(materialize(pair.read()), current);
+        } finally { pair.close(); }
+    });
+
+    test('SESSION-FOLD interrupted preparation backs off without renewing the deadline', () => {
+        const { RecoveryTurn } = require('../out/sessionRecovery.js');
+        const turn = new RecoveryTurn(1000);
+        assert.equal(turn.readyAt(1000), 1100);
+        // One interrupted verification can be an isolated request.
+        assert.equal(turn.yieldToRequest(1100, 1240), true);
+        assert.equal(turn.readyAt(1250), 1350);
+        // Repeated interruptions cost 140 + 200 ms in this window.
+        assert.equal(turn.yieldToRequest(1350, 1550), true);
+        assert.equal(turn.readyAt(1560), 2000);
+        assert.equal(turn.readyAt(1680), 2120);
+        // More traffic must not buy another 1.5 seconds.
+        assert.equal(turn.readyAt(2490), 2500);
+        assert.equal(turn.yieldToRequest(2120, 2500), false);
+        assert.equal(new RecoveryTurn(2600).readyAt(2600), 2700);
+    });
+
+    test('SESSION-FOLD damage to a pinned body during rewrite rolls back before authorization', async () => {
+        const { storage, store, pair, archive, before, content } = await dueFoldFixture();
+        const original = pair.window();
+        try {
+            const main = pair.main;
+            main.exec(`CREATE TEMP TRIGGER damage_pinned_body AFTER DELETE ON receipt BEGIN
+                UPDATE body SET checksum='damaged' WHERE id IN (
+                    SELECT e.body1 FROM recovery_ref r JOIN edit e ON r.seq=e.seq AND r.pos=e.pos
+                    WHERE r.name='archive' AND e.tab='fileSnapshots'
+                ); END`);
+            await assert.rejects(pair.maintain(() => false, () => assert.fail('invalid fold offered a save')),
+                /Review storage verification failed/);
+            assert.deepEqual(main.index.window(), original);
+        } finally { await store.close(); }
+        const reopened = await openWalStore(storage);
+        try {
+            assert.equal((await reopened.session.readActive()).op, before.op);
+            assert.equal(content(await reopened.session.readActiveArchive()), content(archive));
+        } finally { await reopened.close(); }
+    });
+
+    async function dueFoldFixture(both = true) {
+        const { storage, main, backup, target } = await activatedFixture();
+        for (const file of both ? [main, backup] : [main]) {
+            const db = walPeer(file);
+            try { db.exec('UPDATE receipt SET confirmed_at=1 WHERE sealed=1'); }
+            finally { db.close(); }
+        }
+        const store = await openWalStore(storage);
+        const pair = store.session;
+        const before = await pair.readActive();
+        const archive = await pair.readActiveArchive();
+        const edit = before.edits.find(row => row.table === 'fileSnapshots' && row.key === target);
+        const json = JSON.stringify([target, 'waiting save']);
+        const delta = { ...before, edits: [{ ...edit, json }],
+            bytes: before.bytes + Buffer.byteLength(json) - Buffer.byteLength(edit.json) };
+        const { materialize } = require('../out/sqliteSession.js');
+        const content = saved => new Map(materialize(saved).fileSnapshots).get(target);
+        return { storage, store, pair, before, archive, delta, content };
+    }
+
+    test('SESSION-ORDER a save arriving during fold readback does not pay for a standalone commit', async () => {
+        const { store, pair, before, delta, content } = await dueFoldFixture();
+        try {
+            const verify = pair.main.verify.bind(pair.main);
+            const commit = pair.main.commit.bind(pair.main);
+            let reads = 0, commits = 0;
+            pair.main.verify = () => { ++reads; return verify(); };
+            pair.main.commit = () => { ++commits; commit(); };
+            const saved = await pair.maintain(() => false, () => reads < 2 ? undefined : {
+                parent: before.op, delta, authorize: snapshotDecision(true)
+            });
+            assert.equal(saved, true, 'the save became available after preparation');
+            assert.equal(commits, 1);
+            assert.equal(pair.window().increments, 1);
+            assert.equal(content(await pair.readActive()), 'waiting save');
+        } finally { await store.close(); }
+    });
+
+    test('SESSION-ORDER a failed final owner check abandons both private folds before shutdown', async () => {
+        const { storage, store, pair, before } = await dueFoldFixture();
+        const original = pair.window();
+        try {
+            let peer;
+            const request = pair.replica.request.bind(pair.replica);
+            pair.replica.request = async message => {
+                peer = await request(message);
+                return peer;
+            };
+            await assert.rejects(pair.maintain(() => false, () => {
+                assert.equal(pair.main.index.window().increments, 0);
+                assert.equal(peer.window.increments, 0);
+                throw new Error('lost owner after readback');
+            }), /lost owner after readback/);
+            assert.deepEqual(pair.main.index.window(), original);
+            assert.deepEqual(peer.window, original);
+            await assert.rejects(pair.readActive());
+        } finally { await store.close(); }
+        const next = await openWalStore(storage);
+        try {
+            assert.equal((await next.session.readActive()).op, before.op);
+            assert.deepEqual(next.session.window(), original);
+        } finally { await next.close(); }
+    });
+
+    for (const decision of ['grant', 'reject', 'unanswered']) {
+        test(`SESSION-FOLD a waiting save shares only the verified fold: ${decision}`, async () => {
+            const { storage, store, pair, before, archive, delta, content } = await dueFoldFixture();
+            const { planRecoveryFold } = require('../out/sessionRecovery.js');
+            const approve = decision === 'grant';
+            try {
+                const commit = pair.main.commit.bind(pair.main);
+                let decisions = 0, commits = 0, cell;
+                pair.main.commit = () => {
+                    assert.equal(decisions, 1, 'do not commit the fold separately before the save decision');
+                    ++commits;
+                    commit();
+                };
+                const saved = await pair.maintain(() => false, () => ({
+                    parent: before.op, delta,
+                    authorize(gate) {
+                        cell = gate;
+                        ++decisions;
+                        assert.equal(pair.main.index.window().increments, 1, 'only the new delta follows the fold');
+                        assert.equal(pair.main.head, before.op);
+                        assert.equal(commits, 0);
+                        return decision === 'unanswered' ? true : snapshotDecision(approve)(gate);
+                    }
+                }));
+                assert.equal(saved, approve);
+                if (!approve) { assert.equal(Atomics.compareExchange(cell, 0, 0, 1), -1, 'refuse a late grant'); }
+                assert.equal(decisions, 1);
+                assert.equal(commits, 1);
+                assert.equal(pair.window().increments, approve ? 1 : 0);
+                assert.equal((await pair.readActiveArchive()).op, archive.op);
+                await pair.rejoin();
+                for (const copy of [pair.main, pair.recovery]) {
+                    assert.equal(copy.first('PRAGMA synchronous'), 2);
+                    const history = copy.verify();
+                    assert.equal(history.length, approve ? 3 : 2);
+                    const { current, previous } = planRecoveryFold(history);
+                    assert.equal(current.seq, before.seq + Number(approve));
+                    assert.equal(content(current), approve ? 'waiting save' : content(before));
+                    if (approve) { assert.equal(content(previous), content(before)); }
+                    assert.equal(copy.readPinnedArchive().op, archive.op);
+                }
+            } finally { await store.close(); }
+            const next = await openWalStore(storage);
+            try { assert.equal(content(await next.session.readActive()), approve ? 'waiting save' : 'original\n'); }
+            finally { await next.close(); }
+        });
+    }
+
+    for (const reason of ['one-sided', 'stale', 'empty', 'clear']) {
+        test(`SESSION-FOLD yielding or ineligible folds do not take a queued save: ${reason}`, async () => {
+            const { store, pair, before, delta } = await dueFoldFixture(reason !== 'one-sided');
+            try {
+                const pending = pair.window();
+                await pair.maintain(() => true, () => assert.fail('must yield before claiming a save'));
+                assert.deepEqual(pair.window(), pending);
+                const saved = await pair.maintain(() => false, () => {
+                    assert.notEqual(reason, 'one-sided');
+                    return {
+                        parent: reason === 'stale' ? 'stale' : before.op,
+                        delta: reason === 'empty' ? { ...delta, edits: [] } :
+                            reason === 'clear' ? { ...delta, header: undefined } : delta,
+                        authorize: () => assert.fail('ineligible save')
+                    };
+                });
+                assert.equal(saved, undefined);
+                assert.equal(pair.main.index.window().increments, 0);
+                assert.equal(pair.head, before.op);
+                assert.equal(await pair.publish(delta, snapshotDecision(true)), true);
+                assert.equal((await pair.readActive()).seq, before.seq + 1);
+            } finally { await store.close(); }
+        });
+    }
+
+    for (const failure of ['before-grant', 'one-commit', 'lost-reply']) {
+        test(`SESSION-FOLD no success on ${failure}; reopen reconciles only a granted save`, async () => {
+            const { storage, store, pair, before, archive, delta, content } = await dueFoldFixture();
+            let granted = false;
+            try {
+                if (failure === 'before-grant') {
+                    const exec = pair.main.exec.bind(pair.main);
+                    pair.main.exec = sql => {
+                        if (sql.startsWith('SAVEPOINT')) { throw new Error('injected before-grant'); }
+                        exec(sql);
+                    };
+                } else if (failure === 'one-commit') {
+                    pair.main.commit = () => { throw new Error('injected one-commit'); };
+                } else {
+                    const request = pair.replica.request.bind(pair.replica);
+                    pair.replica.request = async message => {
+                        const status = await request(message);
+                        if (message.type === 'decide') { throw new Error('injected lost-reply'); }
+                        return status;
+                    };
+                }
+                await assert.rejects(pair.maintain(() => false, () => ({
+                    parent: before.op, delta,
+                    authorize(gate) {
+                        granted = true;
+                        return snapshotDecision(true)(gate);
+                    }
+                })), new RegExp(`injected ${failure}`));
+                assert.equal(granted, failure !== 'before-grant');
+                await assert.rejects(pair.readActive());
+            } finally { await store.close(); }
+            const next = await openWalStore(storage);
+            try {
+                const saved = await next.session.readActive();
+                assert.equal(saved.seq, before.seq + Number(granted));
+                assert.equal(content(saved), granted ? 'waiting save' : content(before));
+                assert.equal((await next.session.readActiveArchive()).op, archive.op);
+                assert.equal(await publishSnapshot(next.session, 'retry'), true);
+                assert.equal((await next.session.readActive()).seq, saved.seq + 1);
+            } finally { await next.close(); }
+        });
+    }
+
+    test('SESSION-RECOVERY the live pair yields, folds only the due side and resumes after process death', async () => {
+        const { DatabaseSync } = require('node:sqlite');
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        await tracker.dispose();
+        const folder = sessionDirectory(storage);
+        const age = role => {
+            const db = new DatabaseSync(path.join(folder, role + '.sqlite'));
+            try { db.exec('UPDATE receipt SET confirmed_at=1 WHERE sealed=1'); }
+            finally { db.close(); }
+        };
+        age('main');
+        inStorageProcess(storage, `
+            assert.equal(await store.open(true), 'active');
+            const pair = store.session;
+            const peer = pair.replica;
+            assert.ok(peer);
+            const before = await pair.readActive();
+            const archive = await pair.readActiveArchive();
+            assert.equal(archive.seq, 1);
+            const pending = pair.window();
+            assert.ok(pending.increments >= 2);
+            assert.equal(pending.firstIncrementAt, 1);
+            let yielded = 0;
+            await pair.maintain(() => { ++yielded; return true; });
+            assert.equal(yielded, 1);
+            assert.deepEqual(pair.window(), pending);
+            assert.equal(pair.main.index.read(), undefined);
+            const edit = before.edits.find(row => row.table === 'fileSnapshots');
+            const json = JSON.stringify([edit.key, 'later']);
+            const delta = { ...before, edits: [{ ...edit, json }],
+                bytes: before.bytes + Buffer.byteLength(json) - Buffer.byteLength(edit.json) };
+            const decide = value => gate => {
+                assert.equal(Atomics.compareExchange(gate, 0, 0, value), 0);
+                Atomics.notify(gate, 0);
+                return value === 1;
+            };
+            assert.equal(await pair.publish(delta, decide(-1)), false);
+            assert.deepEqual(pair.window(), pending);
+            assert.equal(await pair.publish(delta, decide(1)), true);
+            await pair.maintain();
+            assert.equal(pair.main.index.read().op, before.op);
+            assert.equal(pair.main.index.window().increments, 0);
+            assert.equal(pair.replicaStatus.window.increments, pending.increments + 1);
+            assert.equal((await pair.readActiveArchive()).op, archive.op);
+            assert.equal(pair.replica, peer, 'no restart to read archive or compact');
+            process.exit(86);
+        `, 86);
+        age('recovery');
+        const { SessionMigration } = require('../out/sessionMigration.js');
+        const { materialize } = require('../out/sqliteSession.js');
+        const { planRecoveryFold } = require('../out/sessionRecovery.js');
+        const store = new SessionMigration(storage.fsPath, { maxPersistedBytes: 50 * 1024 * 1024, maxPersistedSnapshots: 10000 });
+        const content = state => new Map(materialize(state).fileSnapshots).get(target);
+        try {
+            assert.equal(await store.open(true), 'active');
+            const pair = store.session;
+            assert.equal(pair.recovered, false);
+            assert.equal(content(await pair.readActive()), 'later');
+            assert.equal(pair.main.index.window().increments, 0);
+            assert.ok(pair.replicaStatus.window.increments >= 3);
+            await pair.maintain();
+            assert.deepEqual(pair.window(), { increments: 0 });
+            await pair.rejoin();
+            for (const copy of [pair.main, pair.recovery]) {
+                const history = copy.verify();
+                assert.equal(history.length, 2);
+                const { current, previous } = planRecoveryFold(history);
+                assert.equal(content(current), 'later');
+                assert.equal(content(previous), 'original\n');
+                assert.equal(content(copy.readPinnedArchive()), 'archived\n');
+            }
+        } finally { await store.close(); }
+    });
+
+    for (const [offline, stopped] of [['main', false], ['main', true], ['recovery', false], ['recovery', true]]) {
+        test(`SESSION-SQLITE per-file Keep, archive, Revert and independent restart, stopped=${stopped}, offline=${offline}`, async () => {
+            const storage = Uri.file(file('review-storage'));
+            await tracker.dispose();
+            tracker = new DiffTracker(storage, 'sqlite');
+            assert.equal(await tracker.restorePersistedState(), 'absent', tracker.getPersistenceIssue());
+            assert.equal(tracker.sessionStore.incremental, true);
+            tracker.isRecording = tracker.externalWatcherEnabled = tracker.snapshotInitialized = true;
+            const undo = file('undo.txt'), untouched = file('pending.txt'), hot = file('hot.txt');
+            const sibling = file('same-before.txt');
+            seed(undo, 'old\n', 'user edit\n');
+            seed(untouched, 'original\n', 'review this\n');
+            seed(hot, 'v0\n');
+            seed(sibling, 'user edit\n', 'old\n');
+            await scan(undo);
+            await scan(untouched);
+            await scan(hot);
+            await scan(sibling);
+            const gap = file('unscanned');
+            fs.mkdirSync(gap);
+            tracker.setSubtreeCoverageGap(gap, 'directory-runtime-coverage-gap', 'Unverified directory');
+            assert.equal(await tracker.flushPendingPersistence(), true);
+            assert.ok(succeeded(await tracker.revertFile(undo)));
+            assert.equal(disk(undo), 'old\n');
+            assert.ok(await tracker.archiveCurrentSession());
+            const originalBuilder = tracker.buildPersistedState;
+            tracker.buildPersistedState = () => assert.fail('ordinary Keep rebuilt the whole session');
+            try {
+                for (let version = 1; version <= 51; ++version) {
+                    fs.writeFileSync(hot, `v${version}\n`);
+                    await scan(hot);
+                    const result = await tracker.keepAllChangesInFile(hot);
+                    assert.ok(succeeded(result), JSON.stringify(result));
+                }
+            } finally { tracker.buildPersistedState = originalBuilder; }
+            if (stopped) { tracker.stopRecording(); }
+            assert.equal(await tracker.flushPendingPersistence(), true);
+            // Maintenance deliberately yields to this burst. Exercise a quiet
+            // interval before shutdown; close is not a request to compact.
+            const { recoveryQuietMs } = require('../out/sessionRecovery.js');
+            await new Promise(resolve => setTimeout(resolve, recoveryQuietMs * 2));
+            await tracker.dispose();
+            const home = path.join(storage.fsPath, 'review-sessions-v1');
+            const folder = path.join(home, JSON.parse(disk(path.join(home, 'current.json'))).directory);
+            const primary = path.join(folder, 'main.sqlite');
+            assert.equal(fs.existsSync(path.join(storage.fsPath, 'session-state.json')), false);
+            const { DatabaseSync } = require('node:sqlite');
+            const { SessionCopy, materialize } = require('../out/sqliteSession.js');
+            const { planRecoveryFold } = require('../out/sessionRecovery.js');
+            const identity = createHash('sha256').update(disk(path.join(home, 'current.json'))).digest('hex');
+            for (const role of ['main', 'recovery']) {
+                const name = path.join(folder, role + '.sqlite');
+                const db = new DatabaseSync(name, { readOnly: true });
+                try {
+                    assert.ok(db.prepare('SELECT count(*) AS n FROM receipt').get().n < 10);
+                    assert.equal(db.prepare('SELECT count(*) AS n FROM edit WHERE tab=? AND k=?')
+                        .get('fileSnapshots', JSON.stringify(untouched)).n, 1);
+                    const undoBodies = db.prepare("SELECT body1,body2 FROM edit WHERE tab='revertItems'").get();
+                    const bodyId = tab => db.prepare('SELECT body1 FROM edit WHERE tab=? AND k=?')
+                        .get(tab, JSON.stringify(sibling)).body1;
+                    assert.equal(bodyId('fileSnapshots'), undoBodies.body1);
+                    if (stopped) { assert.equal(bodyId('stoppedReviews'), undoBodies.body2); }
+                } finally { db.close(); }
+                const copy = new SessionCopy(name, identity, role, false);
+                try {
+                    const { previous, current } = planRecoveryFold(copy.verify());
+                    assert.equal(previous.seq + 1, current.seq);
+                    for (const generation of [previous, current]) {
+                        const state = materialize(generation);
+                        assert.equal(new Map(state.fileSnapshots).get(untouched), 'original\n');
+                        assert.equal(new Map(state.coverageGaps).get(gap).subtree.reasonCode, 'directory-runtime-coverage-gap');
+                        assert.equal(state.revertHistory.length, 1);
+                    }
+                    assert.equal(new Map(materialize(current).fileSnapshots).get(hot), 'v51\n');
+                    assert.equal(new Map(materialize(copy.readPinnedArchive()).fileSnapshots).get(hot), 'v0\n');
+                } finally { copy.close(); }
+            }
+            const missing = offline === 'main' ? primary : path.join(folder, 'recovery.sqlite');
+            fs.renameSync(missing, missing + '.offline');
+            if (stopped) { fs.writeFileSync(untouched, 'changed offline\n'); }
+            tracker = new DiffTracker(storage, 'sqlite');
+            assert.equal(await tracker.restorePersistedState(), 'recovered', tracker.getPersistenceIssue());
+            // Only a separate process can tell whether the recovery copy lost
+            // an OS lock that SQLite still believes it holds in this process.
+            const probe = spawnSync(process.execPath, ['-e', `
+                const assert = require('node:assert/strict');
+                const { DatabaseSync } = require('node:sqlite');
+                for (const file of process.argv.slice(1)) {
+                    assert.ok(require('node:fs').statSync(file).isFile());
+                    const db = new DatabaseSync(file);
+                    try { assert.throws(() => db.exec('BEGIN IMMEDIATE'), /locked/); }
+                    finally { db.close(); }
+                }
+            `, primary, path.join(folder, 'recovery.sqlite')], {
+                encoding: 'utf8', windowsHide: true, timeout: 30_000
+            });
+            assert.equal(probe.status, 0, probe.error?.message ?? probe.stderr);
+            assert.equal(tracker.getOriginalContent(hot), 'v51\n');
+            assert.equal(tracker.getOriginalContent(untouched), 'original\n');
+            assert.equal(tracker.getOriginalContent(sibling), 'user edit\n');
+            assert.equal(pending(sibling)?.currentContent, 'old\n');
+            assert.equal(pending(untouched)?.currentContent, 'review this\n');
+            assert.equal(tracker.isRecording, !stopped);
+            assert.equal(tracker.revertHistory.length, 1);
+            const archive = await tracker.sessionStore.readArchive();
+            assert.equal(archive.kind, 'valid');
+            assert.equal(new Map(archive.state.fileSnapshots).get(hot), 'v0\n');
+            if (stopped) {
+                assert.equal(disk(untouched), 'changed offline\n');
+            } else {
+                const result = await tracker.undoLastRevert();
+                assert.equal(result.succeeded, 1, JSON.stringify(result));
+                assert.equal(disk(undo), 'user edit\n');
+                assert.equal(tracker.revertHistory.length, 0);
+                assert.equal(disk(sibling), 'old\n');
+                assert.equal(tracker.getOriginalContent(sibling), 'user edit\n');
+            }
+        });
+    }
+
+    test('SESSION-RECOVERY SQLite keeps pinned bodies and rolls back an interrupted fold', async () => {
+        const { DatabaseSync } = require('node:sqlite');
+        const { recoverySchema, SqliteRecovery } = require('../out/sqliteRecovery.js');
+        const { assembleSession } = require('../out/sessionChanges.js');
+        const { changes, prepare, publish } = changeFixture();
+        const key = file('snapshot.txt');
+        const open = (filename, create = true) => {
+            const db = new DatabaseSync(filename);
+            if (create) { db.exec(`PRAGMA foreign_keys=ON; ${recoverySchema}`); }
+            const connection = {
+                exec: sql => db.exec(sql),
+                all: (sql, ...params) => db.prepare(sql).all(...params).map(Object.values),
+                beginWrite: () => db.exec('BEGIN IMMEDIATE'),
+                commit: async () => db.exec('COMMIT'),
+                rollback: () => db.exec('ROLLBACK')
+            };
+            const decode = (sourceSeq, sourcePos, [table, filePath, revision, order, , body]) => {
+                const { data } = db.prepare('SELECT data FROM body WHERE id=?').get(body);
+                const json = JSON.stringify([filePath, Buffer.from(data).toString('utf8')]);
+                return { table, key: filePath, revision, order, json, sourceSeq, sourcePos };
+            };
+            const index = new SqliteRecovery(connection, decode);
+            const verify = () => {
+                const base = index.read();
+                const frames = base ? [base] : [];
+                for (const row of db.prepare('SELECT * FROM receipt WHERE sealed=1 ORDER BY seq').all()) {
+                    const [fields] = connection.all('SELECT tab,k,revision,ord,detail,body1 FROM edit WHERE seq=?', row.seq);
+                    frames.push({ ...row, edits: [decode(row.seq, 0, fields)], snapshotCount: row.snapshots,
+                        sealed: true, digest: row.proof, chain: `chain-${row.seq}` });
+                }
+                return frames;
+            };
+            const bodies = () => connection.all('SELECT id FROM body ORDER BY id').flat();
+            return { db, connection, index, verify, bodies };
+        };
+        const database = file('recovery.sqlite');
+        const primary = open(file('main.sqlite'));
+        let recovery = open(database);
+        const save = seq => {
+            const value = `text ${seq}`;
+            tracker.fileSnapshots.set(key, value);
+            changes.put('fileSnapshots', key, [key, value]);
+            const write = prepare();
+            const edit = write.edits[0];
+            const data = Buffer.from(value);
+            for (const { connection } of [primary, recovery]) {
+                connection.all('INSERT INTO body VALUES(?,?,?,?,?)', seq, 'utf8', data.length, 'test', data);
+                connection.all('INSERT INTO edit VALUES(?,0,?,?,?,?,?,?,NULL)', seq, edit.table, key,
+                    edit.revision, edit.order, '[]', seq);
+                connection.all('INSERT INTO receipt VALUES(?,?,?,?,?,?,1,1,?)', seq, `op-${seq}`, `op-${seq-1}`,
+                    `proof-${seq}`, write.capture.header, write.logicalBytes, 1000 + seq);
+            }
+            return publish(write);
+        };
+        const fold = (chain = 'chain-4') => SqliteRecovery.foldPair(primary, recovery, chain, 700000);
+        try {
+            const archived = save(1);
+            primary.index.pin('archive', primary.verify());
+            save(2);
+            const previous = save(3);
+            const latest = save(4);
+            assert.deepEqual(recovery.index.window(), { increments: 3, firstIncrementAt: 1002, incrementBytes: 18 });
+            await assert.rejects(fold(), /copies disagree/);
+            assert.deepEqual(recovery.bodies(), [1, 2, 3, 4]);
+            recovery.index.pin('archive', recovery.verify().slice(0, 1));
+            assert.equal(await SqliteRecovery.foldPair(primary, recovery, 'chain-4', 601001), false);
+            await assert.rejects(fold('stale'), /history changed/);
+            recovery.db.exec('UPDATE receipt SET sealed=0,confirmed_at=NULL WHERE seq=4');
+            await assert.rejects(fold(), /history changed/);
+            recovery.db.exec('UPDATE receipt SET sealed=1,confirmed_at=1004 WHERE seq=4');
+            // Keep the chain and byte count intact, but return the wrong physical
+            // reference or the wrong latest text on the post-write verification.
+            const verify = recovery.verify;
+            for (const corrupt of [
+                ([base]) => { base.edits[0].sourcePos++; },
+                ([, tail]) => { tail.edits[0].json = JSON.stringify([key, 'text X']); }
+            ]) {
+                recovery.verify = () => {
+                    const frames = verify();
+                    if (frames.length === 2) { corrupt(frames); }
+                    return frames;
+                };
+                try {
+                    await assert.rejects(fold(), /verification failed after folding/);
+                } finally { recovery.verify = verify; }
+                assert.deepEqual(recovery.bodies(), [1, 2, 3, 4]);
+                assert.equal(recovery.index.read(), undefined);
+                assert.equal(recovery.verify().length, 4);
+            }
+            primary.db.exec("CREATE TRIGGER stop_fold BEFORE DELETE ON body BEGIN SELECT RAISE(ABORT,'interrupted'); END");
+            await assert.rejects(fold(), /interrupted/);
+            assert.deepEqual(primary.bodies(), [1, 2, 3, 4]);
+            assert.deepEqual(recovery.bodies(), [1, 3, 4]);
+            assert.equal(primary.verify().length, 4);
+            primary.db.exec('DROP TRIGGER stop_fold');
+            const folding = fold();
+            assert.throws(() => recovery.index.release('archive'), /during a fold/);
+            await assert.rejects(fold(), /already in progress/);
+            assert.equal(await folding, true);
+            assert.deepEqual(primary.bodies(), [1, 3, 4]);
+            recovery.db.close();
+            recovery = open(database, false);
+            assert.deepEqual(recovery.bodies(), [1, 3, 4]);
+            assert.deepEqual(recovery.index.window(), { increments: 0 });
+            const [base, tail] = recovery.verify();
+            const pin = recovery.index.read('archive');
+            assert.deepEqual(assembleSession(pin.header, pin.edits), archived);
+            assert.deepEqual(assembleSession(base.header, base.edits), previous);
+            assert.deepEqual(assembleSession(tail.header, [...base.edits, ...tail.edits]), latest);
+            for (const copy of [primary, recovery]) { copy.index.release('archive'); }
+            save(5);
+            await fold('chain-5');
+            assert.deepEqual(recovery.bodies(), [4, 5]);
+            recovery.db.exec("UPDATE recovery_root SET manifest='damaged'");
+            assert.throws(recovery.verify, /manifest/);
+        } finally {
+            primary.db.close();
+            recovery.db.close();
+        }
+    });
+}
+
+test('SESSION-DELTA later edits survive a pending save, deletion, recreation and stale receipts', async () => {
+    const { changes, limits, capture, prepare, check } = changeFixture();
+    const a = file('edit.txt'), b = file('untouched.txt');
+    const insert = (key, text) => {
+        tracker.fileSnapshots.set(key, text);
+        changes.put('fileSnapshots', key, [key, text]);
+    };
+    insert(a, '');
+    insert(b, 'unrelated'.repeat(4096));
+    tracker.baselineExistingFiles.add(b);
+    changes.put('baselineExistingFiles', b, b);
+    const initial = prepare();
+    check(initial);
+    const gate = pause(path.join(tracker.storageUri.fsPath, 'session-state.tmp.json'), 'rename');
+    const save = tracker.flushPendingPersistence();
+    await gate.entered;
+    let removed, recreated;
+    try {
+        tracker.fileSnapshots.delete(a);
+        changes.remove('fileSnapshots', a);
+        removed = capture();
+        insert(a, 'new\n');
+        recreated = capture();
+    } finally {
+        gate.release();
+    }
+    assert.equal(await save, true);
+    const onDisk = JSON.parse(disk(path.join(tracker.storageUri.fsPath, 'session-state.json')));
+    assert.equal(new Map(onDisk.fileSnapshots).get(a), '');
+    assert.equal(onDisk.baselineExistingFiles.includes(a), false);
+    assert.equal(changes.publish(initial), true);
+    const deletion = prepare(removed);
+    assert.deepEqual(deletion.edits.map(e => [e.key, e.json]), [[a, undefined]]);
+    const stale = prepare(recreated);
+    assert.equal(changes.publish(deletion), true);
+    assert.equal(changes.publish(stale), false);
+    const current = prepare(recreated);
+    check(current);
+    assert.deepEqual(current.edits.map(e => JSON.parse(e.json)), [[a, 'new\n']]);
+    assert.equal(changes.publish(current), true);
+    assert.equal(changes.publish(initial), false);
+    assert.throws(() => changes.prepare(removed, limits), /stale/);
+    assert.equal(prepare().edits.length, 0);
+    assert.equal(await tracker.flushPendingPersistence(), true);
+    const saved = JSON.parse(disk(path.join(tracker.storageUri.fsPath, 'session-state.json')));
+    assert.deepEqual(saved.fileSnapshots, tracker.buildPersistedState().fileSnapshots);
+});
+
+test('SESSION-DELTA a later queued write is priced against the actual parent, including failed attempts', () => {
+    const { changes, capture, prepare, publish, check, verify } = changeFixture();
+    const p = file('queued.txt');
+    tracker.fileSnapshots.set(p, 'one');
+    changes.put('fileSnapshots', p, [p, 'one']);
+    const first = prepare();
+    const second = capture();
+    changes.cancel(first.capture);
+    assert.equal(changes.publish(first), false);
+    const retry = prepare(second);
+    check(retry);
+    assert.equal(retry.edits.length, 1);
+    const waiting = capture();
+    publish(retry);
+    assert.equal(prepare(waiting).edits.length, 0, 'an acknowledged body must not be resent');
+    tracker.fileSnapshots.set(p, 'two');
+    const mismatch = prepare();
+    check(mismatch); // Identical byte length cannot detect the missed mutation.
+    assert.throws(() => verify(mismatch), assert.AssertionError);
+    assert.equal(changes.publish(mismatch), false);
+    assert.throws(() => prepare(waiting), /stale/);
+});
+
+test('SESSION-DELTA net-zero snapshots do not hide order, deletion or another file of equal size', () => {
+    const { changes, prepare, publish } = changeFixture();
+    const first = file('restored.txt'), other = file('changed.txt');
+    const put = (key, value, order) => {
+        tracker.fileSnapshots.set(key, value);
+        changes.put('fileSnapshots', key, [key, value], order);
+    };
+    put(first, 'A\r\n', 1);
+    put(other, '', 2);
+    publish(prepare());
+    put(first, 'B\r\n', 1);
+    changes.cancel(prepare().capture);
+    put(first, 'A\r\n', 1);
+    put(other, 'C\r\n', 2);
+    const mixed = prepare();
+    assert.deepEqual(mixed.edits.map(row => row.key), [other]);
+    publish(mixed);
+    put(first, 'A\r\n', 3);
+    put(other, 'D\r\n', 2);
+    const changed = prepare();
+    assert.deepEqual(changed.edits.map(row => [row.key, row.order]), [[first, 3], [other, 2]]);
+    publish(changed);
+    tracker.fileSnapshots.delete(other);
+    changes.remove('fileSnapshots', other);
+    publish(prepare());
+    put(other, 'D\r\n', 2);
+    const recreated = prepare();
+    assert.deepEqual(recreated.edits.map(row => row.key), [other]);
+    publish(recreated);
+});
+
+test('SESSION-DELTA exact escaped byte and snapshot limits retain rejected data for retry', () => {
+    const { changes, capture, limits, check, publish } = changeFixture();
+    const text = '\ufeff中文\r\n"\\\u0000😀\ud800';
+    const a = file('字符.txt'), b = file('empty.txt');
+    for (const [key, value] of [[a, text], [b, '']]) {
+        tracker.fileSnapshots.set(key, value);
+        changes.put('fileSnapshots', key, [key, value]);
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(tracker.buildPersistedState()));
+    const pending = capture();
+    for (const [maxPersistedBytes, maxPersistedSnapshots] of [[bytes - 1, 2], [bytes, 1]]) {
+        const failed = changes.prepare(pending, { maxPersistedBytes, maxPersistedSnapshots });
+        assert.equal(failed.exceedsLimit, true);
+        assert.equal(changes.publish(failed), false);
+    }
+    const exact = changes.prepare(capture(), { maxPersistedBytes: bytes, maxPersistedSnapshots: 2 });
+    assert.equal(exact.exceedsLimit, false);
+    check(exact);
+    assert.deepEqual(exact.edits.map(e => JSON.parse(e.json)), [[a, text], [b, '']]);
+    const other = changeFixture().changes;
+    assert.equal(other.publish(exact), false);
+    assert.throws(() => other.prepare(pending, limits), /another journal/);
+    publish(exact);
+});
+
+test('SESSION-DELTA mutable evidence is frozen on enqueue and rechecked at acknowledgement', () => {
+    const { changes, prepare, check } = changeFixture();
+    const p = file('evidence.bin');
+    const evidence = { reason: 'Binary content is unsupported', size: 2, mtime: 100 };
+    tracker.opaqueBaselineFiles.set(p, evidence);
+    changes.watch('opaqueBaselineFiles', p, () => [p, tracker.opaqueBaselineFiles.get(p)]);
+    const first = prepare();
+    evidence.mtime = 200;
+    const second = changes.capture(tracker.captureSessionHeader());
+    evidence.mtime = 300;
+    assert.equal(changes.publish(first), true);
+    const next = prepare(second);
+    assert.equal(changes.publish(next), true);
+    const last = prepare();
+    check(last);
+    assert.deepEqual([first, next, last].map(write => JSON.parse(write.edits[0].json)[1].mtime), [100, 200, 300]);
+    assert.equal(changes.publish(last), true);
+    assert.equal(prepare().edits.length, 0);
+});
+
+test('SESSION-DELTA partial Undo removes one item without rewriting other before-images', () => {
+    const { changes, prepare, publish } = changeFixture();
+    const a = file('first.txt'), b = file('second.txt');
+    const item = (filePath, text) => ({
+        filePath, baselineRevision: 'rev', saveMode: 'disk',
+        before: { exists: true, content: text }, after: { exists: true, content: 'base' }
+    });
+    for (const key of [a,b]) {
+        tracker.fileSnapshots.set(key, 'base');
+        changes.put('fileSnapshots', key, [key, 'base']);
+    }
+    const record = { id: 'shared', createdAt: '2026-01-01', items: [item(a, 'first'), item(b, 'second')] };
+    tracker.revertHistory = [record, { ...record, items: [item(a, 'later')] }];
+    const sync = () => {
+        changes.setHistory(tracker.revertHistory);
+        const next = prepare();
+        publish(next);
+        return next.edits;
+    };
+    assert.equal(sync().filter(e => e.table === 'revertItems').length, 3);
+    record.items.shift();
+    assert.deepEqual(sync().map(e => [e.table, e.json]), [['revertItems', undefined]]);
+    record.items[0].before.content = 'changed in place';
+    assert.deepEqual(sync().map(e => JSON.parse(e.json).before.content), ['changed in place']);
+    tracker.revertHistory = [];
+    assert.equal(sync().length, 4);
+    assert.deepEqual(sync(), []);
+});
+
+test('SESSION-DELTA a stopped review and coverage evidence follow their path across contraction and reload', async () => {
+    const { changes, prepare, publish } = changeFixture();
+    const p = file('retained.txt'), other = file('retired.txt');
+    seed(p, 'base\n', 'pending at Stop\n');
+    seed(other, 'remove\n');
+    await scan(p);
+    for (const key of [p, other]) {
+        changes.put('fileSnapshots', key, [key, tracker.fileSnapshots.get(key)]);
+        changes.put('baselineExistingFiles', key, key);
+    }
+    const initial = publish(prepare());
+    assert.equal(initial.stoppedReviews, undefined);
+    tracker.isRecording = false;
+    tracker.fileSnapshots.delete(other);
+    tracker.baselineExistingFiles.delete(other);
+    tracker.retainedReviewPaths.add(p);
+    changes.remove('fileSnapshots', other);
+    changes.remove('baselineExistingFiles', other);
+    changes.put('retainedReviewPaths', p, p);
+    const gap = { file: { targetKind:'file', reasonCode:'coverage-recheck-incomplete', reason:'missing evidence' } };
+    tracker.coverageGaps.set(p, gap);
+    changes.put('coverageGaps', p, [p, gap]);
+    const review = tracker.captureStoppedReviews([pending(p)])[0];
+    changes.put('stoppedReviews', p, review);
+    const stopped = prepare();
+    assert.equal(stopped.edits.some(e => e.table === 'fileSnapshots' && e.json !== undefined), false);
+    const saved = publish(stopped);
+    assert.equal(saved.stoppedReviews[0].currentContent, 'pending at Stop\n');
+    assert.equal(saved.fileSnapshots.length, 1);
+    assert.equal(tracker.parsePersistedState(saved)?.stoppedReviews?.length, 1);
+    tracker.coverageGaps.delete(p);
+    tracker.retainedReviewPaths.delete(p);
+    tracker.isRecording = true;
+    changes.remove('coverageGaps', p);
+    changes.remove('retainedReviewPaths', p);
+    changes.remove('stoppedReviews', p);
+    const resumed = publish(prepare());
+    assert.equal(resumed.stoppedReviews, undefined);
+    assert.deepEqual(resumed.coverageGaps, []);
+    assert.equal(saved.stoppedReviews[0].currentContent, 'pending at Stop\n');
+    assert.equal(saved.coverageGaps.length, 1);
+});
+
+test('SESSION-DELTA a clear retires prior rows and the next generation must supply fresh evidence', () => {
+    const { changes, prepare, publish } = changeFixture();
+    const p = file('reset.txt');
+    tracker.fileSnapshots.set(p, 'first');
+    changes.put('fileSnapshots', p, [p, 'first']);
+    publish(prepare());
+    tracker.isRecording = false;
+    tracker.snapshotInitialized = false;
+    tracker.fileSnapshots.clear();
+    const clear = prepare();
+    assert.equal(clear.capture.header, undefined);
+    assert.equal(publish(clear), undefined);
+    tracker.isRecording = true;
+    tracker.snapshotInitialized = true;
+    tracker.fileSnapshots.set(p, 'second');
+    changes.put('fileSnapshots', p, [p, 'second']);
+    assert.deepEqual(publish(prepare()).fileSnapshots, [[p, 'second']]);
+    assert.equal(changes.publish(clear), false);
+});
+
+test('SESSION-DELTA rejected row identity, stale deletion, provenance and incomplete Undo never create a usable session', () => {
+    const { assembleSession } = require('../out/sessionChanges.js');
+    const { changes, prepare } = changeFixture();
+    const p = file('identity.txt');
+    changes.put('fileSnapshots', p, [p, 'x']);
+    const { capture: { header }, edits: [row] } = prepare();
+    assert.throws(() => assembleSession(header, [{...row, key:'wrong'}]), /identity/);
+    assert.throws(() => assembleSession(header, [row, {...row, json:undefined}]), /stale/);
+    assert.throws(() => assembleSession(JSON.stringify({...JSON.parse(header), migratedFromV1:true}), []), /header/);
+    assert.throws(() => changes.capture({...tracker.captureSessionHeader(), migratedFromV1:true}), /headers/);
+    const history = {id:'r',createdAt:'today',items:[]};
+    assert.throws(() => changes.setHistory([history]), /at least one/);
+    const orphan = {...row, table:'revertItems', key:JSON.stringify(['missing','item',p,0]), json:JSON.stringify({filePath:p})};
+    assert.throws(() => assembleSession(header, [orphan]), /Orphan/);
+    const owner = {...row, table:'revertHistory', key:JSON.stringify(['record','r','today',0]), json:JSON.stringify(history)};
+    assert.throws(() => assembleSession(header, [owner]), /Missing Undo/);
+});
+
+test('DT-06 queued saves freeze nested review evidence before waiting for the previous writer', async () => {
+    const target = file('queued.bin');
+    fs.writeFileSync(target, Buffer.from([0, 1]));
+    const storage = file('queued-storage');
+    tracker.storageUri = Uri.file(storage);
+    tracker.effectiveMonitoringScope = tracker.createLegacyEffectiveScopeForRoots(tracker.getWorkspaceRoots());
+    const evidence = { reason: 'Binary content is unsupported', size: 2, mtime: 100 };
+    tracker.opaqueBaselineFiles.set(target, evidence);
+    const gate = pause(path.join(storage, 'session-state.tmp.json'), 'rename');
+    const first = tracker.flushPendingPersistence();
+    await gate.entered;
+    evidence.mtime = 200;
+    const second = tracker.flushPendingPersistence();
+    evidence.mtime = 300;
+    gate.release();
+    assert.deepEqual(await Promise.all([first, second]), [true, true]);
+    for (const name of ['session-state.json', 'session-state.last-good.json']) {
+        const saved = JSON.parse(disk(path.join(storage, name)));
+        assert.equal(new Map(saved.opaqueBaselineFiles).get(target).mtime, 200);
+    }
+    assert.equal(tracker.opaqueBaselineFiles.get(target).mtime, 300);
+    assert.equal(fs.existsSync(path.join(storage, 'session-state.unsaved')), false);
 });
 // VS Code's shutdown invalidates workbench RPC proxies before deactivation.
 for (const mode of ['clean','pending','rename-failure','copy-failure']) test(`SHUTDOWN-PERSIST ${mode} local session remains conservative with disconnected RPC`,async()=>{
@@ -959,6 +4013,50 @@ test('DT-09 Undo Last Revert restores all successful members of a partial batch'
     faults.set(q,{save:false}); const reverted=await tracker.revertAllChanges(); assert.equal(reverted.succeeded,1);
     const undo=await tracker.undoLastRevert(); assert.equal(undo.succeeded,1);
     assert.equal(disk(p),'changed'); assert.equal(disk(q),'changed'); assert.ok(pending(p)); assert.ok(pending(q));
+});
+for (const interrupted of [false, true]) {
+    test(`SESSION-UNDO a failed history flush cannot relabel a successful edit, session changed=${interrupted}`, async () => {
+        const target = file('interrupted-undo.txt');
+        seed(target, 'before', 'edited');
+        await scan(target);
+        assert.ok(succeeded(await tracker.revertFile(target)));
+        const apply = tracker.applyUndoItem.bind(tracker);
+        const flush = tracker.flushPendingPersistence.bind(tracker);
+        let attempts = 0;
+        tracker.applyUndoItem = async (...args) => {
+            const result = await apply(...args);
+            if (interrupted) { tracker.stopRecording(); }
+            return result;
+        };
+        tracker.flushPendingPersistence = async () => { attempts++; throw new Error('history unavailable'); };
+        try {
+            const result = await tracker.undoLastRevert();
+            assert.equal(result.succeeded, 1);
+            assert.equal(result.failed, 0);
+            assert.equal(disk(target), 'edited');
+            assert.match(result.persistenceIssue, /Undo history.*[Rr]eload/);
+            assert.equal(attempts, interrupted ? 0 : 1, 'do not flush a different session');
+            if (!interrupted) { assert.equal(tracker.getPersistenceIssue(), result.persistenceIssue); }
+        } finally { tracker.flushPendingPersistence = flush; }
+    });
+}
+test('SESSION-UNDO JSON write failure does not erase a restored file or claim confirmed history', async () => {
+    const target = file('undo-json.txt'), storage = file('undo-storage');
+    tracker.storageUri = Uri.file(storage);
+    seed(target, 'before', 'edited');
+    await scan(target);
+    assert.ok(succeeded(await tracker.revertFile(target)));
+    assert.ok(await tracker.flushPendingPersistence());
+    faults.set(path.join(storage, 'session-state.tmp.json'), { write: error('NoPermissions') });
+    const result = await tracker.undoLastRevert();
+    assert.equal(result.succeeded, 1);
+    assert.equal(result.failed, 0);
+    assert.equal(disk(target), 'edited');
+    assert.match(result.persistenceIssue, /Undo history.*[Rr]eload/);
+    assert.ok(fs.existsSync(path.join(storage, 'session-state.unsaved')));
+    faults.clear();
+    assert.ok(await tracker.flushPendingPersistence());
+    assert.equal(JSON.parse(disk(path.join(storage, 'session-state.json'))).revertHistory.length, 0);
 });
 test('DT-09 Revert All larger than the history limit remains one fully recoverable action',async()=>{
     const files=Array.from({length:12},()=>file('batch.m'));
@@ -3481,7 +6579,7 @@ for(const entry of ['file','block','batch']) for(const phase of ['rename','copy'
     const p=file();seed(p,'base\n','edit\n');await scan(p);
     const base={repoRoot:root,kind:'repository',headName:'main',headCommit:'aaa',detached:false,inProgress:false};tracker.setBaselineGitContexts([base]);
     const storage=file('storage');tracker.storageUri=Uri.file(storage);await tracker.flushPendingPersistence();
-    const target=path.join(storage,phase==='rename'?'session-state.tmp.json':phase==='copy'?'session-state.json':tracker.persistenceFailureFileName);
+    const target=path.join(storage,phase==='rename'?'session-state.tmp.json':phase==='copy'?'session-state.json':'session-state.unsaved');
     const gate=pause(target,phase);const op=entry==='block'?tracker.keepBlock(p,tracker.getChangeBlocks(p)[0].blockId):entry==='batch'?tracker.keepAllChanges():tracker.keepAllChangesInFile(p);
     await gate.entered;tracker.observeGitContext({...base,headName:'other'});gate.release();const result=await op;
     assert.equal(entry==='batch'?result.succeeded>0:succeeded(result),false);assert.equal(tracker.getOriginalContent(p),'base\n');
@@ -6368,7 +9466,7 @@ for(const phase of ['write','copy']) test(`ISSUE-26 Unknown Reset preserves unce
     assert.equal(doc.isDirty,true);
     assert.equal(disk(p),'current disk text');
     assert.deepEqual({apply:counters.apply,save:counters.save},before);
-    for(const name of ['session-state.json',tracker.persistedStateBackupFileName]) {
+    for(const name of ['session-state.json','session-state.last-good.json']) {
         assert.equal(fs.readFileSync(path.join(storage,name),'utf8'),persisted,
             'rollback restores the original durable uncertainty, including already-published state');
     }
@@ -6414,7 +9512,7 @@ for(const excludesTarget of [true,false]) test(`ISSUE-26 Unknown Reset rechecks 
             assert.equal(tracker.unresolvedBaselineFiles.get(p),'Original unknown before-image');
             assert.equal(tracker.getOriginalContent(p),undefined);
             assert.equal(pending(p)?.reviewKind,'unknown');
-            for(const name of ['session-state.json',tracker.persistedStateBackupFileName]) {
+            for(const name of ['session-state.json','session-state.last-good.json']) {
                 const persisted=JSON.parse(fs.readFileSync(path.join(storage,name),'utf8'));
                 assert.deepEqual(persisted.unresolvedBaselineFiles.find(([target])=>target===p),
                     [p,'Original unknown before-image']);
