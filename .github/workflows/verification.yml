@@ -49,12 +49,12 @@ jobs:
           const hash = require('node:crypto').createHash('sha3-256').update(bytes).digest('hex');
           require('node:assert/strict').equal(hash, 'd1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214');
           NODE
-          unzip -q out/sqlite.zip '*/sqlite3.c' '*/sqlite3.h' -d out
       - name: Build and self-test Windows x64 SQLite
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Expand-Archive -LiteralPath out/sqlite.zip -DestinationPath out
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'MSVC x64 tools not found' }
@@ -69,6 +69,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          unzip -q out/sqlite.zip '*/sqlite3.c' '*/sqlite3.h' -d out
           # Extract the pinned Ubuntu focal link inputs only; never install or ship them.
           export SQLITE_LINUX_SYSROOT="$RUNNER_TEMP/sqlite-sysroot"
           mkdir "$SQLITE_LINUX_SYSROOT"
