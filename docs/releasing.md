@@ -25,7 +25,10 @@ remains a separate opt-in.
 
 ## Exact artifact contract
 
-Every Release build, dry or real, performs the following in order:
+After preflight, the Windows and Linux jobs transfer their tested SQLite modules
+and build stamps as short-lived intermediates within the same run and attempt.
+These are not release assets. Every Release build, dry or real, then performs
+the following in order:
 
 1. Validate version, package identity, lockfile versions and release notes.
 2. Audit production dependencies and run artifact/harness guard tests.
@@ -40,7 +43,7 @@ Every Release build, dry or real, performs the following in order:
    completion; never rebuild or refresh the expected digest to accept a replacement.
 7. Validate the ordered successful phase evidence and checksum, then upload the
    VSIX, checksum, release notes and `final-installed-summary.json` as a workflow
-   artifact. No upload, tag or release step precedes successful installed acceptance.
+   artifact. No release-file upload, tag or publication precedes successful installed acceptance.
 
 The separate publish job has write permission only after the build gate passes.
 It downloads that artifact and verifies its bytes and five-phase evidence against
@@ -100,7 +103,7 @@ The release workflow does not publish to Marketplace.
 
 ## Recovery and safety
 
-- A failed gate blocks artifact upload and all release mutations. Fix the source
+- A failed gate blocks release-file upload and all release mutations. Fix the source
   or metadata through a new PR and obtain fresh Verification.
 - Never move an existing tag or replace a published asset with different bytes.
 - The producing run attempt is part of identity. **Rerun all jobs** if retrying:

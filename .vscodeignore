@@ -12,6 +12,8 @@
 !CHANGELOG.md
 !LICENSE
 !out/*.js
+!out/sqlite-win32-x64.node
+!out/sqlite-linux-x64.node
 !out/utils/*.js
 !webview/diffs-bundle.js
 !webview/currentTextEditor.js

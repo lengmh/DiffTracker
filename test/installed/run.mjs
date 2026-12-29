@@ -8,13 +8,14 @@ import path from 'node:path';
 import { downloadAndUnzipVSCode, resolveCliArgsFromVSCodeExecutablePath, runTests } from '@vscode/test-electron';
 import { ROOT, ID, CANDIDATE_VERSION, RELEASE, hash, verifyVsix } from './artifacts.mjs';
 import { parseFinalArtifactArgs, verifyFinalArtifact, verifyFinalEvidence } from './final-artifact.mjs';
+import { readInstalledReview } from './driver/extension.cjs';
 
-assert.equal(process.platform, 'linux', 'this bounded checkpoint intentionally targets Ubuntu Stable only');
 assert.ok(process.argv[2], 'usage: node test/installed/run.mjs <artifact-directory>');
 const artifactRoot = path.resolve(process.argv[2]);
 const finalMode = process.argv[3] === '--final';
 assert.ok(finalMode || process.argv.length === 3, 'unknown or incomplete installed acceptance mode');
 const expected = finalMode ? parseFinalArtifactArgs(process.argv.slice(4)) : undefined;
+assert.equal(process.platform, 'linux', 'this bounded checkpoint intentionally targets Ubuntu Stable only');
 const artifact = finalMode ? verifyFinalArtifact(expected) : undefined;
 const candidate = finalMode ? expected.file : path.join(artifactRoot, `DO-NOT-PUBLISH-code-diff-tracker-${CANDIDATE_VERSION}-internal.vsix`);
 const candidateSha256 = finalMode ? expected.sha256 : JSON.parse(readFileSync(path.join(artifactRoot, 'DO-NOT-PUBLISH-evidence.json'))).candidateSha256;
@@ -64,7 +65,7 @@ function profile(name, legacy) {
     if (!legacy) { writeFileSync(path.join(workspace, 'opaque.bin'), Buffer.from([0, 12, 24, 36])); }
     const settings = {
         'extensions.autoUpdate': 'off', 'extensions.autoCheckUpdates': false,
-        'update.mode': 'none', 'window.restoreWindows': 'none',
+        'update.mode': 'none', 'window.restoreWindows': 'none', 'diffTracker.useSQLiteStorage': true,
         'workbench.startupEditor': 'none', 'workbench.enableExperiments': false,
         // The fresh recovery profile deliberately records both text and
         // opaque resources. Leave the released upgrade profile unconfigured.
@@ -140,14 +141,19 @@ try {
         const expectedHost = kind === 'released' ? RELEASE.fixtureHostVersion : results[0]?.vscodeVersion;
         if (expectedHost) { assert.equal(evidence.vscodeVersion, expectedHost, `${name} VS Code Host`); }
         // Product shutdown is part of the boundary, not a direct dispose call.
-        const state = JSON.parse(readFileSync(evidence.statePath, 'utf8'));
+        const state = kind === 'released' ? JSON.parse(readFileSync(evidence.statePath, 'utf8'))
+            : readInstalledReview(evidence.statePath);
         assert.equal(state.isRecording, evidence.recording);
         assert.equal(state.version, kind === 'released' ? 3 : 5);
         if (kind === 'candidate') {
             assert.equal(state.effectiveMonitoringScope.kind, fixture.legacy ? 'legacyV3' : 'configured');
             if (!fixture.legacy) { assert.equal(state.effectiveMonitoringScope.mode, 'rules'); }
         }
-        assert.equal(existsSync(path.join(path.dirname(evidence.statePath), 'session-state.unsaved')), false);
+        if (kind === 'released') {
+            assert.equal(existsSync(path.join(path.dirname(evidence.statePath), 'session-state.unsaved')), false);
+        } else {
+            assert.equal(existsSync(path.join(path.dirname(evidence.statePath), 'incomplete')), false);
+        }
         results.push(evidence);
     };
 
@@ -169,8 +175,14 @@ try {
     assert.deepEqual(readFileSync(beforeUpgrade.statePath), originalSession, 'install must preserve the existing session');
     writeFileSync(path.join(upgrade.workspace, 'offline.txt'), 'offline edit between actual Hosts\n');
     await phase(upgrade, 'candidate-upgrade', 'candidate');
-    assert.equal(results.at(-1).statePath, beforeUpgrade.statePath, 'same extension ID must retain actual workspace storage');
-    const upgraded = JSON.parse(readFileSync(beforeUpgrade.statePath, 'utf8'));
+    const activated = results.at(-1).statePath;
+    assert.equal(path.dirname(path.dirname(activated)), path.dirname(beforeUpgrade.statePath),
+        'same extension ID must retain actual workspace storage');
+    const manifest = JSON.parse(readFileSync(activated, 'utf8'));
+    assert.match(manifest.directory, /^store-[0-9a-f-]{36}$/);
+    assert.deepEqual(readFileSync(path.join(path.dirname(activated), manifest.directory, 'legacy', 'session-state.json')),
+        originalSession, 'migration retains the exact released V3 file');
+    const upgraded = readInstalledReview(activated);
     assert.deepEqual(upgraded.fileSnapshots, JSON.parse(originalSession).fileSnapshots,
         'V3→V5 upgrade must preserve every accepted text before-image');
     assert.equal(upgraded.effectiveMonitoringScope.kind, 'legacyV3', 'schema migration is not user-authorized scope migration');

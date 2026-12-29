@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import { isBuiltin } from 'node:module';
 import path from 'node:path';
 
 export function registerStoppedReviewFreeze(h) {
@@ -31,7 +32,7 @@ export function registerStoppedReviewFreeze(h) {
         } finally { clearTimeout(timer); }
     }
 
-    async function fixture(run, { targetOnly = false } = {}) {
+    async function fixture(run, { targetOnly = false, storageMode = 'json' } = {}) {
         await getTracker().dispose();
         const previousFolders = vscode.workspace.workspaceFolders;
         const previousGetFolder = vscode.workspace.getWorkspaceFolder;
@@ -53,9 +54,12 @@ export function registerStoppedReviewFreeze(h) {
         const listCurrentFiles = () => setListedFiles(fs.readdirSync(workspace)
             .map(name => Uri.file(path.join(workspace, name))));
         listCurrentFiles();
-        let tracker = new DiffTracker(Uri.file(storage));
+        let tracker = new DiffTracker(Uri.file(storage), storageMode);
         setTracker(tracker);
         try {
+            if (storageMode !== 'json') {
+                assert.equal(await tracker.restorePersistedState(), 'absent', tracker.getPersistenceIssue());
+            }
             assert.equal(tracker.startRecording(), true);
             await waitUntil(() => tracker.getBaselineState() === 'ready', 2000);
             fs.writeFileSync(paths.target, 'captured before Stop\n');
@@ -74,7 +78,7 @@ export function registerStoppedReviewFreeze(h) {
                     await tracker.dispose();
                     await beforeLoad?.();
                     listCurrentFiles();
-                    tracker = new DiffTracker(Uri.file(storage));
+                    tracker = new DiffTracker(Uri.file(storage), storageMode);
                     setTracker(tracker);
                     assert.equal(await tracker.restorePersistedState(), expected, tracker.getPersistenceIssue());
                     return tracker;
@@ -294,16 +298,23 @@ export function registerStoppedReviewFreeze(h) {
         assert.equal(pending(ctx.tracker, ctx.target)?.originalContent, 'target edited after Stop\n');
     }));
 
-    test('STOP-FREEZE active session reload still reconciles current filesystem', () => fixture(async ctx => {
-        assert.equal(await ctx.tracker.flushPendingPersistence(), true);
-        await ctx.tracker.dispose();
-        fs.writeFileSync(ctx.target, 'offline edit while recording remains active\n');
-        fs.writeFileSync(ctx.cleanEdit, 'offline edit of clean baseline\n');
-        const restored = await ctx.restart();
-        assert.equal(restored.getIsRecording(), true);
-        assert.equal(pending(restored, ctx.target)?.currentContent, 'offline edit while recording remains active\n');
-        assert.equal(pending(restored, ctx.cleanEdit)?.currentContent, 'offline edit of clean baseline\n');
-    }));
+    const storageModes = isBuiltin('node:sqlite') ? ['json', 'existing', 'sqlite'] : ['json', 'existing'];
+    for (const storageMode of storageModes) {
+        const suffix = storageMode === 'json' ? '' : ` (${storageMode})`;
+        test(`STOP-FREEZE active session reload still reconciles current filesystem${suffix}`, () => fixture(async ctx => {
+            const restored = await ctx.restart({ beforeLoad: async () => {
+                // restart owns the last live flush and disposal. No writer may
+                // capture either offline edit before the new instance loads.
+                assert.equal(await ctx.tracker.flushPendingPersistence(), false);
+                fs.writeFileSync(ctx.target, 'offline edit while recording remains active\n');
+                fs.writeFileSync(ctx.cleanEdit, 'offline edit of clean baseline\n');
+            } });
+            assert.equal(restored.sessionStore.incremental, storageMode === 'sqlite');
+            assert.equal(restored.getIsRecording(), true);
+            assert.equal(pending(restored, ctx.target)?.currentContent, 'offline edit while recording remains active\n');
+            assert.equal(pending(restored, ctx.cleanEdit)?.currentContent, 'offline edit of clean baseline\n');
+        }, { storageMode }));
+    }
 
     test('STOP-FREEZE in-flight watcher read cannot publish bytes across the Stop boundary', () => fixture(async ctx => {
         const captured = review(ctx.tracker, true);

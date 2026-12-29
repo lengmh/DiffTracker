@@ -365,13 +365,23 @@ for(const scenario of ['delayed','immediate','unavailable','recovered','incomple
     const activation=source.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='activate');
     const statements=activation.body.statements;
     const restoreEnd=statements.findIndex(node=>node.getText(source).includes('const restoreOutcome ='));
-    const servicesStart=statements.findIndex(node=>node.getText(source).startsWith('diffTracker = new DiffTracker'));
+    const servicesStart=statements.findIndex(node=>node.getText(source).startsWith('const migrate ='));
+    assert.ok(servicesStart>=0&&restoreEnd>servicesStart);
     const monitorStart=statements.findIndex(node=>node.getText(source).startsWith('gitContextMonitor = new GitContextMonitor'));
     const monitorEnd=statements.findIndex((node,i)=>i>monitorStart&&node.getText(source)==='refreshChangesTree();');
     const handler=[];const visit=node=>{if(ts.isVariableDeclaration(node)&&node.name.getText(source)==='handleGitContextEvent')handler.push(`const ${node.getText(source)};`);ts.forEachChild(node,visit);};visit(source);
     const calls=[];let callback,pending=false,releaseStart;const starting=new Promise(resolve=>{releaseStart=resolve;});
     const restored=scenario==='recovered'||scenario==='incomplete'?scenario:'restored';
+    const optIn=scenario==='recovered'||scenario==='immediate';
     const sandbox={ ...englishL10n, context:{subscriptions:[],storageUri:undefined,workspaceState:{get:()=>undefined,update:async()=>{}}},runningExtensionTests:true,
+        vscode:{workspace:{getConfiguration(section){
+            assert.equal(section,'diffTracker');
+            return {get(key,fallback){
+                assert.equal(key,'useSQLiteStorage');
+                assert.equal(fallback,false);
+                return optIn;
+            }};
+        }}},
         MonitoringScopeController:class {
             constructor(){}
             reconcileRequestedScope(){}
@@ -382,6 +392,7 @@ for(const scenario of ['delayed','immediate','unavailable','recovered','incomple
             dispose(){}
         },
         DiffTracker:class {
+            constructor(_storageUri,mode){assert.equal(mode,optIn?'sqlite':'existing');}
             setMonitoringNoticeHandler(handler){assert.equal(typeof handler,'function');}
             setGitContextProvider(provider){assert.equal(provider(),undefined);this.provider=provider;}
             setGitContextPending(value){pending=value;calls.push(value?'pause':'release');}

@@ -91,6 +91,9 @@ test('catalogs preserve interpolation data and do not translate unrecognized dia
     for (const locale of ['zh-cn', 'zh-Hans']) {
         const { l10n: { t, localizeReason } } = loadRuntime(locale);
         const name = '/home/Original {0} <untouched>.tex';
+        const history = 'Could not confirm the updated Undo history. Reload the window and check the review before using Undo again.';
+        assert.equal(t('{0} {1} file(s); {2} not completed.', t('Restored'), 1, 0), '已恢复 1 个文件；0 个未完成。');
+        assert.equal(localizeReason(history), '无法确认撤销记录是否已更新。请重新加载窗口，核对审阅状态后再撤销。');
         assert.equal(t('Review Snapshot: {0}', name), '审阅快照：' + name);
         assert.equal(t('Change Recording'), '更改记录');
         assert.equal(t('Check Observation Coverage'), '检查监听覆盖');
