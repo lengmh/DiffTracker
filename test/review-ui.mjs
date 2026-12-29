@@ -2894,7 +2894,11 @@ function commandHarness(options={}) {
     const helpers=[],callbacks=[];
     const names=new Set(['diffTracker.openDiffDefault','diffTracker.showOriginalAndWebviewSplit','diffTracker.showWebviewDiff','diffTracker.showSideBySideDiff','diffTracker.showSideBySideDiffActive','diffTracker.clearDiffs','diffTracker.selectDefaultOpenMode','diffTracker.selectWebviewDiffStyle','diffTracker.retrySavedSessionRecovery','diffTracker.discardSavedSessionRecovery',archiveRestoreCommand]);
     names.add('diffTracker.cleanupLegacyReviewData');
+    names.add('diffTracker.undoLastRevert');
     function visit(node){
+        if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'reportBatch') {
+            helpers.push(`const ${node.getText(source)};`);
+        }
         if (ts.isVariableDeclaration(node) && node.name.getText(source)==='cleanupInProgress') {
             helpers.push(`let ${node.getText(source)};`);
         }
@@ -2950,6 +2954,7 @@ function commandHarness(options={}) {
         discardRecoveryState:async()=>{state.discards=(state.discards??0)+1;await state.discardGate;if(state.discardResult!==false)state.recoveryBlocked=false;return state.discardResult??true;},
         offerLegacyCleanup:async()=>state.offerCleanup,
         previewLegacyCleanup:async()=>state.cleanupPreview,
+        undoLastRevert:async()=>state.undoResult,
         cleanupLegacyCopies:async(token,epoch)=>{
             state.cleanupCalls??=[];state.cleanupCalls.push({token,epoch});
             if (state.stalePreview) { throw new Error('changed preview'); }
@@ -2976,6 +2981,27 @@ function commandHarness(options={}) {
     vm.runInContext(ts.transpileModule(`${helpers.join('\n')}globalThis.callbacks={${callbacks.join(',')}};`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,sandbox);
     return {state,Uri,offerCleanup:()=>vm.runInContext('offerLegacyReviewCleanup()',sandbox),startFlow:()=>vm.runInContext('startRecordingFlow()',sandbox),stopFlow:()=>vm.runInContext('stopRecordingFlow()',sandbox),startRecording:()=>vm.runInContext('startRecordingAfterPrechecks()',sandbox),registeredCommands:callbacks.map(callback=>JSON.parse(callback.slice(0,callback.indexOf(':')))),run:(name,...args)=>sandbox.callbacks[name](...args)};
 }
+
+await test('Undo command keeps actual file counts and warns once about unconfirmed history', async () => {
+    const command = 'diffTracker.undoLastRevert';
+    const row = { status: 'success', filePath };
+    const issue = 'Undo history was not confirmed. Reload the window.';
+    const h = commandHarness({ undoResult: { results: [row], succeeded: 1, failed: 0 } });
+    assert.equal(await h.run(command), h.state.undoResult);
+    assert.deepEqual(h.state.info, ['Restored 1 file(s); 0 not completed.']);
+    assert.deepEqual(h.state.warnings, []);
+    h.state.undoResult = { ...h.state.undoResult, persistenceIssue: issue };
+    assert.equal(await h.run(command), h.state.undoResult);
+    assert.deepEqual(h.state.warnings, [`Restored 1 file(s); 0 not completed. ${issue}`]);
+    h.state.undoResult = { ...h.state.undoResult, failed: 1,
+        results: [row, { status: 'conflict', filePath: 'other.txt', reason: 'File changed' }] };
+    await h.run(command);
+    assert.equal(h.state.info.length, 1);
+    assert.equal(h.state.warnings.length, 2);
+    assert.match(h.state.warnings[1], /Restored 1 file\(s\); 1 not completed\./);
+    assert.ok(h.state.warnings[1].includes(issue));
+    assert.ok(h.state.warnings[1].includes('other.txt: File changed'));
+});
 
 await test('legacy cleanup uses the same opted-in preview from the notification and command palette',async()=>{
     const command='diffTracker.cleanupLegacyReviewData';

@@ -46,6 +46,7 @@
   "Storage marker repair could not be confirmed. Preserve extension storage and retry recovery.": "无法确认存储标记修复结果。请保留扩展存储并重试恢复。",
   "Storage marker repaired. This workspace has no saved review.": "已修复存储标记。此工作区没有已保存的审阅。",
   "Review storage could not confirm the operation. Reload to reconcile both copies.": "审阅存储未能确认本次操作。请重新加载窗口，核对主库和恢复库。",
+  "Could not confirm the updated Undo history. Reload the window and check the review before using Undo again.": "无法确认撤销记录是否已更新。请重新加载窗口，核对审阅状态后再撤销。",
   "The saved review session does not satisfy recovery limits.": "已保存的审阅会话不符合恢复限制。",
   "Archive contents could not be verified": "无法核实归档内容",
   "The previous session could not be saved completely; preserve it before rebuilding.": "无法完整保存上次会话；请在重建前保留该会话。",

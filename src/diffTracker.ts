@@ -436,6 +436,8 @@ export interface BatchActionResult {
     results: ActionResult[];
     succeeded: number;
     failed: number;
+    /** File results stand even if the corresponding history update is unconfirmed. */
+    persistenceIssue?: string;
 }
 
 export interface MixedBatchActionResult extends BatchActionResult {
@@ -14399,9 +14401,17 @@ export class DiffTracker {
                 record.items = remaining;
             }
         }
-        await this.flushPendingPersistence();
+        // The edit has already happened. A failed write and a lost reply can
+        // leave different histories on disk; neither permits replaying the edit.
+        const warning = 'Could not confirm the updated Undo history. Reload the window and check the review before using Undo again.';
+        const confirmed = recordIndex >= 0 && await this.flushPendingPersistence().catch(error => {
+            if (this.isCurrentEpoch(epoch)) { this.reportPersistenceIssue(warning, error); }
+            return false;
+        });
         const succeeded = results.filter(result => result.status === 'success').length;
-        return { results, succeeded, failed: results.length - succeeded };
+        const batch: BatchActionResult = { results, succeeded, failed: results.length - succeeded };
+        if (succeeded > 0 && !confirmed) { batch.persistenceIssue = warning; }
+        return batch;
     }
 
     private readFileMode(filePath: string): number | undefined {

@@ -1594,6 +1594,74 @@ if (Module.isBuiltin('node:sqlite')) {
         assert.equal((await tracker.sessionStore.readArchive()).kind, 'valid');
     });
 
+    for (const outcome of ['confirmed', 'write failed', 'lost reply', 'partial batch']) {
+        test(`SESSION-UNDO reports file changes separately from history: ${outcome}`, async () => {
+            const { storage, target } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            const partial = outcome === 'partial batch';
+            const other = file('conflict.txt');
+            if (partial) {
+                seed(other, 'before', 'after');
+                await scan(other);
+                assert.equal((await tracker.revertAllChanges()).succeeded, 2);
+                fs.writeFileSync(other, 'newer edit');
+            } else { assert.ok(succeeded(await tracker.revertFile(target))); }
+            assert.equal(disk(target), 'original\n');
+            assert.ok(await tracker.flushPendingPersistence());
+
+            const worker = tracker.sessionStore.worker;
+            const request = worker.request.bind(worker);
+            const marker = path.join(storage.fsPath, 'review-sessions-v1', 'activated');
+            let attempts = 0;
+            worker.request = async (message, authorize) => {
+                if (message.type !== 'save' || !message.delta.edits.some(row => row.table === 'revertItems')) {
+                    return request(message, authorize);
+                }
+                attempts++;
+                if (outcome === 'write failed' || partial) {
+                    fs.renameSync(marker, marker + '.offline');
+                    try { return await request(message, authorize); }
+                    finally { fs.renameSync(marker + '.offline', marker); }
+                }
+                if (outcome === 'lost reply') {
+                    // Drop the committed reply before the request sees it.
+                    // The real worker exit must reject the outstanding save.
+                    const lose = reply => {
+                        if (!reply.value?.saved) { return; }
+                        worker.worker.off('message', lose);
+                        reply.id = -1;
+                        worker.worker.postMessage({ request: { type: 'close' }, id: -1 });
+                    };
+                    worker.worker.prependListener('message', lose);
+                }
+                return request(message, authorize);
+            };
+            const result = await tracker.undoLastRevert();
+            assert.equal(attempts, 1);
+            assert.equal(result.succeeded, 1);
+            assert.equal(result.failed, Number(partial));
+            assert.equal(result.results.find(row => row.filePath === target).status, 'success');
+            assert.equal(disk(target), 'pending\n');
+            if (partial) {
+                assert.equal(disk(other), 'newer edit');
+                assert.equal(result.results.find(row => row.filePath === other).status, 'conflict');
+            }
+            if (outcome === 'confirmed') { assert.equal(result.persistenceIssue, undefined); }
+            else {
+                assert.match(result.persistenceIssue, /Undo history.*[Rr]eload/);
+                assert.equal(tracker.sessionStore.blocked, true);
+                if (outcome === 'lost reply') { assert.match(worker.failure.message, /worker exited/); }
+            }
+            await tracker.dispose();
+            tracker = new DiffTracker(storage, 'existing');
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.equal(tracker.revertHistory.length, Number(outcome === 'write failed' || partial));
+            assert.equal(pending(target)?.currentContent, 'pending\n');
+            assert.equal(disk(target), 'pending\n');
+            if (partial) { assert.equal(disk(other), 'newer edit'); }
+        });
+    }
+
     test('SESSION-ORDER a flush issued during archive takes its parent from the archive receipt', async () => {
         const { storage, target } = await legacyFixture();
         assert.equal(await tracker.restorePersistedState(), 'restored');
@@ -3844,6 +3912,50 @@ test('DT-09 Undo Last Revert restores all successful members of a partial batch'
     faults.set(q,{save:false}); const reverted=await tracker.revertAllChanges(); assert.equal(reverted.succeeded,1);
     const undo=await tracker.undoLastRevert(); assert.equal(undo.succeeded,1);
     assert.equal(disk(p),'changed'); assert.equal(disk(q),'changed'); assert.ok(pending(p)); assert.ok(pending(q));
+});
+for (const interrupted of [false, true]) {
+    test(`SESSION-UNDO a failed history flush cannot relabel a successful edit, session changed=${interrupted}`, async () => {
+        const target = file('interrupted-undo.txt');
+        seed(target, 'before', 'edited');
+        await scan(target);
+        assert.ok(succeeded(await tracker.revertFile(target)));
+        const apply = tracker.applyUndoItem.bind(tracker);
+        const flush = tracker.flushPendingPersistence.bind(tracker);
+        let attempts = 0;
+        tracker.applyUndoItem = async (...args) => {
+            const result = await apply(...args);
+            if (interrupted) { tracker.stopRecording(); }
+            return result;
+        };
+        tracker.flushPendingPersistence = async () => { attempts++; throw new Error('history unavailable'); };
+        try {
+            const result = await tracker.undoLastRevert();
+            assert.equal(result.succeeded, 1);
+            assert.equal(result.failed, 0);
+            assert.equal(disk(target), 'edited');
+            assert.match(result.persistenceIssue, /Undo history.*[Rr]eload/);
+            assert.equal(attempts, interrupted ? 0 : 1, 'do not flush a different session');
+            if (!interrupted) { assert.equal(tracker.getPersistenceIssue(), result.persistenceIssue); }
+        } finally { tracker.flushPendingPersistence = flush; }
+    });
+}
+test('SESSION-UNDO JSON write failure does not erase a restored file or claim confirmed history', async () => {
+    const target = file('undo-json.txt'), storage = file('undo-storage');
+    tracker.storageUri = Uri.file(storage);
+    seed(target, 'before', 'edited');
+    await scan(target);
+    assert.ok(succeeded(await tracker.revertFile(target)));
+    assert.ok(await tracker.flushPendingPersistence());
+    faults.set(path.join(storage, 'session-state.tmp.json'), { write: error('NoPermissions') });
+    const result = await tracker.undoLastRevert();
+    assert.equal(result.succeeded, 1);
+    assert.equal(result.failed, 0);
+    assert.equal(disk(target), 'edited');
+    assert.match(result.persistenceIssue, /Undo history.*[Rr]eload/);
+    assert.ok(fs.existsSync(path.join(storage, 'session-state.unsaved')));
+    faults.clear();
+    assert.ok(await tracker.flushPendingPersistence());
+    assert.equal(JSON.parse(disk(path.join(storage, 'session-state.json'))).revertHistory.length, 0);
 });
 test('DT-09 Revert All larger than the history limit remains one fully recoverable action',async()=>{
     const files=Array.from({length:12},()=>file('batch.m'));

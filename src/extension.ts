@@ -378,10 +378,11 @@ export async function activate(context: vscode.ExtensionContext) {
         refreshReview();
         const summary = tr`${t(verb)} ${result.succeeded} file(s); ${result.failed} not completed.`;
         const failures = result.results.filter(item => item.status !== 'success');
-        if (failures.length > 0) {
-            const message = `${summary} ${failures.map(item =>
+        if (failures.length > 0 || result.persistenceIssue) {
+            const details = failures.map(item =>
                 `${displayFileName(item.filePath)}: ${localizeReason(item.reason ?? item.status)}`
-            ).join('; ')}`;
+            ).join('; ');
+            const message = [summary, localizeReason(result.persistenceIssue), details].filter(Boolean).join(' ');
             const recovery = failures.some(item => item.monitoringRecovery === 'manage') ? 'manage'
                 : failures.some(item => item.monitoringRecovery === 'check') ? 'check' : undefined;
             if (recovery) { diffTracker.notifyMonitoringIssue(message, recovery); }
