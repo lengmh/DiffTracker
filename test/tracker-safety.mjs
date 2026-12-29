@@ -1674,14 +1674,131 @@ if (Module.isBuiltin('node:sqlite')) {
         assert.equal(result.status, expected, result.error?.message ?? result.stderr);
     }
 
+    function legacyImport(primary, archive) {
+        const entry = name => {
+            const raw = fs.readFileSync(name);
+            return { state: tracker.parsePersistedState(JSON.parse(raw)), digest: createHash('sha256').update(raw).digest('hex') };
+        };
+        return { session: { ...entry(primary), recovered: false }, archive: entry(archive) };
+    }
+
+    function interruptSetup(storage, input, role, point) {
+        inStorageProcess(storage, `
+            assert.equal(store.open(), 'import');
+            const { SqliteDatabase } = require('./out/sqliteDatabase.js');
+            const exec = SqliteDatabase.prototype.exec;
+            const point = ${JSON.stringify(point)};
+            SqliteDatabase.prototype.exec = function (sql) {
+                if (path.basename(this.file) !== '${role}.sqlite') { return exec.call(this, sql); }
+                if (point === 'empty' || (point === 'before-schema' && sql.includes('CREATE TABLE store(')) ||
+                    (point === 'before-commit' && sql === 'COMMIT')) { process.exit(86); }
+                const result = exec.call(this, sql);
+                if (point === 'after-commit' && sql === 'COMMIT') { process.exit(86); }
+                return result;
+            };
+            store.migrate(${JSON.stringify(input)});
+        `, 86);
+    }
+
+    for (const role of ['main', 'recovery']) {
+        for (const point of ['empty', 'before-schema', 'before-commit', 'after-commit']) {
+            test(`SESSION-SETUP resumes an interrupted ${role} creation at ${point}`, async () => {
+                const { storage, target, primary, backup, archive } = await legacyFixture();
+                const sources = [primary, backup, archive].map(file => [file, disk(file)]);
+                interruptSetup(storage, legacyImport(primary, archive), role, point);
+                const home = path.join(storage.fsPath, 'review-sessions-v1');
+                const reservation = disk(path.join(home, 'preparing.json'));
+                const original = path.join(home, JSON.parse(reservation).directory);
+                const file = path.join(original, role + '.sqlite');
+                const before = fs.readFileSync(file);
+                const journals = fs.readdirSync(original).filter(name => /-(wal|journal)$/.test(name))
+                    .map(name => [name, fs.readFileSync(path.join(original, name))]);
+                assert.equal(before.length === 0, point === 'empty');
+                for (const [name, bytes] of sources) { assert.equal(disk(name), bytes); }
+                assert.ok(!fs.existsSync(path.join(home, 'handoff.json')) && !fs.existsSync(path.join(home, 'current.json')));
+
+                assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+                const active = sessionDirectory(storage);
+                if (point === 'after-commit') {
+                    assert.equal(active, original, 'committed schema, including one still in WAL, must be reused');
+                } else {
+                    assert.notEqual(active, original);
+                    assert.deepEqual(fs.readFileSync(file), before, 'do not overwrite an unidentified database');
+                    for (const [name, bytes] of journals) {
+                        assert.deepEqual(fs.readFileSync(path.join(original, name)), bytes, name);
+                    }
+                    const retained = fs.readdirSync(home).filter(name => name.startsWith('retained-'));
+                    assert.equal(retained.length, 1);
+                    assert.equal(disk(path.join(home, retained[0])), reservation);
+                }
+                for (const [name, bytes] of sources) { assert.equal(disk(path.join(active, 'legacy', path.basename(name))), bytes); }
+                assert.equal(await tracker.previewLegacyCleanup(), undefined);
+                await tracker.dispose();
+                tracker = new DiffTracker(storage, 'existing');
+                assert.equal(await tracker.restorePersistedState(), 'restored');
+                assert.equal(sessionDirectory(storage), active);
+                assert.equal(tracker.getOriginalContent(target), 'original\n');
+                assert.equal(pending(target)?.currentContent, 'pending\n');
+                const saved = await tracker.sessionStore.readArchive();
+                assert.equal(saved.kind, 'valid');
+                assert.equal(new Map(saved.state.fileSnapshots).get(target), 'archived\n');
+            });
+        }
+    }
+
+    test('SESSION-SETUP the empty recovery and its verified main stay reserved through retirement', async () => {
+        const { storage, target, primary, archive } = await legacyFixture();
+        const input = legacyImport(primary, archive);
+        interruptSetup(storage, input, 'recovery', 'before-commit');
+        inStorageProcess(storage, `
+            assert.equal(store.open(), 'import');
+            const rename = fs.renameSync;
+            let checked = 0;
+            fs.renameSync = (from, to) => {
+                if (path.basename(from) === 'preparing.json' && path.basename(to).startsWith('retained-')) {
+                    const dir = JSON.parse(fs.readFileSync(from, 'utf8')).directory;
+                    for (const role of ['main', 'recovery']) {
+                        const file = path.join(path.dirname(from), dir, role + '.sqlite');
+                        const probe = require('node:child_process').spawnSync(process.execPath, ['-e', \`
+                            const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]);
+                            try { require('node:assert/strict').throws(() => db.exec('PRAGMA user_version=99'), /locked/); }
+                            finally { db.close(); }
+                        \`, file], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+                        assert.equal(probe.status, 0, probe.stderr);
+                        checked++;
+                    }
+                }
+                return rename(from, to);
+            };
+            store.migrate(${JSON.stringify(input)});
+            assert.equal(checked, 2);
+        `);
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.equal(tracker.getOriginalContent(target), 'original\n');
+    });
+
+    test('SESSION-SETUP a foreign schema version is not evidence of a fresh reservation', async () => {
+        const { storage, primary, archive, bytes } = await legacyFixture();
+        interruptSetup(storage, legacyImport(primary, archive), 'main', 'before-schema');
+        const home = path.join(storage.fsPath, 'review-sessions-v1');
+        const reservation = disk(path.join(home, 'preparing.json'));
+        const file = path.join(home, JSON.parse(reservation).directory, 'main.sqlite');
+        const { SqliteDatabase } = require('../out/sqliteDatabase.js');
+        const other = new SqliteDatabase(file, false);
+        try { other.exec('PRAGMA user_version=99'); }
+        finally { other.close(); }
+        const before = fs.readFileSync(file);
+        assert.equal(await tracker.restorePersistedState(), 'blocked');
+        assert.equal(disk(path.join(home, 'preparing.json')), reservation);
+        assert.deepEqual(fs.readFileSync(file), before);
+        assert.equal(disk(primary), bytes);
+        assert.equal(fs.existsSync(path.join(home, 'current.json')), false);
+    });
+
     for (const point of ['archive5', 'clear', 'before-journal', 'journal', 'first-file', 'switch']) {
         test(`SESSION-SQLITE interrupted migration resumes exactly once at ${point}`, async () => {
             const { storage, target, primary, backup, archive, bytes } = await legacyFixture();
-            const entry = name => {
-                const raw = fs.readFileSync(name);
-                return { state: tracker.parsePersistedState(JSON.parse(raw)), digest: createHash('sha256').update(raw).digest('hex') };
-            };
-            const input = { session: { ...entry(primary), recovered: false }, archive: entry(archive) };
+            const input = legacyImport(primary, archive);
             const stop = { 'before-journal': 'handoff.json', journal: 'handoff.json',
                 'first-file': 'session-state.json', switch: 'current.json' }[point];
             const interrupt = () => inStorageProcess(storage, `
@@ -1742,13 +1859,7 @@ if (Module.isBuiltin('node:sqlite')) {
         });
     }
 
-    test('SESSION-SQLITE an interrupted import cannot reuse changed legacy data or a substituted directory', async () => {
-        const { storage, target, primary, backup, archive, bytes } = await legacyFixture();
-        const entry = name => {
-            const raw = fs.readFileSync(name);
-            return { state: tracker.parsePersistedState(JSON.parse(raw)), digest: createHash('sha256').update(raw).digest('hex') };
-        };
-        const input = { session: { ...entry(primary), recovered: false }, archive: entry(archive) };
+    function interruptBeforeHandoff(storage, input) {
         inStorageProcess(storage, `
             assert.equal(store.open(), 'import');
             const rename = fs.renameSync;
@@ -1758,6 +1869,25 @@ if (Module.isBuiltin('node:sqlite')) {
             };
             store.migrate(${JSON.stringify(input)});
         `, 86);
+    }
+
+    for (const damage of ['empty', 'malformed']) {
+        test(`SESSION-SETUP a verified import can still repair the recovery file when ${damage}`, async () => {
+            const { storage, target, primary, archive } = await legacyFixture();
+            interruptBeforeHandoff(storage, legacyImport(primary, archive));
+            const home = path.join(storage.fsPath, 'review-sessions-v1');
+            const folder = path.join(home, JSON.parse(disk(path.join(home, 'preparing.json'))).directory);
+            fs.writeFileSync(path.join(folder, 'recovery.sqlite'), damage === 'empty' ? '' : 'not a database');
+            assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+            assert.equal(sessionDirectory(storage), folder);
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+            assert.equal((await tracker.sessionStore.readArchive()).kind, 'valid');
+        });
+    }
+
+    test('SESSION-SQLITE an interrupted import cannot reuse changed legacy data or a substituted directory', async () => {
+        const { storage, target, primary, backup, archive, bytes } = await legacyFixture();
+        interruptBeforeHandoff(storage, legacyImport(primary, archive));
         const home = path.join(storage.fsPath, 'review-sessions-v1');
         const reserved = JSON.parse(disk(path.join(home, 'preparing.json')));
         const folder = path.join(home, reserved.directory);

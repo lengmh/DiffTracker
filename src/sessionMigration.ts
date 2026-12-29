@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { fencePrefix, hasSwitchTrace, names, rollbackFiles, storeDirectory, storeName } from './sessionFiles';
 import { importSession, type SessionLimits } from './sessionProjection';
 import { parseSessionState, type PersistedTrackerState } from './sessionState';
-import { regularFile, SqliteDatabase } from './sqliteDatabase';
+import { checkDatabaseFiles, regularFile, SqliteDatabase } from './sqliteDatabase';
 import { materialize, SessionCopy, SqliteSession, type SavedSession } from './sqliteSession';
 
 const legacyNames: readonly string[] = [
@@ -103,6 +103,77 @@ function writeNew(file: string, data: string): void {
     try { fs.writeFileSync(fd, data, 'utf8'); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
     syncDirectory(path.dirname(file));
+}
+
+function emptySetup(db: SqliteDatabase, stat: fs.BigIntStats): boolean {
+    // A committed schema can still be entirely in the WAL.
+    const pages = db.first('PRAGMA page_count');
+    const empty = stat.size === 0n ? pages === 0 && checkDatabaseFiles(db.file, true) :
+        pages === 1 && db.first('PRAGMA journal_mode') === 'wal' && db.first('PRAGMA page_size') === Number(stat.size);
+    return empty && db.first('PRAGMA application_id') === 0 && db.first('PRAGMA user_version') === 0 &&
+        db.first('PRAGMA schema_version') === 0 && db.first('SELECT count(*) FROM sqlite_schema') === 0;
+}
+
+function probeEmptySetup(file: string, stat: fs.BigIntStats): SqliteDatabase | undefined {
+    let db: SqliteDatabase | undefined;
+    try {
+        db = new SqliteDatabase(file, false, 'readOnly');
+        db.exec('BEGIN');
+        if (emptySetup(db, stat)) { return db; }
+    } catch {
+        // Inconclusive is not empty. Leave normal verification, including
+        // repair of a damaged copy from its verified peer, in charge.
+    }
+    db?.close();
+    return undefined;
+}
+
+// A rollback-mode reader excludes commits, but a WAL reader does not. Take
+// the writer slot without changing any rows and refresh the read snapshot.
+// Close the writer first so it cannot checkpoint away the abandoned WAL.
+function withSetupLock(reader: SqliteDatabase, check: () => void): void {
+    if (reader.first('PRAGMA journal_mode') !== 'wal') { return check(); }
+    const guard = new SqliteDatabase(reader.file, false, 'resident');
+    try {
+        // Older engines default resident writers to EXCLUSIVE, which would
+        // conflict with our own reader. This short reservation never commits
+        // or checkpoints. Locking mode is independent of synchronous=FULL.
+        requireSafe(guard.first('PRAGMA locking_mode=NORMAL') === 'normal');
+        guard.exec('BEGIN IMMEDIATE; PRAGMA query_only=ON');
+        reader.exec('ROLLBACK; BEGIN');
+        check();
+    } finally { guard.close(); }
+}
+
+/** Retire only a registered, unpublished import, never a valid prefix. */
+function retireInterruptedSetup(folder: string, identity: string, retain: () => void): boolean {
+    const main = path.join(folder, 'main.sqlite');
+    const recovery = path.join(folder, 'recovery.sqlite');
+    const second = checkDatabaseFiles(recovery);
+    const file = second ? recovery : main;
+    const stat = regularFile(file);
+    if (!stat) { return false; }
+    const reader = probeEmptySetup(file, stat);
+    if (!reader) { return false; }
+    try {
+        const retire = () => withSetupLock(reader, () => {
+            const current = regularFile(file);
+            requireSafe(current && id(current) === id(stat) && emptySetup(reader, current));
+            if (!second) { requireSafe(!checkDatabaseFiles(recovery, true)); }
+            retain();
+        });
+        if (!second) { retire(); return true; }
+        // Creation is ordered: main, recovery, then the first import receipt.
+        const primary = new SessionCopy(main, identity, 'main', false, { readOnly: true });
+        try {
+            if (primary.seq || primary.archive || primary.pending) { return false; }
+            withSetupLock(primary, () => {
+                requireSafe(!primary.verify().length && !primary.archive && !primary.pending);
+                retire();
+            });
+            return true;
+        } finally { primary.close(); }
+    } finally { reader.close(); }
 }
 
 function parse(raw: unknown, limits: SessionLimits): PersistedTrackerState | undefined {
@@ -303,16 +374,22 @@ export class SessionMigration {
         if (regularFile(this.preparing)) {
             const raw = readSmall(this.preparing);
             const manifest = this.parseManifest(raw);
-            const legacy = path.join(this.home, manifest.directory, 'legacy');
+            const folder = path.join(this.home, manifest.directory);
+            const legacy = path.join(folder, 'legacy');
             requireSafe(manifest.storeId && directoryId(legacy) === manifest.legacyId && !fs.readdirSync(legacy).length);
-            if (isDeepStrictEqual(manifest.files, source.files) && manifest.sessionDigest === source.sessionDigest &&
-                manifest.archiveDigest === source.archiveDigest && manifest.recovered === source.recovered) {
-                return { raw, manifest };
-            }
-            // The legacy client changed the source between runs. Preserve the
-            // old reservation and its data, never guess ownership by globbing.
-            fs.renameSync(this.preparing, path.join(this.home, `retained-${randomUUID()}.json`));
-            syncDirectory(this.home);
+            // Changed source or interrupted initialization: keep the original
+            // directory intact, including any journals, and start a new pair.
+            const retain = () => {
+                requireSafe(readSmall(this.preparing) === raw && directoryId(folder) === manifest.storeId &&
+                    !regularFile(this.current) && !regularFile(this.pending) && !regularFile(this.activated) &&
+                    !regularFile(this.activation) && !hasSwitchTrace(this.home) && isDeepStrictEqual(this.initial, this.inventory()));
+                fs.renameSync(this.preparing, path.join(this.home, `retained-${randomUUID()}.json`));
+                syncDirectory(this.home);
+            };
+            const same = isDeepStrictEqual(manifest.files, source.files) && manifest.sessionDigest === source.sessionDigest &&
+                manifest.archiveDigest === source.archiveDigest && manifest.recovered === source.recovered;
+            if (!same) { retain(); }
+            else if (!retireInterruptedSetup(folder, digest(raw), retain)) { return { raw, manifest }; }
         }
         const directory = `store-${randomUUID()}`;
         const folder = path.join(this.home, directory);
