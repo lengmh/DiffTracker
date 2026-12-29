@@ -60,24 +60,27 @@ function proof(parent: string, op: string, delta: SessionDelta): string {
     }
     return digest.digest('hex');
 }
-function body(text: string) {
+function body(text: string, share = true) {
     requireValid(typeof text === 'string');
     const utf8 = Buffer.from(text);
     const codec = utf8.toString() === text ? 'utf8' : 'utf16le';
     const data = codec === 'utf8' ? utf8 : Buffer.from(text, codec);
     const checksum = createHash('sha256').update(`${codec}:${data.length}:`).update(data).digest('hex');
-    return { data, codec, checksum };
+    return { data, codec, checksum, share };
 }
+type EncodedBody = ReturnType<typeof body>;
+type BodyBatch = Map<string, { value: EncodedBody; id: number }[]>;
+
 function split(row: SessionEdit) {
     requireValid(tables.has(row.table));
-    const bodies: ReturnType<typeof body>[] = [];
+    const bodies: EncodedBody[] = [];
     if (row.json === undefined) { return { row, detail: null, bodies }; }
     const value = JSON.parse(row.json);
     if (row.table === 'fileSnapshots') {
         bodies.push(body(value[1]));
         value[1] = null;
     } else if (row.table === 'stoppedReviews') {
-        bodies.push(body(value.currentContent));
+        bodies.push(body(value.currentContent, value.reviewKind === 'text'));
         value.currentContent = null;
     } else if (row.table === 'revertItems') {
         bodies.push(body(value.before.content), body(value.after.content));
@@ -356,17 +359,38 @@ export class SessionCopy extends SqliteDatabase {
         return this.append(delta, op, digest, parts);
     }
 
+    private storeBody(value: EncodedBody, written: BodyBatch, reuseStored: boolean): number {
+        const { codec, data, checksum, share } = value;
+        const bucket = written.get(checksum);
+        if (share) {
+            const match = bucket?.find(item => item.value.codec === codec && item.value.data.equals(data));
+            if (match) { return match.id; }
+        }
+        const existing = share && reuseStored ? this.index.findBody(checksum, codec, data) : undefined;
+        const id = existing ?? this.first(
+            'INSERT INTO body(codec,len,checksum,data) VALUES(?,?,?,?) RETURNING id', codec, data.length, checksum, data);
+        requireValid(typeof id === 'number' && Number.isSafeInteger(id));
+        if (share) {
+            if (bucket) { bucket.push({ value, id }); }
+            else { written.set(checksum, [{ value, id }]); }
+        }
+        return id;
+    }
+
     private append(delta: SessionDelta, op: string, digest: string, parts: ReturnType<typeof split>[]): VerifiedReceipt {
         const seq = this.seq + 1;
         const sealed = this.role === 'main' || op.startsWith('approved:');
         this.all('INSERT INTO receipt VALUES(?,?,?,?,?,?,?,?,?)',
             seq, op, this.head, digest, delta.header ?? null, delta.bytes, delta.snapshotCount, sealed ? 1 : 0,
             sealed ? Date.now() : null);
+        // Older writers discard an unsealed recovery candidate by deleting all
+        // its IDs. Reuse only within that candidate until it is confirmed.
+        // Normal two-worker saves are sealed inside private transactions.
+        const reuseStored = sealed && this.seq > 0;
+        if (sealed && parts.some(part => part.bodies.length)) { this.index.ensureBodyIndexes(); }
+        const written: BodyBatch = new Map();
         for (const [pos, { row, detail, bodies }] of parts.entries()) {
-            const ids = bodies.map(({ codec, data, checksum }) => {
-                this.all('INSERT INTO body(codec,len,checksum,data) VALUES(?,?,?,?)', codec, data.length, checksum, data);
-                return this.first('SELECT last_insert_rowid()') as number;
-            });
+            const ids = bodies.map(value => this.storeBody(value, written, reuseStored));
             this.all('INSERT INTO edit VALUES(?,?,?,?,?,?,?,?,?)',
                 seq, pos, row.table, JSON.stringify(row.key), seq, row.order, detail, ids[0] ?? null, ids[1] ?? null);
         }
@@ -405,6 +429,10 @@ export class SessionCopy extends SqliteDatabase {
             this.all('UPDATE receipt SET sealed=1,confirmed_at=? WHERE op=? AND parent=? AND sealed=0',
                 Date.now(), entry.op, this.head);
             requireValid(this.first('SELECT changes()') === 1);
+            if (entry.edits.length && this.index.shareConfirmedBodies(entry.seq)) {
+                const row = this.one(`SELECT ${columns} FROM receipt WHERE seq=?`, entry.seq);
+                requireValid(this.receipt(row, this.chain).chain === entry.chain);
+            }
             this.point(entry);
         } else {
             requireValid(entry.parent === this.head);
@@ -412,9 +440,7 @@ export class SessionCopy extends SqliteDatabase {
             this.all('DELETE FROM edit WHERE seq=?', entry.seq);
             this.all('DELETE FROM receipt WHERE seq=? AND sealed=0', entry.seq);
             requireValid(this.first('SELECT changes()') === 1);
-            for (const id of ids.flat()) {
-                if (typeof id === 'number') { this.all('DELETE FROM body WHERE id=?', id); }
-            }
+            this.index.releaseBodies(ids.flat());
         }
         this.commit();
         if (publish) { this.finish(entry); }

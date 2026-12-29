@@ -2119,6 +2119,361 @@ if (Module.isBuiltin('node:sqlite')) {
             bytes: before.bytes + Buffer.byteLength(json) - Buffer.byteLength(edit.json) }, decide);
     }
 
+    function bodyFixture() {
+        const { SqliteSession } = require('../out/sqliteSession.js');
+        const { SqliteRecovery } = require('../out/sqliteRecovery.js');
+        const { changes, prepare, publish } = changeFixture();
+        const folder = file('body-store');
+        fs.mkdirSync(folder);
+        const pair = new SqliteSession(folder, 'owner', true);
+        const put = (name, text) => {
+            const key = path.join(folder, name);
+            tracker.fileSnapshots.set(key, text);
+            changes.put('fileSnapshots', key, [key, text]);
+            return key;
+        };
+        const save = (operation, approve = () => true) => {
+            changes.setHistory(tracker.revertHistory);
+            const write = prepare();
+            const saved = pair.save({ header: write.capture.header, edits: write.edits,
+                bytes: write.logicalBytes, snapshotCount: write.snapshotCount }, approve, operation);
+            return saved ? publish(write) : undefined;
+        };
+        const fold = () => SqliteRecovery.foldPair(pair.main, pair.recovery, pair.main.chain, Date.now() + 600001);
+        return { folder, pair, changes, put, save, fold };
+    }
+
+    test('SESSION-BODY rejecting a shared candidate preserves both slots of a retained Undo item', () => {
+        const { pair, put, save } = bodyFixture();
+        const { materialize } = require('../out/sqliteSession.js');
+        try {
+            const filePath = put('owner.txt', 'baseline');
+            tracker.revertHistory = [{ id: 'undo', createdAt: '2026-01-01', items: [{
+                filePath, baselineRevision: 'one', saveMode: 'disk',
+                before: { exists: true, content: 'before' }, after: { exists: true, content: 'after' }
+            }] }];
+            const state = save();
+            const copy = pair.recovery;
+            const retained = copy.one("SELECT body1,body2 FROM edit WHERE tab='revertItems'");
+            const keys = [put('a.txt', 'before'), put('b.txt', 'after')];
+            put('unshared.txt', 'discard me');
+            assert.equal(save('save', () => {
+                // Model a valid unsealed receipt that aliases already owned
+                // bytes. Its logical proof does not depend on physical IDs.
+                for (const [i, key] of keys.entries()) {
+                    const id = copy.first('SELECT body1 FROM edit WHERE seq=2 AND k=?', JSON.stringify(key));
+                    copy.all('UPDATE edit SET body1=? WHERE seq=2 AND k=?', retained[i], JSON.stringify(key));
+                    if (id !== retained[i]) { copy.all('DELETE FROM body WHERE id=?', id); }
+                }
+                assert.equal(copy.verify().length, 1);
+                assert.equal(copy.pending.seq, 2);
+                return false;
+            }), undefined);
+            assert.equal(copy.first('SELECT count(*) FROM body'), 3);
+            assert.deepEqual(materialize(pair.read()), state);
+        } finally { pair.close(); }
+    });
+
+    test('SESSION-BODY exact text shares storage, not existence, path, version or review decisions', async () => {
+        const { pair, changes, put, save } = bodyFixture();
+        const { materialize } = require('../out/sqliteSession.js');
+        try {
+            const texts = ['same', 'same', '', '', 'same\n', 'same\r\n', '\ufeffsame', '\ud800', '\ud800', '\ufffd', 'Same'];
+            const keys = texts.map((text, i) => put(`file-${i}.txt`, text));
+            tracker.baselineExistingFiles.add(keys[2]);
+            changes.put('baselineExistingFiles', keys[2], keys[2]);
+            const before = save('archive5');
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.equal(copy.first('SELECT count(*) FROM body'), new Set(texts).size);
+                assert.equal(copy.first('SELECT count(*) FROM body WHERE len=0'), 1);
+                assert.equal(copy.first("SELECT count(*) FROM body WHERE codec='utf16le'"), 1);
+            }
+            assert.equal(await publishSnapshot(pair, 'same\n', snapshotDecision(false)), false);
+            assert.deepEqual(materialize(await pair.readActive()), before);
+            assert.ok(await publishSnapshot(pair, 'same\n'));
+            const current = materialize(await pair.readActive());
+            assert.equal(new Map(current.fileSnapshots).get(keys[0]), 'same\n');
+            assert.equal(new Map(current.fileSnapshots).get(keys[1]), 'same');
+            assert.deepEqual(current.baselineExistingFiles, [keys[2]]);
+            assert.deepEqual(materialize(await pair.readActiveArchive()), before);
+            await pair.rejoin();
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.equal(copy.first('SELECT count(*) FROM body'), new Set(texts).size);
+                assert.deepEqual(copy.all('SELECT revision FROM edit WHERE k=? ORDER BY seq', JSON.stringify(keys[0])), [[1], [2]]);
+                assert.deepEqual(copy.all('SELECT revision FROM edit WHERE k=?', JSON.stringify(keys[1])), [[1]]);
+            }
+        } finally { await pair.rejoin(false); pair.close(); }
+    });
+
+    test('SESSION-BODY an equal lookup key with different bytes never supplies the before-image', () => {
+        const { pair, put, save } = bodyFixture();
+        const { materialize } = require('../out/sqliteSession.js');
+        try {
+            const data = Buffer.from('salt');
+            const key = createHash('sha256').update('utf8:4:').update('mint').digest('hex');
+            put('unrelated.txt', 'first generation');
+            save();
+            for (const copy of [pair.main, pair.recovery]) {
+                // A synthetic index candidate, not a second valid receipt.
+                copy.all("INSERT INTO body VALUES(2,'utf8',4,?,?)", key, data);
+            }
+            put('a.txt', 'mint');
+            put('b.txt', 'mint');
+            const current = save();
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.equal(copy.first('SELECT count(*) FROM body WHERE checksum=?', key), 2);
+                assert.equal(copy.first('SELECT count(*) FROM edit WHERE body1=2 OR body2=2'), 0);
+                copy.all('DELETE FROM body WHERE id=2');
+            }
+            assert.deepEqual(materialize(pair.read()), current);
+        } finally { pair.close(); }
+    });
+
+    test('SESSION-BODY an empty baseline and a confirmed creation retain different permissions after restart', async () => {
+        const storage = Uri.file(file('empty-and-new'));
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'sqlite');
+        assert.equal(await tracker.restorePersistedState(), 'absent');
+        tracker.isRecording = tracker.externalWatcherEnabled = tracker.snapshotInitialized = true;
+        const empty = file('existing.txt'), created = file('created.txt');
+        seed(empty, '', 'changed');
+        await scan(empty);
+        fs.writeFileSync(created, 'created');
+        await tracker.onExternalFileCreated(Uri.file(created));
+        assert.ok(await tracker.flushPendingPersistence());
+        assert.equal(tracker.getOriginalContent(created), '');
+        assert.equal(tracker.baselineExistingFiles.has(created), false);
+        await tracker.dispose();
+        const { DatabaseSync } = require('node:sqlite');
+        for (const role of ['main', 'recovery']) {
+            const db = new DatabaseSync(path.join(sessionDirectory(storage), role + '.sqlite'), { readOnly: true });
+            try {
+                const rows = db.prepare(`SELECT e.body1 FROM edit e JOIN body b ON b.id=e.body1
+                    WHERE e.tab='fileSnapshots' AND e.k IN (?,?) AND b.len=0`).all(JSON.stringify(empty), JSON.stringify(created));
+                assert.equal(rows.length, 2);
+                assert.equal(rows[0].body1, rows[1].body1);
+            } finally { db.close(); }
+        }
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+        assert.equal(tracker.baselineExistingFiles.has(empty), true);
+        assert.equal(tracker.baselineExistingFiles.has(created), false);
+        assert.equal((await tracker.revertFile(created)).status, 'conflict');
+        assert.ok(succeeded(await tracker.revertFile(empty)));
+        assert.equal(disk(empty), '');
+        assert.equal(disk(created), 'created');
+        assert.ok(pending(created));
+    });
+
+    test('SESSION-BODY a shared body survives archive rotation, previous Undo and an interrupted final release', async () => {
+        const { SqliteSession, materialize } = require('../out/sqliteSession.js');
+        const { SqliteRecovery } = require('../out/sqliteRecovery.js');
+        const { planRecoveryFold } = require('../out/sessionRecovery.js');
+        const { folder, pair, put, save, fold } = bodyFixture();
+        const count = copy => copy.first('SELECT count(*) FROM body WHERE data=?', Buffer.from('shared'));
+        let previous, current;
+        try {
+            const filePath = put('one.txt', 'shared');
+            put('two.txt', 'shared');
+            const archived = save('archive5');
+            put('one.txt', 'next');
+            put('two.txt', 'next');
+            tracker.revertHistory = [{ id: 'undo', createdAt: '2026-01-01', items: [{
+                filePath, baselineRevision: 'old', saveMode: 'disk',
+                before: { exists: true, content: 'next' }, after: { exists: true, content: 'shared' }
+            }] }];
+            const undo = save();
+            assert.ok(await fold());
+            assert.deepEqual(materialize(pair.readArchive()), archived);
+            tracker.revertHistory = [];
+            previous = save('archive5');
+            assert.ok(await fold());
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.equal(count(copy), 1);
+                assert.equal(copy.first("SELECT count(*) FROM edit WHERE body1 IN (SELECT id FROM body WHERE data=?)",
+                    Buffer.from('shared')), 0);
+                assert.deepEqual(materialize(planRecoveryFold(copy.verify()).previous), undo);
+            }
+            put('one.txt', 'last');
+            current = save();
+            pair.main.exec(`CREATE TEMP TRIGGER stop_release BEFORE DELETE ON body
+                WHEN OLD.data=CAST('shared' AS BLOB) BEGIN SELECT RAISE(ABORT, 'interrupted release'); END`);
+            await assert.rejects(fold(), /interrupted release/);
+            assert.equal(count(pair.main), 1);
+            assert.equal(count(pair.recovery), 0);
+        } finally { pair.close(); }
+        const reopened = new SqliteSession(folder, 'owner', false, false);
+        try {
+            assert.deepEqual(materialize(reopened.read()), current);
+            assert.deepEqual(materialize(reopened.readArchive()), previous);
+            assert.ok(await SqliteRecovery.foldPair(reopened.main, reopened.recovery, reopened.main.chain, Date.now() + 600001));
+            for (const copy of [reopened.main, reopened.recovery]) {
+                assert.equal(count(copy), 0);
+                assert.deepEqual(materialize(planRecoveryFold(copy.verify()).previous), previous);
+            }
+        } finally { reopened.close(); }
+    });
+
+    test('SESSION-BODY old duplicate references upgrade only in a verified, retryable transaction', async () => {
+        const { pair, put, save, fold } = bodyFixture();
+        const { materialize } = require('../out/sqliteSession.js');
+        const indexed = copy => copy.first("SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='body_checksum'");
+        const copies = () => [pair.main, pair.recovery];
+        const count = copy => copy.first('SELECT count(*) FROM body WHERE data=?', Buffer.from('old'));
+        try {
+            put('a.txt', 'old');
+            const second = put('b.txt', 'old');
+            const archived = save('archive5');
+            put('c.txt', 'other');
+            const current = save();
+            for (const copy of copies()) {
+                // Recreate the prior physical layout. The logical receipts
+                // and archive manifest must still validate before the upgrade.
+                copy.exec(`DROP INDEX body_checksum;
+                    INSERT INTO body(codec,len,checksum,data) SELECT codec,len,checksum,data FROM body WHERE id=1`);
+                copy.all('UPDATE edit SET body1=last_insert_rowid() WHERE k=?', JSON.stringify(second));
+                assert.equal(count(copy), 2);
+            }
+            assert.deepEqual(materialize(pair.read()), current);
+            assert.equal(await publishSnapshot(pair, 'other', snapshotDecision(false)), false);
+            await pair.rejoin();
+            for (const copy of copies()) { assert.equal(indexed(copy), 0); }
+            pair.main.exec(`CREATE TEMP TRIGGER fail_merge BEFORE UPDATE OF body1 ON edit
+                BEGIN SELECT RAISE(ABORT, 'merge interrupted'); END`);
+            await assert.rejects(fold(), /merge interrupted/);
+            assert.equal(indexed(pair.main), 0);
+            assert.equal(count(pair.main), 2);
+            assert.equal(count(pair.recovery), 1);
+            pair.main.exec('DROP TRIGGER fail_merge');
+            assert.ok(await fold());
+            for (const copy of copies()) {
+                assert.equal(indexed(copy), 1);
+                assert.equal(count(copy), 1);
+                assert.deepEqual(materialize(copy.readPinnedArchive()), archived);
+            }
+            assert.deepEqual(materialize(pair.read()), current);
+        } finally { await pair.rejoin(false); pair.close(); }
+    });
+
+    test('SESSION-BODY interrupted multi-batch collection restores earlier batches and respects an independent pin', async () => {
+        const { pair, put, save, fold } = bodyFixture();
+        const { materialize } = require('../out/sqliteSession.js');
+        try {
+            put('reader.txt', 'held');
+            const held = save();
+            for (const copy of [pair.main, pair.recovery]) { copy.index.pin('reader', copy.verify()); }
+            for (let i = 0; i < 145; i++) { put(`${i}.txt`, `replace-${i}`); }
+            put('extra.txt', 'held');
+            save();
+            put('reader.txt', 'current');
+            put('extra.txt', 'current');
+            for (let i = 0; i < 145; i++) { put(`${i}.txt`, 'current'); }
+            save();
+            put('last.txt', 'current');
+            const current = save();
+            pair.main.exec(`CREATE TEMP TRIGGER interrupt_late BEFORE DELETE ON body
+                WHEN OLD.data=CAST('replace-130' AS BLOB) BEGIN SELECT RAISE(ABORT, 'late interruption'); END`);
+            await assert.rejects(fold(), /late interruption/);
+            assert.equal(pair.main.first('SELECT count(*) FROM body'), 147);
+            assert.equal(pair.recovery.first('SELECT count(*) FROM body'), 2);
+            pair.main.exec('DROP TRIGGER interrupt_late');
+            assert.ok(await fold());
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.deepEqual(materialize(copy.index.read('reader')), held);
+                assert.equal(copy.first('SELECT count(*) FROM body'), 2);
+                copy.index.release('reader');
+            }
+            assert.deepEqual(materialize(pair.read()), current);
+            put('next.txt', 'current');
+            save();
+            assert.ok(await fold());
+            for (const copy of [pair.main, pair.recovery]) {
+                assert.equal(copy.first('SELECT count(*) FROM body'), 1);
+            }
+        } finally { pair.close(); }
+    });
+
+    test('SESSION-BODY stopped non-text observations cannot donate a text before-image or gain review authority', async () => {
+        const { storage, target, primary, backup } = await legacyFixture();
+        const source = JSON.parse(disk(primary));
+        const opaque = file('binary.dat'), unknown = file('unread.txt'), large = file('large.txt');
+        const size = 6 * 1024 * 1024;
+        source.isRecording = false;
+        source.opaqueBaselineFiles = [[opaque, { reason: 'Binary content is unsupported', size: 20, mtime: 1 }]];
+        source.unresolvedBaselineFiles = [[unknown, 'unreadable']];
+        source.largeFileReminders = [[large, {
+            observed: { exists: true, size }, acknowledged: { exists: false }, retainedReview: true
+        }]];
+        source.stoppedReviews = [
+            { filePath: target, reviewKind: 'text', currentContent: 'pending\n' },
+            { filePath: opaque, reviewKind: 'opaque', currentContent: 'original\n' },
+            { filePath: unknown, reviewKind: 'unknown', currentContent: 'original\n', unavailableReason: 'unreadable' },
+            { filePath: large, reviewKind: 'opaque', currentContent: '', largeFileReminder: {
+                pending: true, retainedReview: true, currentExists: true, currentSize: size
+            } }
+        ].map(item => ({ ...item, isDeleted: false, timestamp: 1 }));
+        for (const path of [primary, backup]) { fs.writeFileSync(path, JSON.stringify(source)); }
+        assert.equal(await tracker.restorePersistedState(), 'restored', tracker.getPersistenceIssue());
+        assert.equal(pending(unknown).reviewKind, 'unknown');
+        assert.equal(pending(opaque).reviewKind, 'opaque');
+        assert.equal(pending(large).largeFileReminder.currentSize, size);
+        for (const key of [unknown, opaque, large]) {
+            assert.equal(tracker.fileSnapshots.has(key), false);
+            assert.equal(succeeded(await tracker.revertFile(key)), false);
+            assert.equal(fs.existsSync(key), false);
+        }
+        await tracker.dispose();
+        const { SqliteSession } = require('../out/sqliteSession.js');
+        const { SqliteRecovery } = require('../out/sqliteRecovery.js');
+        const folder = sessionDirectory(storage);
+        const identity = createHash('sha256').update(disk(path.join(path.dirname(folder), 'current.json'))).digest('hex');
+        const pair = new SqliteSession(folder, identity, false, false);
+        try {
+            assert.ok(await SqliteRecovery.foldPair(pair.main, pair.recovery, pair.main.chain, Date.now() + 600001));
+            for (const copy of [pair.main, pair.recovery]) {
+                const ids = [target, opaque, unknown].map(key => copy.first('SELECT body1 FROM edit WHERE tab=? AND k=? ORDER BY seq DESC LIMIT 1',
+                    key === target ? 'fileSnapshots' : 'stoppedReviews', JSON.stringify(key)));
+                assert.equal(new Set(ids).size, 3);
+            }
+        } finally { pair.close(); }
+    });
+
+    test('SESSION-BODY missing and corrupt shared Undo bytes block recovery without guessing from disk', async () => {
+        const storage = Uri.file(file('damaged-storage'));
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'sqlite');
+        assert.equal(await tracker.restorePersistedState(), 'absent');
+        tracker.isRecording = tracker.externalWatcherEnabled = tracker.snapshotInitialized = true;
+        const target = file('undo.txt'), sibling = file('sibling.txt');
+        seed(target, 'base', 'shared');
+        seed(sibling, 'shared', 'unrelated');
+        await scan(target);
+        await scan(sibling);
+        assert.ok(await tracker.flushPendingPersistence());
+        assert.ok(succeeded(await tracker.revertFile(target)));
+        assert.equal(disk(target), 'base');
+        await tracker.dispose();
+        const { DatabaseSync } = require('node:sqlite');
+        for (const role of ['main', 'recovery']) {
+            const db = new DatabaseSync(path.join(sessionDirectory(storage), role + '.sqlite'));
+            try {
+                const { id } = db.prepare("SELECT body1 AS id FROM edit WHERE tab='revertItems'").get();
+                assert.equal(db.prepare("SELECT body1 FROM edit WHERE tab='fileSnapshots' AND k=?").get(JSON.stringify(sibling)).body1, id);
+                if (role === 'main') {
+                    db.exec('PRAGMA foreign_keys=OFF');
+                    db.prepare('DELETE FROM body WHERE id=?').run(id);
+                } else { db.prepare('UPDATE body SET data=zeroblob(len) WHERE id=?').run(id); }
+            } finally { db.close(); }
+        }
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'blocked');
+        assert.ok(tracker.getPersistenceIssue());
+        assert.equal(tracker.revertHistory.length, 0);
+        assert.equal((await tracker.undoLastRevert()).succeeded, 0);
+        assert.equal(disk(target), 'base');
+        assert.equal(disk(sibling), 'unrelated');
+    });
+
     test('SESSION-WAL neither writer publishes without an explicit shared grant', async () => {
         const { storage, target } = await activatedFixture();
         const store = await openWalStore(storage);
@@ -2692,12 +3047,15 @@ if (Module.isBuiltin('node:sqlite')) {
             assert.equal(tracker.sessionStore.incremental, true);
             tracker.isRecording = tracker.externalWatcherEnabled = tracker.snapshotInitialized = true;
             const undo = file('undo.txt'), untouched = file('pending.txt'), hot = file('hot.txt');
+            const sibling = file('same-before.txt');
             seed(undo, 'old\n', 'user edit\n');
             seed(untouched, 'original\n', 'review this\n');
             seed(hot, 'v0\n');
+            seed(sibling, 'user edit\n', 'old\n');
             await scan(undo);
             await scan(untouched);
             await scan(hot);
+            await scan(sibling);
             const gap = file('unscanned');
             fs.mkdirSync(gap);
             tracker.setSubtreeCoverageGap(gap, 'directory-runtime-coverage-gap', 'Unverified directory');
@@ -2737,6 +3095,11 @@ if (Module.isBuiltin('node:sqlite')) {
                     assert.ok(db.prepare('SELECT count(*) AS n FROM receipt').get().n < 10);
                     assert.equal(db.prepare('SELECT count(*) AS n FROM edit WHERE tab=? AND k=?')
                         .get('fileSnapshots', JSON.stringify(untouched)).n, 1);
+                    const undoBodies = db.prepare("SELECT body1,body2 FROM edit WHERE tab='revertItems'").get();
+                    const bodyId = tab => db.prepare('SELECT body1 FROM edit WHERE tab=? AND k=?')
+                        .get(tab, JSON.stringify(sibling)).body1;
+                    assert.equal(bodyId('fileSnapshots'), undoBodies.body1);
+                    if (stopped) { assert.equal(bodyId('stoppedReviews'), undoBodies.body2); }
                 } finally { db.close(); }
                 const copy = new SessionCopy(name, identity, role, false);
                 try {
@@ -2774,6 +3137,8 @@ if (Module.isBuiltin('node:sqlite')) {
             assert.equal(probe.status, 0, probe.error?.message ?? probe.stderr);
             assert.equal(tracker.getOriginalContent(hot), 'v51\n');
             assert.equal(tracker.getOriginalContent(untouched), 'original\n');
+            assert.equal(tracker.getOriginalContent(sibling), 'user edit\n');
+            assert.equal(pending(sibling)?.currentContent, 'old\n');
             assert.equal(pending(untouched)?.currentContent, 'review this\n');
             assert.equal(tracker.isRecording, !stopped);
             assert.equal(tracker.revertHistory.length, 1);
@@ -2787,6 +3152,8 @@ if (Module.isBuiltin('node:sqlite')) {
                 assert.equal(result.succeeded, 1, JSON.stringify(result));
                 assert.equal(disk(undo), 'user edit\n');
                 assert.equal(tracker.revertHistory.length, 0);
+                assert.equal(disk(sibling), 'old\n');
+                assert.equal(tracker.getOriginalContent(sibling), 'user edit\n');
             }
         });
     }

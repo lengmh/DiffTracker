@@ -6,7 +6,7 @@ import { planRecoveryFold, recoveryDelay, recoverySnapshot, type RecoveryGenerat
 /** One connection, owned by the serialized writer. A commit can wait for
  * disk off the host thread. No other request may use it until it settles. */
 export interface RecoveryConnection {
-    all(sql: string, ...params: (string | number | null)[]): unknown[][];
+    all(sql: string, ...params: (string | number | null | Buffer)[]): unknown[][];
     exec(sql: string): void;
     beginWrite(): void;
     commit(): void | Promise<void>;
@@ -90,6 +90,21 @@ const active = 'session';
 // Bound each maintenance statement to 256 bindings or fewer. Give incoming
 // requests a turn between batches, without relinquishing the transaction.
 const indexBatchSize = 64;
+const unreferencedBody = `NOT EXISTS (SELECT 1 FROM edit WHERE body1=body.id)
+    AND NOT EXISTS (SELECT 1 FROM edit WHERE body2=body.id)`;
+
+// A frozen, unreadable observation may carry an empty placeholder or a
+// previous display string. Neither is evidence of a supported text body.
+const privateObservation = `tab='stoppedReviews' AND json_extract(detail,'$.reviewKind') IS NOT 'text'`;
+function textBody(alias: 'b' | 'prior'): string {
+    return `NOT EXISTS (SELECT 1 FROM edit WHERE body1=${alias}.id AND ${privateObservation})`;
+}
+
+// Match bytes, not just an index key. Choosing the lowest ID makes every
+// duplicate point directly to a survivor, never to another pending removal.
+const earlierBody = `SELECT prior.id FROM body prior
+    WHERE prior.checksum=b.checksum AND prior.id<b.id AND prior.codec=b.codec
+        AND prior.len=b.len AND prior.data=b.data AND ${textBody('prior')} ORDER BY prior.id LIMIT 1`;
 
 function manifestHeader(name: string, receipt: VerifiedReceipt) {
     const { seq, op, parent, digest, chain, header, bytes, snapshotCount } = receipt;
@@ -356,7 +371,7 @@ export class SqliteRecovery {
                 this.checkHistory(chain, history);
                 if (this.owners() !== owners) { throw new Error('Recovery owners changed'); }
                 await this.replaceBase(base);
-                this.prune(base.seq);
+                await this.prune(base.seq);
                 const pair = await copy.verify();
                 this.checkHistory(chain, pair);
                 if (pair.length !== 2 || !sameBase(pair[0], base) ||
@@ -403,13 +418,83 @@ export class SqliteRecovery {
         }
     }
 
-    private prune(through: number): void {
+    /** Add only derived, non-unique indexes to format 1. Build them in the
+     * writer's transaction, never while inspecting or opening a store. */
+    public ensureBodyIndexes(): void {
+        // A common body can have thousands of text owners. Check only the
+        // private observations, not all owners on every new reference.
+        this.db.exec(`CREATE INDEX IF NOT EXISTS body_checksum ON body(checksum);
+            CREATE INDEX IF NOT EXISTS edit_private_body ON edit(body1) WHERE ${privateObservation}`);
+    }
+
+    public findBody(checksum: string, codec: string, data: Buffer): number | undefined {
+        const rows = this.db.all(`SELECT id FROM body b WHERE checksum=? AND codec=? AND len=?
+            AND data=? AND ${textBody('b')} LIMIT 1`, checksum, codec, data.length, data);
+        return rows.length ? ordinal(rows[0][0]) : undefined;
+    }
+
+    /** A discarded edit owns its reference, not the bytes. Undo can retain
+     * the same body in either slot, even after its receipt has been folded. */
+    public releaseBodies(references: readonly unknown[]): void {
+        const ids = [...new Set(references.filter(id => id !== null).map(ordinal))];
+        for (let start = 0; start < ids.length; start += indexBatchSize) {
+            const batch = ids.slice(start, start + indexBatchSize);
+            const params = batch.map(() => '?').join(',');
+            this.db.all(`DELETE FROM body WHERE id IN (${params}) AND ${unreferencedBody}`, ...batch);
+        }
+    }
+
+    public shareConfirmedBodies(seq: number): boolean {
+        this.ensureBodyIndexes();
+        if (seq === 1) { return false; }
+        const candidates = this.db.all(`SELECT b.id, (${earlierBody}) FROM body b WHERE b.id IN (
+            SELECT body1 FROM edit WHERE seq=? UNION ALL SELECT body2 FROM edit WHERE seq=?
+        ) AND ${textBody('b')}`, seq, seq);
+        return this.mergeBodies(candidates);
+    }
+
+    private mergeBodies(candidates: unknown[][]): boolean {
+        const replaced: number[] = [];
+        for (const [id, prior] of candidates) {
+            if (prior === null) { continue; }
+            const from = ordinal(id), to = ordinal(prior);
+            this.db.all('UPDATE edit SET body1=? WHERE body1=?', to, from);
+            this.db.all('UPDATE edit SET body2=? WHERE body2=?', to, from);
+            replaced.push(from);
+        }
+        this.releaseBodies(replaced);
+        return replaced.length > 0;
+    }
+
+    private async prune(through: number): Promise<void> {
         this.db.all('DELETE FROM receipt WHERE seq<=? AND sealed=1', through);
         this.db.all(`DELETE FROM edit WHERE seq<=? AND NOT EXISTS (
             SELECT 1 FROM recovery_ref r WHERE r.seq=edit.seq AND r.pos=edit.pos
         )`, through);
-        this.db.all(`DELETE FROM body WHERE NOT EXISTS (SELECT 1 FROM edit WHERE body1=body.id)
-            AND NOT EXISTS (SELECT 1 FROM edit WHERE body2=body.id)`);
+        // Walk forwards even when most bodies are pinned. Bound the number
+        // of payloads freed at once, not just the number of SQL bindings.
+        let after = 0;
+        for (;;) {
+            const removed = this.db.all(`DELETE FROM body WHERE id IN (
+                SELECT id FROM body WHERE id>? AND ${unreferencedBody} ORDER BY id LIMIT ?
+            ) RETURNING id`, after, indexBatchSize);
+            if (removed.length < indexBatchSize) { break; }
+            after = Math.max(...removed.map(([id]) => ordinal(id)));
+            await yieldToHost();
+        }
+        // Old writers can leave identical, still-live bodies. Consolidate
+        // only at a verified fold, not while saving a single changed file.
+        this.ensureBodyIndexes();
+        const duplicates = this.db.all(`SELECT id FROM body WHERE checksum IN (
+            SELECT checksum FROM body GROUP BY checksum HAVING count(*)>1
+        )`);
+        for (let start = 0; start < duplicates.length; start += indexBatchSize) {
+            if (start) { await yieldToHost(); }
+            const ids = duplicates.slice(start, start + indexBatchSize).map(([id]) => ordinal(id));
+            const params = ids.map(() => '?').join(',');
+            this.mergeBodies(this.db.all(`SELECT b.id, (${earlierBody}) FROM body b
+                WHERE b.id IN (${params}) AND ${textBody('b')}`, ...ids));
+        }
     }
 
     private async replaceBase(root: VerifiedReceipt): Promise<void> {
