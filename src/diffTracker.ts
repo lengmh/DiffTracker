@@ -11651,7 +11651,9 @@ export class DiffTracker {
     private matchesUndoneRevert(filePath: string, document: vscode.TextDocument, observed?: CurrentFileState): boolean {
         const undo = this.webviewUndoBuffers.get(document);
         if (!undo) { return false; }
-        const record = this.revertHistory[this.revertHistory.length - 1];
+        // Another file's Revert does not change this already restored buffer.
+        // The Undo action itself still requires the latest global receipt.
+        const record = [...this.revertHistory].reverse().find(entry => entry.items.some(item => item.filePath === filePath));
         const item = record?.items[0];
         const review = this.getReviewToken(filePath);
         if (this.isCurrentEpoch(undo.epoch) && undo.scopeRevision === this.effectiveMonitoringScope.scopeRevision &&
