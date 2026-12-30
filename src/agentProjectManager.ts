@@ -23,7 +23,7 @@ export class AgentProjectManager implements vscode.Disposable {
     private nextPreview = 0;
     private disposed = false;
 
-    constructor(private readonly state: vscode.Memento) {
+    constructor(private readonly state: vscode.Memento, private readonly hasProjectEdits: (root: string) => boolean) {
         this.provider = vscode.workspace.registerTextDocumentContentProvider(scheme, {
             provideTextDocumentContent: uri => this.previews.get(uri.path)
         });
@@ -61,7 +61,7 @@ export class AgentProjectManager implements vscode.Disposable {
         const action = enable ? t('Enable Project Comments') : t('Use Private Comments');
         const detail = enable
             ? t('Create or reopen .difftracker/. Local tools can read project paths, selected text and discussions. Existing project threads will appear and pending replies will be imported. Private and old-format comments will not be moved. AGENTS.md will not change.')
-            : t('New comments will be private. Existing project comments will be hidden until re-enabled. This does not delete files or revoke file access. Remove the AGENTS.md block separately if needed.');
+            : t('Submit or copy any unsent replies before continuing. New comments will be private. Existing project comments will be hidden until re-enabled. This does not delete files or revoke file access. Remove the AGENTS.md block separately if needed.');
         return await vscode.window.showWarningMessage(tr`${action}: ${root}`, { modal: true, detail }, action) === action;
     }
 
@@ -78,6 +78,9 @@ export class AgentProjectManager implements vscode.Disposable {
             this.requireCurrent(root, id);
             const next = enable ? await initializeProject(root, isDirty) : undefined;
             this.requireCurrent(root, id);
+            if (!enable && this.hasProjectEdits(root)) {
+                throw new Error('Save or cancel edits in this project before disabling project comments.');
+            }
             await this.state.update(consentKey(root), next);
             this.requireCurrent(root, next);
             void vscode.window.showInformationMessage(enable

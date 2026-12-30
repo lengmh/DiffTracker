@@ -27,7 +27,7 @@
   "Enable Project Comments": "启用项目批注",
   "Use Private Comments": "改用私有批注",
   "Create or reopen .difftracker/. Local tools can read project paths, selected text and discussions. Existing project threads will appear and pending replies will be imported. Private and old-format comments will not be moved. AGENTS.md will not change.": "将创建或重新打开 .difftracker/。本地工具能读取项目路径、所选原文和讨论。已有项目批注会显示，待处理的回复会自动导入。不会迁移私有或旧版批注，也不会修改 AGENTS.md。",
-  "New comments will be private. Existing project comments will be hidden until re-enabled. This does not delete files or revoke file access. Remove the AGENTS.md block separately if needed.": "新批注将保存在私有存储中。已有项目批注会隐藏，重新启用后可见。停用不会删除文件，也不会撤销文件访问权限。如有需要，请另行移除 AGENTS.md 中的指令。",
+  "Submit or copy any unsent replies before continuing. New comments will be private. Existing project comments will be hidden until re-enabled. This does not delete files or revoke file access. Remove the AGENTS.md block separately if needed.": "继续前，请先提交或复制回复框中未发送的文字。新批注将保存在私有存储中。已有项目批注会隐藏，重新启用后可见。停用不会删除文件，也不会撤销文件访问权限。如有需要，请另行移除 AGENTS.md 中的指令。",
   "{0}: {1}": "{0}：{1}",
   "Project comments enabled. Use Manage Agent Integration to preview AGENTS.md or move existing comments.": "已启用项目批注。可通过“管理 Agent 集成”预览 AGENTS.md 或迁移已有批注。",
   "Project comments disabled. Existing conversations were kept.": "已停用项目批注，已有讨论均已保留。",
@@ -69,7 +69,8 @@
   "Save or cancel comment edits before deleting all comments.": "请先保存或取消正在编辑的批注，再删除全部批注。",
   "No saved comments to delete.": "没有可删除的已保存批注。",
   "Deleted {0} comments. Could not delete {1}. Check these threads and retry: {2}": "已删除 {0} 条批注，另有 {1} 条未删除。请检查这些批注后重试：{2}",
-  "Deleted {0} comments and their replies.": "已删除 {0} 条批注及其回复。",
+  "Deleted {0} comments.": "已删除 {0} 条批注。",
+  "The comments were deleted, but {0} old reply file(s) could not be removed. Check: {1}": "批注已删除，但有 {0} 份历史回复文件未能清理。请检查：{1}",
   "Delete comment {0}?": "要删除批注 {0} 吗？",
   "This permanently deletes the comment and all replies. Your source file and recorded changes are unaffected.": "此操作会永久删除这条批注及其全部回复，无法撤销。源文件和已记录的更改不受影响。",
   "Reply to {0} and send back to the agent": "回复批注 {0}，交给 Agent 继续处理",
@@ -81,6 +82,7 @@
   "Add a local review comment": "添加本地审阅批注",
   "You can only edit your own comments.": "只能编辑自己的批注和回复。",
   "Save or cancel the current edit in this discussion first.": "请先保存或取消此讨论中正在编辑的消息。",
+  "Discussion unavailable. Copy your draft and cancel editing.": "讨论当前不可用。请先复制草稿，再取消编辑。",
   "The discussion changed. Copy your draft, cancel editing and reopen the latest comment.": "讨论已有更新。请先复制草稿，取消编辑后再打开最新批注。",
   "Restore the source file and reattach the comment before editing.": "请先恢复源文件并重新关联批注，再进行编辑。",
   "{0} · Original selection no longer identifiable": "{0} · 无法定位原选区",
@@ -448,5 +450,6 @@
   "Select a file": "选择文件",
   "{0} · Source file is missing": "{0} · 源文件已不存在",
   "Use Review File Changes in Comments to inspect a recorded deletion. Reattachment requires the source file to exist.": "可在批注中使用“审阅文件更改”查看已记录的删除。重新定位要求源文件存在。",
+  "The comment was deleted. The late agent reply {0} was kept and not imported.": "批注已删除。迟到的 Agent 回复 {0} 已保留，未导入。",
   "The comment was updated, but agent reply {0} arrived for the previous revision. The reply file was kept and not imported.": "批注已更新，但 Agent 回复 {0} 对应的是上一版本。回复文件已保留，未导入。"
 }

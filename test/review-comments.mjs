@@ -113,6 +113,22 @@ test('a nested workspace checks its enclosing index even when a nested repositor
     assert.deepEqual(await readdir(nested), ['.git']);
 });
 
+if (process.platform === 'win32') {
+    test('Windows accepts native short paths but rejects a junction above the workspace', async t => {
+        // TEMP may contain a real 8.3 alias. Never canonicalize it before the first access.
+        const { root } = await fixture(t);
+        const parent = path.join(root, 'original');
+        const project = path.join(parent, 'workspace');
+        await mkdir(project, { recursive: true });
+        const id = await initializeProject(project);
+        assert.equal(await verifyProject(await fs.realpath(project), id), id);
+        const alias = path.join(root, 'ORIGI~42');
+        await fs.symlink(parent, alias, 'junction');
+        await assert.rejects(verifyProject(path.join(alias, 'workspace'), id), /without links/);
+        assert.equal(await verifyProject(project, id), id);
+    });
+}
+
 test('a project refuses unowned directories, unsaved configuration and linked storage', async t => {
     const { root } = await fixture(t);
     const dir = path.join(root, '.difftracker');
@@ -429,6 +445,113 @@ test('deleting a resolved thread removes its reply history only and late replies
     assert.deepEqual(result.errors, []);
     assert.deepEqual(result.records.map(r => r.id), [b.id]);
     assert.equal(result.records[0].messages[1].body, '保留回复');
+});
+
+async function deletionFixture(t) {
+    const { directory, create, store, write } = await fixture(t);
+    const thread = await create();
+    await write(thread.replyFile, { inReplyTo: thread.requestHash, kind: 'proposal', status: 'review', body: 'Plan' });
+    const proposal = await store.importReply(thread);
+    const current = await store.confirmProposal(proposal);
+    await write(proposal.resultFile, { inReplyTo: proposal.requestHash, kind: 'result', status: 'review', body: 'late result' });
+    const file = path.join(directory, thread.id + '.json');
+    const history = [thread.replyFile, proposal.resultFile].map(name => path.join(directory, name));
+    const snapshot = () => Promise.all([file, ...history].map(name => readFile(name)));
+    return { directory, current, write, store, file, history, snapshot };
+}
+
+for (const reason of ['pending', 'ownership', 'replacement']) {
+    test(`delete keeps all history when interrupted under the lock: ${reason}`, async t => {
+        const { directory, current, write, snapshot } = await deletionFixture(t);
+        const before = await snapshot();
+        const reply = { inReplyTo: current.requestHash, kind: 'result', status: 'review', body: 'new reply' };
+        let changed = false;
+        const guarded = new ReviewCommentStore(directory, undefined, undefined, async () => {
+            if (changed && reason === 'ownership') { throw new Error('ownership changed'); }
+        });
+        const list = fs.readdir;
+        fs.readdir = async (name, ...args) => {
+            const entries = await list(name, ...args);
+            if (name === directory && !changed) {
+                changed = true;
+                if (reason === 'pending') { await write(current.replyFile, reply); }
+                if (reason === 'replacement') {
+                    const replacement = { ...current, messages: [{ author: 'user', body: 'replacement' }] };
+                    await write(current.id + '.json', replacement);
+                    before[0] = Buffer.from(JSON.stringify(replacement));
+                }
+            }
+            return entries;
+        };
+        try {
+            const expected = { pending: /reply is pending/, ownership: /ownership changed/, replacement: /conversation changed/ };
+            await assert.rejects(guarded.delete(current), expected[reason]);
+        } finally { fs.readdir = list; }
+        assert.deepEqual(await snapshot(), before);
+        if (reason === 'pending') {
+            assert.deepEqual(JSON.parse(await readFile(path.join(directory, current.replyFile), 'utf8')), reply);
+        }
+    });
+}
+
+test('delete refuses dirty history or a directory in a historical reply slot before changing anything', async t => {
+    const { root } = await fixture(t);
+    const id = await initializeProject(root);
+    let dirty;
+    const store = ReviewCommentStore.forProject(root, undefined, file => file === dirty, id);
+    const thread = await store.create(root, 'chapter.tex', anchor, 'Request');
+    const reply = path.join(store.directory, thread.replyFile);
+    const bytes = JSON.stringify({ status: 'review', body: 'Reply' });
+    await writeFile(reply, bytes);
+    const record = await store.importReply(thread);
+    dirty = reply;
+    await assert.rejects(store.delete(record), /Save your changes/);
+    dirty = undefined;
+    await mkdir(path.join(store.directory, thread.id + '.1.result.json'));
+    await assert.rejects(store.delete(record), /Invalid comment file/);
+    assert.deepEqual(await store.load(false), { records: [record], errors: [] });
+    assert.equal(await readFile(reply, 'utf8'), bytes);
+});
+
+test('a failed comment unlink keeps both prior replies and unimported results for retry', async t => {
+    const { current, store, file, snapshot } = await deletionFixture(t);
+    const before = await snapshot();
+    const unlink = fs.unlink;
+    fs.unlink = async name => {
+        if (name === file) { throw Object.assign(new Error('delete denied'), { code: 'EPERM' }); }
+        return unlink(name);
+    };
+    try { await assert.rejects(store.delete(current), { code: 'EPERM' }); }
+    finally { fs.unlink = unlink; }
+    assert.deepEqual(await snapshot(), before);
+    await store.delete(current);
+    assert.deepEqual(await readdir(store.directory), []);
+});
+
+test('cleanup and notification errors cannot undo deletion or lose a reply arriving at commit', async t => {
+    const { directory, current, file, history, write } = await deletionFixture(t);
+    const notices = [];
+    const store = new ReviewCommentStore(directory, (name, change) => {
+        notices.push({ name, change });
+        throw new Error('notification unavailable');
+    });
+    const reply = { inReplyTo: current.requestHash, kind: 'result', status: 'review', body: 'last reply' };
+    const original = await readFile(history[0]);
+    const unlink = fs.unlink;
+    fs.unlink = async name => {
+        if (name === file) { await write(current.replyFile, reply); }
+        if (name === history[0]) { throw Object.assign(new Error('cleanup denied'), { code: 'EACCES' }); }
+        return unlink(name);
+    };
+    let retained;
+    try { retained = await store.delete(current); }
+    finally { fs.unlink = unlink; }
+    assert.deepEqual(retained, [path.basename(history[0])]);
+    assert.deepEqual(notices, [{ name: current.replyFile, change: 'deleted' }]);
+    assert.deepEqual((await readdir(directory)).sort(), [path.basename(history[0]), current.replyFile].sort());
+    assert.deepEqual(await readFile(history[0]), original);
+    assert.deepEqual(JSON.parse(await readFile(path.join(directory, current.replyFile), 'utf8')), reply);
+    assert.deepEqual(await store.load(), { records: [], errors: [] });
 });
 
 test('delete refuses invalid IDs, stale confirmations, competing writes and unread agent replies', async t => {

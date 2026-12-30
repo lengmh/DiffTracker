@@ -7,6 +7,7 @@
   "The workspace folder is unavailable.": "工作区文件夹不可用。",
   "The source file is outside the workspace folder for this comment.": "源文件不属于此批注对应的工作区文件夹。",
   "No open or reopened comments.": "没有待处理或重新打开的批注。",
+  "Save or cancel edits in this project before disabling project comments.": "停用项目前，请先保存或取消正在编辑的项目批注。",
   "Save or cancel comment edits before deleting.": "请先保存或取消正在编辑的批注，再执行删除。",
   "This comment draft is no longer available.": "这份批注草稿已不可用。",
   "Comment storage changed. Copy your draft and start a new comment.": "批注的存储位置已改变。请复制草稿并重新添加批注。",

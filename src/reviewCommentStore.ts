@@ -239,20 +239,21 @@ async function stage(file: string, data: string) {
     } finally { await handle.close(); }
 }
 
+type LateReplyHandler = (file: string, change: 'updated' | 'deleted') => void;
 type SourceCheck = (record: ReviewComment, creating?: boolean) => Promise<void>;
 
 export class ReviewCommentStore {
-    constructor(readonly directory: string, private readonly onLateReply?: (file: string) => void,
+    constructor(readonly directory: string, private readonly onLateReply?: LateReplyHandler,
         private readonly project?: { root: string; dirty?: DirtyCheck; previousLayout?: boolean;
             expectedId?: string; current?: () => boolean }, private readonly checkSource?: SourceCheck) {}
 
-    static forProject(root: string, onLateReply?: (file: string) => void, dirty?: DirtyCheck,
+    static forProject(root: string, onLateReply?: LateReplyHandler, dirty?: DirtyCheck,
         expectedProjectId?: string, current?: () => boolean, checkSource?: SourceCheck) {
         return new ReviewCommentStore(commentsDirectory(root), onLateReply,
             { root, dirty, expectedId: expectedProjectId, current }, checkSource);
     }
 
-    static previousProject(root: string, onLateReply?: (file: string) => void, dirty?: DirtyCheck,
+    static previousProject(root: string, onLateReply?: LateReplyHandler, dirty?: DirtyCheck,
         current?: () => boolean, checkSource?: SourceCheck) {
         return new ReviewCommentStore(commentsDirectory(path.join(root, '.vscode')), onLateReply,
             { root, dirty, previousLayout: true, current }, checkSource);
@@ -325,7 +326,7 @@ export class ReviewCommentStore {
 
     async delete(record: ReviewComment) {
         validate(record, record.id);
-        await this.update(record, undefined);
+        return this.update(record, undefined);
     }
 
     private async checkCurrent(previous: ReviewComment) {
@@ -349,23 +350,28 @@ export class ReviewCommentStore {
         const reply = channel && path.join(this.directory, channel);
         await this.checkWritable(previous);
         await this.checkCurrent(previous);
+        const retained: string[] = [];
         await withRevisionLock(this.directory, previous, async (temp, commit) => {
             await this.checkWritable(previous);
             await this.checkCurrent(previous);
+            const history: string[] = [];
             if (data === undefined) {
                 await this.checkPendingReply(reply);
-                // Keep the complete conversation until its old reply files are gone.
+                // Snapshot old slots only. A skipped deletion must keep even unimported results.
                 await this.discardAbandonedStaging(previous, temp);
                 const replyPattern = new RegExp(`^${previous.id}\\.([1-9][0-9]*)\\.(?:reply|result)\\.json$`);
                 for (const name of await fs.readdir(this.directory)) {
                     const match = replyPattern.exec(name);
                     if (match && Number(match[1]) < previous.revision) {
-                        await fs.unlink(path.join(this.directory, name));
+                        const oldReply = path.join(this.directory, name);
+                        if (!(await fs.lstat(oldReply)).isFile()) { throw new Error('Invalid comment file.'); }
+                        history.push(oldReply);
                     }
                 }
                 await this.checkWritable(previous);
                 await this.checkPendingReply(reply);
                 await this.checkCurrent(previous);
+                this.checkSaved(file, reply, ...history);
                 await fs.unlink(file);
             } else {
                 await fs.writeFile(temp, data, { mode: 0o600 });
@@ -393,12 +399,28 @@ export class ReviewCommentStore {
                 }
             }
             commit();
+            // Once the thread is gone, cleanup failures must not count as skipped deletes.
+            for (const oldReply of history) {
+                try {
+                    this.checkSaved(oldReply);
+                    await fs.unlink(oldReply);
+                } catch (error) {
+                    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+                        retained.push(path.basename(oldReply));
+                    }
+                }
+            }
             // Agent writers do not take the extension's lock. A reply arriving after the
             // final check is kept on disk but must not be mistaken for an imported reply.
             if (imported === undefined && reply && await exists(reply).catch(() => false)) {
-                this.onLateReply?.(path.basename(reply));
+                try { this.onLateReply?.(path.basename(reply), data === undefined ? 'deleted' : 'updated'); }
+                catch (error) {
+                    if (data !== undefined) { throw error; }
+                    console.warn('Could not report late reply after comment deletion:', path.basename(reply));
+                }
             }
         });
+        return retained;
     }
 
     private async discardAbandonedStaging(record: ReviewComment, temp: string) {
@@ -599,7 +621,7 @@ export class ReviewCommentStore {
                 // restored journal cannot recreate a subsequently deleted comment.
                 if (await exists(candidate)) { await fs.unlink(candidate); }
                 await fs.unlink(journal);
-                if (oldReply && await exists(oldReply)) { legacy.onLateReply?.(path.basename(oldReply)); }
+                if (oldReply && await exists(oldReply)) { legacy.onLateReply?.(path.basename(oldReply), 'updated'); }
             });
         });
     }

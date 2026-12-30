@@ -94,7 +94,11 @@ exports.run = async () => {
     await assert.rejects(fs.stat(path.join(workspace, '.difftracker')), { code: 'ENOENT' });
     await assert.rejects(fs.stat(ignoreFile), { code: 'ENOENT' });
     draft.comments[0].body = '补充实际例子';
-    await command('create', draft.comments[0]);
+    let createError;
+    view.report = error => { createError = error; };
+    try { await command('create', draft.comments[0]); } finally { delete view.report; }
+    assert.ifError(createError);
+    assert.equal(view.records.length, 1, view.errors.join(', '));
     const item = () => view.getChildren(view.getChildren()[0])[0];
     const first = item().record;
     const firstKey = path.join(workspace, first.id);
@@ -117,7 +121,8 @@ exports.run = async () => {
     await fs.writeFile(agents, savedRules);
     await fs.writeFile(ignoreFile, '# existing project rules\n');
     let exported;
-    if (inner) { view.selectRoot = async () => workspace; }
+    let selectedProject = workspace;
+    if (inner) { view.selectRoot = async () => selectedProject; }
     view.copyText = async value => { exported = value; };
     view.confirmPrivateCopy = async () => false;
     await command('copyInstructions');
@@ -126,6 +131,11 @@ exports.run = async () => {
     await command('copyInstructions');
     assert.ok(exported.includes(view.legacy.directory) && exported.includes(first.id));
     assert.ok(exported.includes('inReplyTo'));
+    // Private storage has no project README to supply missing instructions.
+    assert.match(exported, /explicitly request.*agent session/);
+    assert.match(exported, /confirmedProposal.*preceding revision/);
+    assert.match(exported, /Stop on changed scope, location, revision/);
+    assert.match(exported, /Never overwrite.*delete files.*resolve a comment/);
     delete view.confirmPrivateCopy;
     const legacy = await view.legacy.create(workspace, first.file, first.anchor, '旧批注');
     const oldDir = path.join(workspace, '.vscode', '.difftracker', 'comments');
@@ -138,7 +148,7 @@ exports.run = async () => {
     // workspace memento, preview provider, diff editor, disk and file watchers.
     let action = 'enable', consent = false, choices = 0;
     view.projects.choose = async root => {
-        assert.equal(root, workspace);
+        assert.equal(root, selectedProject);
         choices++;
         return action;
     };
@@ -347,6 +357,26 @@ exports.run = async () => {
     assert.equal(item().record.messages[0].body, '补充实际例子\n保留公式');
     assert.equal(item().record.messages[2].body, '再简洁一点');
     assert.equal(item().record.status, 'reopened');
+    // If storage disappears during a reply edit, only the draft may remain.
+    await command('edit', thread.comments[2]);
+    const interrupted = thread.comments[2];
+    interrupted.body = '先保留草稿';
+    await fs.rename(recordPath, recordPath + '.held');
+    await command('refresh');
+    assert.equal(view.records.length, 0);
+    assert.equal(thread.comments.length, 1);
+    assert.equal(thread.comments[0], interrupted);
+    assert.equal(thread.canReply, false);
+    let unavailable;
+    view.report = e => { unavailable = e; };
+    try { await command('saveEdit', interrupted); } finally { delete view.report; }
+    assert.match(unavailable.message, /changed/);
+    assert.equal(thread.comments[0].body, '先保留草稿');
+    await fs.rename(recordPath + '.held', recordPath);
+    await command('refresh');
+    assert.equal(thread.comments.length, 1, 'do not rebind the draft to a new message');
+    await command('cancelEdit', thread.comments[0]);
+    assert.equal(thread.comments[2].body, '再简洁一点');
     await command('resolve', item());
     assert.equal(thread.state, vscode.CommentThreadState.Resolved);
     await command('edit', thread.comments[0]);
@@ -506,7 +536,16 @@ exports.run = async () => {
     assert.equal(item().record.status, 'review');
     assert.equal(proposalThread.state, vscode.CommentThreadState.Unresolved);
     assert.equal(proposalThread.contextValue, 'diffTrackerActive');
+    const projectEdit = proposalThread.comments[0];
+    await command('edit', projectEdit);
+    projectEdit.body = '项目批注草稿';
+    await assert.rejects(manage('disable'), /Save or cancel/);
+    assert.equal(view.projects.id(workspace), projectId);
+    assert.equal(proposalThread.comments[0], projectEdit);
+    assert.equal(projectEdit.body, '项目批注草稿');
+    await command('cancelEdit', projectEdit);
     await manage('disable');
+    assert.equal(view.threads.has(proposalKey), false);
     assert.equal(view.projects.id(workspace), undefined);
     assert.equal(view.getChildren().length, 0);
     assert.equal(view.watchers.has(store.directory), false);
@@ -539,6 +578,23 @@ exports.run = async () => {
         assert.equal(view.records.length, 0, 'old outer conversation must not be attached to the child root');
         assert.equal(view.threads.size, 0);
         assert.ok(view.errors.some(message => message.includes(staleOuter.id)));
+        // The parent's ownership error blocks that project, not the new root.
+        await assert.rejects(manage('migrate'), /Fix the comment errors/);
+        const privateNote = await view.legacy.create(inner, 'note.tex', nestedAnchor, 'child discussion');
+        selectedProject = inner;
+        view.confirmMove = async (root, count) => root === inner && count === 1;
+        try {
+            await manage('enable');
+            await manage('migrate');
+            const childStore = ReviewCommentStore.forProject(inner);
+            assert.deepEqual((await childStore.load(false)).records, [privateNote]);
+            assert.ok(view.errors.some(message => message.includes(staleOuter.id)));
+            await childStore.delete(privateNote);
+            await manage('disable');
+        } finally {
+            selectedProject = workspace;
+            delete view.confirmMove;
+        }
         assert.deepEqual(await fs.readFile(stalePath), originalBytes);
         assert.equal(await fs.readFile(pendingPath, 'utf8'), pendingBytes);
         await fs.unlink(pendingPath);
