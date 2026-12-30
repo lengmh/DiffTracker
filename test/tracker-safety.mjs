@@ -10202,6 +10202,172 @@ test('ISSUE-120 generated PDF and gzip empty/prefix stages do not create text ba
     }finally{vscode.extensions=previousExtensions;}
 });
 
+for (const final of ['change', 'duplicate create', 'text', 'mixed', 'dirty', 'large']) {
+    test(`ISSUE-123 fresh generator settles before its first durable write (${final})`, async () => {
+        mixedResourceFixture = false;
+        vscodeExcludes = { onlyRecordReviewableText: true };
+        const folder = file('early-' + final);
+        fs.mkdirSync(folder);
+        const target = path.join(folder, 'generated.no-known-suffix');
+        const uri = Uri.file(target);
+        const storage = Uri.file(path.join(folder, 'session'));
+        tracker.storageUri = storage;
+        await tracker.flushPendingPersistence();
+        fs.writeFileSync(target, 'short textual prefix');
+        const gate = pause(path.join(storage.fsPath, 'session-state.tmp.json'), 'write');
+        const creating = tracker.onExternalFileCreatedEvent(uri);
+        const bytes = Buffer.from([0x50, 0x4b, 3, 4, 0, 255]);
+        let timeout;
+        try {
+            await Promise.race([gate.entered, new Promise((_, reject) => {
+                timeout = setTimeout(() => reject(new Error('Creation write not reached')), 5000);
+            })]);
+            await scan(target);
+            assert.equal(pending(target)?.reviewKind, 'text');
+            assert.equal(tracker.getReviewToken(target), undefined);
+            fs.writeFileSync(target, bytes);
+            if (final === 'large') { fs.truncateSync(target, 65 * 1024 * 1024); }
+            if (final === 'duplicate create') { await tracker.onExternalFileCreatedEvent(uri); }
+            else { await scan(target); }
+            // The last notification has already been delivered. A delayed
+            // publication must observe current bytes and policy, not replay it.
+            if (final === 'text') { fs.writeFileSync(target, 'actual text'); }
+            if (final === 'mixed') {
+                vscodeExcludes.onlyRecordReviewableText = false;
+                configurationChanged({ affectsConfiguration: key => key === 'diffTracker.onlyRecordReviewableText' });
+            }
+            if (final === 'dirty') { document(target).isDirty = true; }
+        } finally { clearTimeout(timeout); gate.release(); await creating; }
+        if (final === 'large') { assert.equal(fs.statSync(target).size, 65 * 1024 * 1024); }
+        else if (final === 'text') { assert.equal(disk(target), 'actual text'); }
+        else { assert.deepEqual(fs.readFileSync(target), bytes); }
+        const expected = { text: 'text', mixed: 'opaque', dirty: 'unknown' }[final];
+        if (expected) {
+            assert.equal(pending(target)?.reviewKind, expected);
+            if (final === 'text') { assert.equal(pending(target)?.currentContent, 'actual text'); }
+            assert.equal(tracker.getOriginalContent(target), '');
+            assert.equal(tracker.mayHaveSuppressedResource(target), false);
+            return;
+        }
+        assert.equal(pending(target), undefined);
+        assert.equal(tracker.getOriginalContent(target), undefined);
+        assert.equal(tracker.largeFileReminders.has(target), false);
+        assert.ok(tracker.mayHaveSuppressedResource(target));
+        assert.equal(await tracker.flushPendingPersistence(), true);
+        for (const name of ['session-state.json', 'session-state.last-good.json']) {
+            const saved = JSON.parse(fs.readFileSync(path.join(storage.fsPath, name), 'utf8'));
+            assert.ok(!saved.fileSnapshots.some(([key]) => key === target));
+            assert.ok(!saved.unresolvedBaselineFiles.some(([key]) => key === target));
+        }
+    });
+}
+
+for (const final of ['binary', 'different unknown']) {
+    test(`ISSUE-123 only the same fresh read race may settle as non-text (${final})`, async () => {
+        mixedResourceFixture = false;
+        vscodeExcludes = { onlyRecordReviewableText: true };
+        const target = file('generator-raced-' + final + '.tmp');
+        fs.writeFileSync(target, 'short textual prefix');
+        await tracker.onExternalFileCreatedEvent(Uri.file(target));
+        const gate = pause(target, 'read');
+        const reading = scan(target);
+        const bytes = Buffer.from([0, 255, 65]);
+        try { await gate.entered; fs.writeFileSync(target, bytes); }
+        finally { gate.release(); await reading; }
+        assert.equal(pending(target)?.reviewKind, 'unknown', 'an unstable read cannot discard a visible review');
+        if (final === 'different unknown') {
+            // Identical diagnostics are not proof of ownership.
+            tracker.markFileUnavailable(target, pending(target).unavailableReason);
+        }
+        await scan(target);
+        assert.deepEqual(fs.readFileSync(target), bytes);
+        const filtered = final === 'binary';
+        assert.equal(tracker.mayHaveSuppressedResource(target), filtered);
+        assert.equal(tracker.getOriginalContent(target), filtered ? undefined : '');
+        assert.equal(!!pending(target), !filtered);
+    });
+}
+
+test('ISSUE-123 first commit cannot supersede a newer in-flight read of the generator', async () => {
+    mixedResourceFixture = false;
+    vscodeExcludes = { onlyRecordReviewableText: true };
+    const target = file('generator-latest.tmp');
+    tracker.storageUri = Uri.file(file('generator-latest-storage'));
+    await tracker.flushPendingPersistence();
+    fs.writeFileSync(target, 'prefix');
+    const gate = pause(path.join(tracker.storageUri.fsPath, 'session-state.tmp.json'), 'write');
+    const creating = tracker.onExternalFileCreatedEvent(Uri.file(target));
+    let reading, read;
+    try {
+        await gate.entered;
+        await scan(target);
+        fs.writeFileSync(target, Buffer.from([0, 255, 41]));
+        await tracker.onExternalFileCreatedEvent(Uri.file(target));
+        fs.writeFileSync(target, 'latest contents');
+        read = pause(target, 'read');
+        reading = scan(target);
+        await read.entered;
+        gate.release();
+        await creating;
+        assert.notEqual(pending(target)?.currentContent, 'latest contents', 'only the latest reader may publish');
+    } finally {
+        gate.release();
+        read?.release();
+        await Promise.all([reading, creating]);
+    }
+    assert.equal(pending(target)?.currentContent, 'latest contents');
+    assert.ok(tracker.getReviewToken(target));
+    assert.equal(disk(target), 'latest contents');
+});
+
+for (const phase of ['writing', 'committed']) {
+    test(`ISSUE-123 delayed duplicate prefix cannot recreate a filtered generator (${phase})`, async () => {
+        mixedResourceFixture = false;
+        vscodeExcludes = { onlyRecordReviewableText: true };
+        const target = file('duplicate-prefix-' + phase + '.tmp');
+        const uri = Uri.file(target);
+        tracker.storageUri = Uri.file(file('duplicate-prefix-storage'));
+        await tracker.flushPendingPersistence();
+        fs.writeFileSync(target, 'prefix');
+        const gate = pause(path.join(tracker.storageUri.fsPath, 'session-state.tmp.json'), 'write');
+        const creating = tracker.onExternalFileCreatedEvent(uri);
+        const read = tracker.readFileSnapshot;
+        const delayed = pause(target, 'afterSnapshot');
+        const bytes = Buffer.from([0, 255, 45]);
+        let duplicate;
+        try {
+            await gate.entered;
+            if (phase === 'committed') { gate.release(); await creating; }
+            await scan(target);
+            assert.equal(pending(target)?.reviewKind, 'text');
+            tracker.readFileSnapshot = async function (resource) {
+                const snapshot = await read.call(this, resource);
+                await boundary(resource.fsPath, 'afterSnapshot');
+                return snapshot;
+            };
+            duplicate = tracker.onExternalFileCreatedEvent(uri);
+            await delayed.entered;
+            fs.writeFileSync(target, bytes);
+            await scan(target);
+            gate.release();
+            await creating;
+            assert.equal(pending(target), undefined);
+        } finally {
+            gate.release();
+            delayed.release();
+            await Promise.all([creating, duplicate]);
+            tracker.readFileSnapshot = read;
+        }
+        assert.deepEqual(fs.readFileSync(target), bytes);
+        assert.equal(tracker.getOriginalContent(target), undefined);
+        assert.ok(tracker.mayHaveSuppressedResource(target));
+        assert.equal(pending(target), undefined, 'a delayed prefix cannot publish after a newer stable observation');
+        assert.equal(await tracker.flushPendingPersistence(), true);
+        const saved = JSON.parse(fs.readFileSync(path.join(tracker.storageUri.fsPath, 'session-state.json'), 'utf8'));
+        assert.ok(!saved.unresolvedBaselineFiles.some(([key]) => key === target));
+    });
+}
+
 test('ISSUE-123 fresh text-only generated resources are reclassified when stable non-text appears',async()=>{
     mixedResourceFixture=false;
     vscodeExcludes={onlyRecordReviewableText:true};

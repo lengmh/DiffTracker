@@ -387,6 +387,7 @@ interface FreshTextOnlyAdmission {
     current: () => boolean;
     exactCreation: boolean;
     unknown?: UnknownReviewToken;
+    racedReview?: UnknownReviewToken;
     deferredAfter?: BaselineTransaction;
 }
 
@@ -399,6 +400,7 @@ interface RuntimeCreationPublication {
     batch?: DirectoryCreationBatch;
     preserveUnresolved?: boolean;
     textAdmission?: FreshTextOnlyAdmission;
+    recheckAfterCommit?: boolean;
 }
 
 interface DirectoryCreationBatch {
@@ -10413,7 +10415,7 @@ export class DiffTracker {
         return reason === 'Binary content is unsupported' || reason === 'Binary baseline content is unsupported';
     }
 
-    private markFileUnavailable(filePath: string, reason: string): void {
+    private markFileUnavailable(filePath: string, reason: string, freshReadRace?: FreshTextOnlyAdmission): void {
         filePath = this.canonicalTrackingPath(filePath);
         if (reason === readRaceReason && this.onlyRecordReviewableText() &&
             !this.hasCapturedBaseline(filePath) && !this.trackedChanges.has(filePath) &&
@@ -10460,6 +10462,7 @@ export class DiffTracker {
             reviewReason: effectiveReason,
             changes: previous?.changes ?? [], timestamp: new Date(), unavailableReason: effectiveReason
         });
+        if (freshReadRace) { freshReadRace.racedReview = this.getUnknownReviewToken(filePath); }
         this.emitTrackChangesEvent({ changedFiles: [filePath] });
     }
 
@@ -10586,21 +10589,38 @@ export class DiffTracker {
         filePath: string, state: CurrentFileState, identity?: fs.BigIntStats
     ): boolean {
         const admission = this.freshTextOnlyAdmissions.get(filePath);
-        if (!admission || (!this.isLargeFileState(state) && !this.isStableUnsupportedState(state) &&
+        const readRace = state.kind === 'unavailable' && state.reason === readRaceReason;
+        if (!admission || (!readRace && !this.isLargeFileState(state) && !this.isStableUnsupportedState(state) &&
             state.kind !== 'missing')) { return false; }
-        if (this.runtimeCreationPublications.has(filePath) || !this.canRetireFreshAdmission(filePath, admission, true)) { return false; }
+        if (!this.canRetireFreshAdmission(filePath, admission, true)) { return false; }
         // Never classify from a stale read, including same-size/same-mtime
         // replacements. Missing is eligible only for a fresh exact Unknown,
         // not for a normal durably accepted absent-file sentinel.
         if (state.kind === 'missing') {
             if (!admission.unknown || !this.confirmFreshAdmissionMissing(filePath, admission)) { return false; }
-        } else if (!identity || !this.sameStableObservedFileIdentity(filePath, identity)) { return false; }
+        } else if (!readRace && (!identity || !this.sameStableObservedFileIdentity(filePath, identity))) { return false; }
         const review = this.trackedChanges.get(filePath);
         if (admission.unknown) {
             if (this.hasCapturedBaseline(filePath) || !this.matchesUnknownReview(admission.unknown)) { return false; }
         } else if (this.fileSnapshots.get(filePath) !== '' || this.unresolvedBaselineFiles.has(filePath) ||
-            (review && (review.reviewKind !== 'text' || review.baselineExists !== false || review.originalContent !== ''))) {
+            (review && !this.matchesUnknownReview(admission.racedReview) &&
+                (review.reviewKind !== 'text' || review.baselineExists !== false || review.originalContent !== ''))) {
             return false;
+        }
+        const publication = this.runtimeCreationPublications.get(filePath);
+        if (publication) {
+            // The provisional sentinel cannot be removed or acted on. Let its
+            // owner reread after commit instead of stranding an opaque review.
+            if (!admission.exactCreation || publication.batch || publication.preserveUnresolved ||
+                publication.textAdmission !== admission || !publication.current()) { return false; }
+            publication.recheckAfterCommit = true;
+            return true;
+        }
+        if (readRace) {
+            // An unstable read is never evidence for removal. Only this exact
+            // Unknown may be retired by a later, independently stable read.
+            if (!admission.unknown) { this.markFileUnavailable(filePath, readRaceReason, admission); }
+            return true;
         }
         if (this.baselineTransaction) {
             // Never mutate a different user's in-flight baseline transaction.
@@ -12265,6 +12285,15 @@ export class DiffTracker {
                 }
                 return;
             }
+            // A second create for the same fresh absence sentinel is a read,
+            // not new absence proof. Order it with changes and post-commit
+            // reads so a delayed prefix cannot resurrect a filtered generator.
+            if (!scanEvent && !observeStopped && !directoryObservation && !persistenceBudget &&
+                this.fileSnapshots.get(filePath) === '' && !this.baselineExistingFiles.has(filePath) &&
+                this.freshTextOnlyAdmissions.get(filePath)?.exactCreation) {
+                await this.readFileAndUpdate(filePath, uri, creationIsCurrent);
+                return;
+            }
             const creationIsUnproven = () => scanEvent || (directoryObservation && !this.hasObservedCreation(filePath) &&
                 !this.hasCapturedBaseline(filePath) && !this.largeFileReminders.has(filePath));
             const retainUnprovenCreation = () => {
@@ -12424,6 +12453,15 @@ export class DiffTracker {
                 } else if (!(publication
                     ? await this.completeRuntimeCreationPublication(publication,epoch,observeStopped)
                     : await this.completeRuntimeBaseline(epoch, observeStopped))) {
+                    return;
+                } else if (publication?.recheckAfterCommit && publication.committed) {
+                    // A duplicate create may have replaced activeCreations. The
+                    // committed publication still owns its exact creation proof.
+                    const current = () => this.isRecording && this.fileSnapshots === publication.snapshots &&
+                        !this.runtimeCreationPublications.has(filePath) && !publication.revoked && publication.current();
+                    if (!this.pendingSnapshotReads.has(filePath)) {
+                        await this.readFileAndUpdate(filePath, uri, current);
+                    }
                     return;
                 } else if (state.kind === 'unavailable' &&
                     state.reason === readRaceReason) {
