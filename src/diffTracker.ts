@@ -10644,7 +10644,7 @@ export class DiffTracker {
         filePath: string, state: CurrentFileState, identity?: fs.BigIntStats
     ): boolean {
         const admission = this.freshTextOnlyAdmissions.get(filePath);
-        const readRace = state.kind === 'unavailable' && state.reason === readRaceReason;
+        let readRace = state.kind === 'unavailable' && state.reason === readRaceReason;
         if (!admission || (!readRace && !this.isLargeFileState(state) && !this.isStableUnsupportedState(state) &&
             state.kind !== 'missing')) { return false; }
         if (!this.canRetireFreshAdmission(filePath, admission, true)) { return false; }
@@ -10653,7 +10653,12 @@ export class DiffTracker {
         // not for a normal durably accepted absent-file sentinel.
         if (state.kind === 'missing') {
             if (!admission.unknown || !this.confirmFreshAdmissionMissing(filePath, admission)) { return false; }
-        } else if (!readRace && (!identity || !this.sameStableObservedFileIdentity(filePath, identity))) { return false; }
+        } else if (!readRace && (!identity || !this.sameStableObservedFileIdentity(filePath, identity))) {
+            // Both provider stats may see the final bytes if the generator
+            // wrote after our identity probe but before the first async stat.
+            // Keep the fresh review uncertain until an independent stable read.
+            readRace = true;
+        }
         const review = this.trackedChanges.get(filePath);
         if (admission.unknown) {
             if (this.hasCapturedBaseline(filePath) || !this.matchesUnknownReview(admission.unknown)) { return false; }

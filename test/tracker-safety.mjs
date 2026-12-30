@@ -10417,6 +10417,34 @@ for (const final of ['binary', 'different unknown']) {
     });
 }
 
+for (const first of ['create', 'change']) {
+    for (const next of ['read', 'duplicate create']) {
+        test(`ISSUE-123 generator changes before the first async stat (${first}, ${next})`, async () => {
+            mixedResourceFixture = false;
+            vscodeExcludes = { onlyRecordReviewableText: true };
+            const target = file('generator.no-known-suffix'), uri = Uri.file(target);
+            fs.writeFileSync(target, 'short textual prefix');
+            if (first === 'create') { await tracker.onExternalFileCreatedEvent(uri); }
+            else { await scan(target); }
+            assert.equal(pending(target)?.reviewKind, first === 'create' ? 'text' : 'unknown');
+            // The watcher saw the prefix, but both provider stats see the final bytes.
+            const gate = pause(target, 'stat');
+            const reading = scan(target);
+            const bytes = Buffer.from([0x50, 0x4b, 3, 4, 0, 255]);
+            try { await gate.entered; fs.writeFileSync(target, bytes); }
+            finally { gate.release(); await reading; }
+            assert.equal(pending(target)?.reviewKind, 'unknown');
+            assert.equal(tracker.mayHaveSuppressedResource(target), false);
+            if (next === 'duplicate create') { await tracker.onExternalFileCreatedEvent(uri); }
+            else { await scan(target); }
+            assert.equal(pending(target), undefined);
+            assert.equal(tracker.getOriginalContent(target), undefined);
+            assert.ok(tracker.mayHaveSuppressedResource(target));
+            assert.deepEqual(fs.readFileSync(target), bytes);
+        });
+    }
+}
+
 test('ISSUE-123 first commit cannot supersede a newer in-flight read of the generator', async () => {
     mixedResourceFixture = false;
     vscodeExcludes = { onlyRecordReviewableText: true };
