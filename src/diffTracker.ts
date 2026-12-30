@@ -25,7 +25,7 @@ import { fileURLToPath } from 'url';
 import ignore, { Ignore } from 'ignore';
 import { canKeepAcrossGitBranches, compareGitContexts, GitContextSnapshot } from './gitContext';
 import { asciiCaseFold, detectLocalPathCaseSensitivity, PathIdentityWorkBudget, resolveRelativePathIdentity, sameExistingDirectoryEntry } from './utils/pathIdentity';
-import { cachedExclusionDirectoryCaseSensitivity, CanonicalMonitoringScope, configuredScopeExplicitlyExcludesPath, configuredScopeExplicitlyExcludesSubtree, createLegacyEffectiveScope, detectScopeExpansion, EffectiveMonitoringScope, evaluateConfiguredScope, isCommentStorageCandidate, isHardUnmonitorableRelativePath, isInOuterCommentStorage, validateAndCanonicalizeScope, WorkspaceRootIdentity } from './monitoringScope';
+import { cachedExclusionDirectoryCaseSensitivity, CanonicalMonitoringScope, configuredScopeExplicitlyExcludesPath, configuredScopeExplicitlyExcludesSubtree, createLegacyEffectiveScope, detectScopeExpansion, EffectiveMonitoringScope, evaluateConfiguredScope, isCommentStorageCandidate, isHardUnmonitorableRelativePath, isInOuterCommentStorage, sameCommentDirectory, validateAndCanonicalizeScope, WorkspaceRootIdentity } from './monitoringScope';
 
 export type { ReviewKind } from './sessionState';
 
@@ -1098,6 +1098,7 @@ export class DiffTracker {
     private importedDirectoryResumePromise?: Promise<void>;
     private ignoreMatchers = new Map<string, Ignore>();
     private ignoreRefreshVersion = 0;
+    private lastOrdinaryIgnoreRefresh = 0;
     private publishedIgnoreVersion?: number;
     private ignoreRefreshPromise: Promise<void> = Promise.resolve();
     private ignoreFingerprint?: string;
@@ -3290,8 +3291,7 @@ export class DiffTracker {
         const directory = name === '.difftracker' ? uri.fsPath : path.dirname(uri.fsPath);
         if (asciiCaseFold(path.basename(directory)) !== '.difftracker') { return false; }
         const project = path.dirname(directory);
-        return this.getSupportedWorkspaceFolders().some(folder => folder.uri.fsPath === project ||
-            (path.relative(folder.uri.fsPath, project) === '' && sameExistingDirectoryEntry(folder.uri.fsPath, project) === true));
+        return this.getSupportedWorkspaceFolders().some(folder => sameCommentDirectory(folder.uri.fsPath, project));
     }
 
     private dispatchExternalEvent(uri: vscode.Uri, kind: 'change' | 'create' | 'delete', epoch: number, reconcileDirectory = false): void {
@@ -3315,7 +3315,7 @@ export class DiffTracker {
         } else if (this.ordinaryIgnorePolicyAffectsCoverage() && this.isCommentOwnershipEvent(uri, kind)) {
             // A previously hidden .gitignore may now govern ordinary files.
             // Only a real change in the rebuilt fingerprint retires coverage.
-            this.refreshIgnoreMatchersAfterLivePolicyChange();
+            this.refreshIgnoreMatchersAfterLivePolicyChange('commentOwnership');
         }
         if (this.deferMissingDirectoryRetirementEvent(uri,kind)) { return; }
         if (this.restoringEpoch === epoch) {
@@ -4765,9 +4765,12 @@ export class DiffTracker {
             .sort((left, right) => left.uri.localeCompare(right.uri) || left.name.localeCompare(right.name));
     }
 
-    private inOuterCommentStorage(folder: vscode.WorkspaceFolder, relative: string): boolean {
+    private inOuterCommentStorage(
+        folder: vscode.WorkspaceFolder, relative: string, ownership: 'managed' | 'possible' = 'managed',
+        identityBudget?: PathIdentityWorkBudget
+    ): boolean {
         return isInOuterCommentStorage(folder.uri.fsPath, relative,
-            () => this.getSupportedWorkspaceFolders().map(root => root.uri.fsPath));
+            () => this.getSupportedWorkspaceFolders().map(root => root.uri.fsPath), ownership, identityBudget);
     }
 
     private workspaceRootIdentityForFolder(folder: vscode.WorkspaceFolder): WorkspaceRootIdentity {
@@ -5302,16 +5305,55 @@ export class DiffTracker {
         return matched;
     }
 
+    private hasEstablishedTrackingKey(filePath: string): boolean {
+        return this.fileSnapshots.has(filePath) || this.opaqueBaselineFiles.has(filePath) ||
+            this.unresolvedBaselineFiles.has(filePath) || this.largeFileReminders.has(filePath);
+    }
+
+    // A nested comment folder may be opened under another spelling. Keep
+    // ordinary neighbors on one key without reassigning a restored baseline.
+    private commentWorkspaceAlias(
+        filePath: string, owner: vscode.WorkspaceFolder, identityBudget?: PathIdentityWorkBudget
+    ): string {
+        if (!/[\\/]\.difftracker[\\/]/i.test(filePath)) { return filePath; }
+        let length = owner.uri.fsPath.length;
+        let result = filePath;
+        for (const folder of this.getSupportedWorkspaceFolders()) {
+            const root = folder.uri.fsPath;
+            if (filePath[root.length] !== path.sep) { continue; }
+            const prefix = filePath.slice(0, root.length);
+            if (prefix === root || asciiCaseFold(prefix) !== asciiCaseFold(root)) { continue; }
+            const alias = root + filePath.slice(root.length);
+            const known = this.hasEstablishedTrackingKey(alias);
+            if (!known && root.length <= length) { continue; }
+            // Never bypass a link or a hard boundary by changing the root first.
+            if (!sameCommentDirectory(prefix, root) || this.validateResourceTarget(filePath, identityBudget) ||
+                this.validateResourceTarget(alias, identityBudget)) { continue; }
+            if (known) { return alias; }
+            result = alias;
+            length = root.length;
+        }
+        return result;
+    }
+
     private canonicalTrackingPath(
         filePath: string,
         preserveStoredKey = false,
         identityBudget?: PathIdentityWorkBudget
     ): string {
         // Already-established keys are stable for the life of their baseline.
-        if (!preserveStoredKey && (this.fileSnapshots.has(filePath) || this.opaqueBaselineFiles.has(filePath) ||
-            this.unresolvedBaselineFiles.has(filePath) || this.largeFileReminders.has(filePath))) { return filePath; }
-        const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath));
+        if (!preserveStoredKey && this.hasEstablishedTrackingKey(filePath)) { return filePath; }
+        let folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath));
         if (!folder || folder.uri.scheme !== 'file') { return filePath; }
+        if (!preserveStoredKey) {
+            const alias = this.commentWorkspaceAlias(filePath, folder, identityBudget);
+            if (alias !== filePath) {
+                if (this.hasEstablishedTrackingKey(alias)) { return alias; }
+                folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(alias));
+                if (!folder || folder.uri.scheme !== 'file') { return filePath; }
+                filePath = alias;
+            }
+        }
         const identity = this.workspaceRootIdentityForFolder(folder);
         if (typeof identity.caseSensitive !== 'boolean') { return filePath; }
         const relative = path.relative(folder.uri.fsPath, filePath);
@@ -8143,9 +8185,9 @@ export class DiffTracker {
         });
     }
 
-    private refreshIgnoreMatchersAfterLivePolicyChange(): void {
+    private refreshIgnoreMatchersAfterLivePolicyChange(source: 'ordinary' | 'commentOwnership' = 'ordinary'): void {
         const epoch = this.sessionEpoch;
-        void this.refreshIgnoreMatchers().catch(error => {
+        void this.refreshIgnoreMatchers(undefined, source).catch(error => {
             // Invalidation means this refresh no longer owns policy publication
             // (for example, an enclosing scope transaction was superseded).
             // That path must roll back through its own transaction, not pause an
@@ -8166,8 +8208,12 @@ export class DiffTracker {
         });
     }
 
-    private async refreshIgnoreMatchers(identityEvidence?: PathIdentityWorkBudget): Promise<void> {
-        let latest = this.loadIgnoreMatchers(++this.ignoreRefreshVersion, identityEvidence);
+    private async refreshIgnoreMatchers(
+        identityEvidence?: PathIdentityWorkBudget, source: 'ordinary' | 'commentOwnership' = 'ordinary'
+    ): Promise<void> {
+        const version = ++this.ignoreRefreshVersion;
+        if (source === 'ordinary') { this.lastOrdinaryIgnoreRefresh = version; }
+        let latest = this.loadIgnoreMatchers(version, identityEvidence);
         this.ignoreRefreshPromise = latest;
         while (true) {
             try {
@@ -9577,7 +9623,7 @@ export class DiffTracker {
         const hardBoundaryPath = this.toPosixPath(path.relative(folder.uri.fsPath, uri.fsPath));
         const rootIdentity = this.workspaceRootIdentityForFolder(folder);
         if (typeof rootIdentity.caseSensitive !== 'boolean') { return true; }
-        if (this.inOuterCommentStorage(folder, hardBoundaryPath)) { return true; }
+        if (this.inOuterCommentStorage(folder, hardBoundaryPath, 'managed', identityBudget)) { return true; }
         let hardBoundaryDirectory = directory;
         if (!hardBoundaryDirectory &&
             !isHardUnmonitorableRelativePath(hardBoundaryPath, rootIdentity, false, identityBudget) &&
@@ -9800,7 +9846,8 @@ export class DiffTracker {
         if (!this.isCurrentEpoch(epoch)) { return; }
 
         const scanFingerprint = this.ignoreFingerprint;
-        const scanIgnoreVersion = this.ignoreRefreshVersion;
+        const scanIgnoreVersion = this.lastOrdinaryIgnoreRefresh;
+        const scanPolicyRevision = this.ignorePolicyRevision;
         const wholeWorkspacePreparationBudget =
             this.effectiveMonitoringScope.kind === 'configured' &&
             this.effectiveMonitoringScope.mode === 'wholeWorkspace'
@@ -9972,7 +10019,15 @@ export class DiffTracker {
             // same durable budget before the baseline can cross the Ready barrier.
             this.synchronizeCandidateUnresolvedBudget(wholeWorkspacePersistenceBudget);
         }
-        this.scanCoverage = scanIgnoreVersion === this.ignoreRefreshVersion ? scanFingerprint : undefined;
+        // An ownership notification alone need not invalidate unrelated files.
+        // Ordinary refreshes and even transient changes of policy still do.
+        if (scanIgnoreVersion === this.lastOrdinaryIgnoreRefresh && this.publishedIgnoreVersion !== this.ignoreRefreshVersion) {
+            await this.ignoreRefreshPromise;
+            if (!this.isCurrentEpoch(epoch)) { return; }
+        }
+        this.scanCoverage = scanIgnoreVersion === this.lastOrdinaryIgnoreRefresh &&
+            scanPolicyRevision === this.ignorePolicyRevision && this.publishedIgnoreVersion === this.ignoreRefreshVersion
+            ? scanFingerprint : undefined;
         await this.completeBaseline(epoch, transaction, wholeWorkspacePersistenceBudget);
     }
 
@@ -11016,11 +11071,13 @@ export class DiffTracker {
         // A project manifest can disappear offline. The ordinary ignore
         // fingerprint cannot prove absence inside a previously hidden store.
         // An actual file creation remains independent evidence.
-        if (/[\\/]\.difftracker[\\/]/i.test(filePath) && this.getSupportedWorkspaceFolders().some(folder =>
-            isCommentStorageCandidate(this.toPosixPath(path.relative(folder.uri.fsPath, filePath))))) {
-            return true;
+        const folder = this.owningWorkspaceFolderForTraversal(filePath);
+        if (folder && /[\\/]\.difftracker[\\/]/i.test(filePath)) {
+            const relative = this.toPosixPath(path.relative(folder.uri.fsPath, filePath));
+            if (isCommentStorageCandidate(relative, folder.uri.fsPath) ||
+                this.inOuterCommentStorage(folder, relative, 'possible')) { return true; }
         }
-        const owner=this.owningWorkspaceFolderForTraversal(filePath)?.uri.toString();
+        const owner = folder?.uri.toString();
         for (let current = filePath; ; current = path.dirname(current)) {
             const event = this.restoreEvents.get(current);
             if (event && this.queuedEventNeedsObservation(event)) { return true; }
@@ -13810,7 +13867,7 @@ export class DiffTracker {
         let target: fs.Stats | undefined;
         try { target = fs.lstatSync(filePath); }
         catch (error) { if (!isFileNotFound(error)) { return 'Cannot verify the resource workspace boundary; action blocked'; } }
-        if (this.inOuterCommentStorage(folder, relativePath) || isHardUnmonitorableRelativePath(
+        if (this.inOuterCommentStorage(folder, relativePath, 'managed', identityBudget) || isHardUnmonitorableRelativePath(
             relativePath,
             rootIdentity,
             target?.isDirectory() ?? false,

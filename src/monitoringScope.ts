@@ -624,41 +624,93 @@ function commentStoragePrefix(parts: string[], rootCaseSensitive: boolean): stri
     return lock || file ? '.vscode/.difftracker/comments/' + name : undefined;
 }
 
+// On case-folding mounts realpath can retain the requested spelling. Matching
+// device and inode prove a directory alias, but not two hard-linked file names.
+function sameCommentEntry(
+    left: string, right: string, directory: boolean,
+    budget?: PathIdentityWorkBudget, runtime?: PathIdentityRuntimeContext
+): boolean | undefined {
+    if (left === right) { return true; }
+    try {
+        const a = fs.lstatSync(left, { bigint: true });
+        const b = fs.lstatSync(right, { bigint: true });
+        if (directory && (!a.isDirectory() || !b.isDirectory())) { return false; }
+        if (!directory && (!a.isFile() || !b.isFile())) { return false; }
+        if (a.ino === 0n || b.ino === 0n) { return sameExistingDirectoryEntry(left, right); }
+        if (a.dev !== b.dev || a.ino !== b.ino) { return false; }
+        if (directory || (a.nlink === 1n && b.nlink === 1n)) { return true; }
+
+        // A second link may be elsewhere. Resolve the two names in their shared
+        // parent, reusing the bounded lookup rather than folding hard links.
+        const context = runtime ?? (budget ? undefined : createPathIdentityRuntimeContext());
+        const lookup = (file: string) => resolveRelativePathIdentity(
+            path.dirname(file), path.basename(file), false, budget, context
+        );
+        const first = lookup(left), second = lookup(right);
+        if (!first.verifiedPrefixLength || !second.verifiedPrefixLength) { return undefined; }
+        return first.identity === second.identity;
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        return code === 'ENOENT' || code === 'ENOTDIR' ? false : undefined;
+    }
+}
+
+/** @internal Only a verified directory alias may redirect a workspace lookup. */
+export function sameCommentDirectory(left: string, right: string): boolean {
+    return sameCommentEntry(left, right, true) === true;
+}
+
+function matchesCommentStorage(
+    root: string, parts: string[], storage: string,
+    budget?: PathIdentityWorkBudget, runtime?: PathIdentityRuntimeContext
+): boolean {
+    // At most four protocol components. Check each variant in its actual parent.
+    return storage.split('/').every((name, index) => {
+        if (parts[index] === name) { return true; }
+        const parent = path.join(root, ...parts.slice(0, index));
+        const directory = index < 3 || name.endsWith('.locks');
+        // Inconclusive identity cannot prove a separate ordinary file.
+        return sameCommentEntry(path.join(parent, parts[index]), path.join(parent, name), directory, budget, runtime) !== false;
+    });
+}
+
 /** @internal Candidate for a previous exclusion, not evidence of current ownership. */
-export function isCommentStorageCandidate(relativePath: string): boolean {
+export function isCommentStorageCandidate(relativePath: string, rootPath?: string): boolean {
     const parts = normalizeRelativeParts(relativePath);
-    return parts.length > 1 && !!commentStoragePrefix(parts, false);
+    const storage = parts.length > 1 && commentStoragePrefix(parts, false);
+    return !!storage && (!rootPath || matchesCommentStorage(rootPath, parts, storage));
 }
 
 /** @internal A nested workspace folder changes rule ownership, not storage ownership. */
 export function isInOuterCommentStorage(
     rootPath: string | undefined,
     relativePath: string,
-    roots: readonly WorkspaceRootIdentity[] | (() => readonly string[])
+    roots: readonly WorkspaceRootIdentity[] | (() => readonly string[]),
+    ownership: 'managed' | 'possible' = 'managed',
+    budget?: PathIdentityWorkBudget, runtime?: PathIdentityRuntimeContext
 ): boolean {
     // Most roots cannot be inside either layout. Avoid resolving other roots or
     // probing the filesystem for each ordinary file. Never search disk ancestors.
     if (!rootPath || !/(?:^|[\\/])\.(?:difftracker|vscode)(?:[\\/]|$)/i.test(rootPath)) { return false; }
     const candidates = typeof roots === 'function' ? roots() : roots;
+    const nested = path.resolve(rootPath).split(path.sep).filter(Boolean);
     for (const candidate of candidates) {
         const outer = typeof candidate === 'string' ? candidate : localRootPath(candidate);
-        if (!outer) { continue; }
-        const prefix = path.relative(outer, rootPath);
-        if (!prefix || path.isAbsolute(prefix) || prefix === '..' || prefix.startsWith('..' + path.sep)) { continue; }
-        const parts = prefix.split(path.sep).concat(normalizeRelativeParts(relativePath));
+        if (!outer || outer === rootPath) { continue; }
+        // Compare the two project roots, not just the final directory: an
+        // intermediate link from an unrelated project can lead to that directory.
+        const depth = path.resolve(outer).split(path.sep).filter(Boolean).length;
+        if (depth >= nested.length) { continue; }
+        const prefix = nested.slice(depth);
+        const parts = prefix.concat(normalizeRelativeParts(relativePath));
         const storage = commentStoragePrefix(parts, false);
         if (!storage) { continue; }
-        // On Windows path.relative may fold even distinct case-sensitive roots.
-        const projected = path.join(outer, prefix);
-        if (projected !== rootPath && sameExistingDirectoryEntry(projected, rootPath) !== true) { continue; }
-        // Verify each case variant in its actual parent. These direct lookups
-        // cover at most four protocol components and never enumerate entries.
-        const matches = storage.split('/').every((name, index) => {
-            if (parts[index] === name) { return true; }
-            const parent = path.join(outer, ...parts.slice(0, index));
-            return sameExistingDirectoryEntry(path.join(parent, parts[index]), path.join(parent, name)) === true;
-        });
-        if (matches && isManagedProject(outer)) { return true; }
+        const project = path.resolve(rootPath, ...prefix.map(() => '..'));
+        const possible = ownership === 'possible';
+        if ((sameCommentEntry(outer, project, true) ?? possible) &&
+            matchesCommentStorage(outer, parts, storage, budget, runtime) && (possible || isManagedProject(outer))) {
+            return true;
+        }
     }
     return false;
 }
@@ -692,7 +744,7 @@ export function isHardUnmonitorableRelativePath(
         // A missing or linked protocol spelling must not hide a distinct file.
         // Even after enumeration stops, direct lookup can distinguish the two.
         if ((resolved.unavailable || canonical.unavailable) &&
-            sameExistingDirectoryEntry(path.join(rootPath, target), path.join(rootPath, storage)) !== false) {
+            matchesCommentStorage(rootPath, parts, storage, workBudget, lookupContext)) {
             return true;
         }
     }
@@ -958,7 +1010,7 @@ export function evaluateConfiguredScope(
     // reuses it. Preparation continues to use only the caller-owned workBudget.
     const runtimeContext = workBudget ? undefined : createPathIdentityRuntimeContext();
     const rootPath = localRootPath(root);
-    if (isInOuterCommentStorage(rootPath, rel, scope.roots) ||
+    if (isInOuterCommentStorage(rootPath, rel, scope.roots, 'managed', workBudget, runtimeContext) ||
         isHardUnmonitorableRelativePath(rel, root, directory, workBudget, runtimeContext)) {
         return { monitored: false, source: 'hardBoundary' };
     }

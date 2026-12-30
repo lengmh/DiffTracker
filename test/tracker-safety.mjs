@@ -7173,6 +7173,50 @@ for (const policy of ['rules', 'legacy']) {
                 }
             }));
     }
+    for (const change of ['managed only', 'pending refresh', 'ordinary refresh', 'changed and restored']) {
+        test(`COMMENT-POLICY ${policy} project activation during initial scan: ${change}`, () =>
+            withCommentWorkspace(policy, undefined, async ({ project, storage, initializeProject }) => {
+                const source = path.join(project, 'chapter.tex'), added = path.join(project, 'offline.txt');
+                listedFiles = [Uri.file(source)];
+                const read = pause(source, 'read');
+                assert.ok(tracker.startRecording());
+                await read.entered;
+                const fingerprint = tracker.ignoreFingerprint;
+                try {
+                    await initializeProject(project);
+                    const store = path.join(project, '.difftracker');
+                    listedIgnores = [Uri.file(path.join(store, '.gitignore'))];
+                    if (change === 'ordinary refresh') { await tracker.refreshIgnoreMatchers(); }
+                    if (change === 'changed and restored') {
+                        vscodeExcludes['files.exclude'] = { 'unrelated.txt': true };
+                        emitWatcher('create', Uri.file(store));
+                        await tracker.ignoreRefreshPromise;
+                        assert.notEqual(tracker.ignoreFingerprint, fingerprint);
+                        vscodeExcludes['files.exclude'] = {};
+                    }
+                    emitWatcher('create', Uri.file(path.join(store, 'comments')));
+                    emitWatcher('create', Uri.file(path.join(store, 'manifest.json')));
+                    emitWatcher('create', listedIgnores[0]);
+                    if (change !== 'pending refresh') { await tracker.ignoreRefreshPromise; }
+                    assert.equal(tracker.ignoreFingerprint, fingerprint);
+                } finally { read.release(); }
+                await waitUntil(() => tracker.getBaselineState() === 'ready', 5000);
+                assert.ok(await tracker.flushPendingPersistence());
+                await tracker.dispose();
+                fs.writeFileSync(added, 'created offline');
+                listedFiles.push(Uri.file(added));
+                tracker = new DiffTracker(storage);
+                assert.equal(await tracker.restorePersistedState(), 'restored');
+                if (change === 'managed only' || change === 'pending refresh') {
+                    assert.equal(tracker.getOriginalContent(added), '');
+                    assert.equal(pending(added)?.currentContent, 'created offline');
+                } else {
+                    assert.equal(pending(added)?.reviewKind, 'unknown');
+                    assert.equal(tracker.getOriginalContent(added), undefined);
+                }
+            }));
+    }
+
     test(`COMMENT-POLICY ${policy} reloads ordinary ignores when a nested store loses ownership`, () =>
         withCommentWorkspace(policy, '.difftracker', async ({ project, start }) => {
             const nested = path.join(project, '.difftracker');
@@ -7196,24 +7240,85 @@ for (const policy of ['rules', 'legacy']) {
         }));
 }
 
+test('COMMENT-POLICY one ordinary review across overlapping roots, Recheck and reload', () =>
+    withCommentWorkspace('wholeWorkspace', '.vscode/.difftracker/comments', async ({ project, storage, start }) => {
+        const { validateAndCanonicalizeScope } = require('../out/monitoringScope.js');
+        const folders = vscode.workspace.workspaceFolders;
+        const alternate = path.join(path.dirname(project), path.basename(project).toUpperCase());
+        const owner = fs.existsSync(alternate) ? alternate : project;
+        const legacy = path.join(owner, '.vscode/.difftracker/comments');
+        fs.writeFileSync(path.join(project, '.difftracker/comments/C12345678.json'), 'comment');
+        const note = path.join(legacy, 'notes.md');
+        const fromOuter = path.join(project, '.vscode/.difftracker/comments/notes.md');
+        folders.splice(0, 1, { name: 'nested', uri: Uri.file(legacy) },
+            { name: 'threads', uri: Uri.file(path.join(owner, '.difftracker/comments')) },
+            { name: 'data', uri: Uri.file(path.join(owner, '.difftracker')) });
+        await tracker.dispose();
+        tracker = new DiffTracker(storage);
+        const scope = validateAndCanonicalizeScope({ mode: 'wholeWorkspace', includes: [], excludes: [] },
+            tracker.currentWorkspaceRootIdentities());
+        assert.ok(scope.ok, JSON.stringify(scope.errors));
+        tracker.effectiveMonitoringScope = { kind: 'configured', ...scope.scope };
+        await start();
+        fs.writeFileSync(fromOuter, 'edited notes');
+        const verify = () => {
+            assert.equal(tracker.getOriginalContent(fromOuter), 'notes');
+            assert.equal(tracker.getOriginalContent(note), 'notes');
+            assert.deepEqual([...tracker.fileSnapshots.keys()].filter(f => path.basename(f) === 'notes.md'), [note]);
+            assert.deepEqual(tracker.getTrackedChanges().map(c => c.filePath), [note]);
+            assert.equal(pending(note)?.currentContent, 'edited notes');
+        };
+        assert.equal((await tracker.recheckObservationCoverage()).status, 'rechecked');
+        verify();
+        assert.ok(await tracker.flushPendingPersistence());
+        await tracker.dispose();
+        tracker = new DiffTracker(storage);
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        verify();
+    }));
+
 for (const slice of ['.difftracker/comments', '.vscode/.difftracker/comments']) {
     test(`COMMENT-POLICY offline loss of ownership does not prove an addition: ${slice}`, () =>
         withCommentWorkspace('wholeWorkspace', slice, async ({ project, storage, start }) => {
             const target = path.join(project, slice, 'C12345678.json');
+            const neighbor = path.join(project, '.vscode/.difftracker/comments/c12345678.json');
             const ordinary = path.join(project, slice.startsWith('.vscode')
                 ? slice + '/new.txt' : 'docs/.difftracker/new.txt');
             fs.mkdirSync(path.dirname(ordinary), { recursive: true });
             fs.writeFileSync(target, 'existing discussion');
+            const variant = path.join(project, '.DIFFTRACKER', 'new.txt');
+            const distinct = !fs.existsSync(path.dirname(variant));
+            if (distinct) { fs.mkdirSync(path.dirname(variant)); }
+            const before = path.join(project, slice, 'C11223344.json');
+            const renamed = path.join(project, slice, 'C11223344.JSON');
+            if (!distinct) { fs.writeFileSync(before, 'older discussion'); }
             await start();
             assert.equal(tracker.getOriginalContent(target), undefined);
             assert.ok(await tracker.flushPendingPersistence());
             await tracker.dispose();
             fs.writeFileSync(path.join(project, '.difftracker/manifest.json'), '{}');
             fs.writeFileSync(ordinary, 'new file');
+            if (distinct) {
+                fs.writeFileSync(variant, 'new file in a distinct directory');
+                fs.mkdirSync(path.dirname(neighbor), { recursive: true });
+                fs.writeFileSync(neighbor, 'new file with a distinct spelling');
+            } else {
+                fs.renameSync(before, renamed);
+            }
             tracker = new DiffTracker(storage);
             assert.equal(await tracker.restorePersistedState(), 'restored');
             assert.equal(tracker.getOriginalContent(ordinary), '');
             assert.equal(pending(ordinary)?.currentContent, 'new file');
+            if (distinct) {
+                assert.equal(tracker.getOriginalContent(variant), '');
+                assert.equal(pending(variant)?.currentContent, 'new file in a distinct directory');
+                assert.equal(tracker.getOriginalContent(neighbor), '');
+                assert.equal(pending(neighbor)?.currentContent, 'new file with a distinct spelling');
+            } else {
+                assert.equal(pending(renamed)?.reviewKind, 'unknown');
+                assert.equal((await tracker.revertBlock(renamed, 0)).status, 'conflict');
+                assert.equal(disk(renamed), 'older discussion');
+            }
             assert.equal(tracker.isPathIgnored(Uri.file(target)), false);
             assert.equal(pending(target)?.reviewKind, 'unknown');
             assert.equal(tracker.getOriginalContent(target), undefined);
@@ -9032,6 +9137,30 @@ test('Managed project boundary survives nested workspace root: ' + slice, async 
         assert.equal(evaluateConfiguredScope(whole.scope, 'nested', '', false, true).monitored, legacy);
         if (legacy) {
             assert.equal(tracker.validateResourceTarget(path.join(nested, 'notes.md')), undefined);
+            const other = path.join(path.dirname(outer), path.basename(outer).toUpperCase());
+            const alternate = path.join(other, slice);
+            if (alternate !== nested && fs.existsSync(alternate)) {
+                folders[0] = { name: 'nested', uri: Uri.file(alternate) };
+                try {
+                    const note = path.join(nested, 'notes.md');
+                    const alias = path.join(alternate, 'notes.md');
+                    assert.equal(tracker.canonicalTrackingPath(note), tracker.canonicalTrackingPath(alias));
+                    tracker.fileSnapshots.set(note, 'earlier snapshot');
+                    assert.equal(tracker.getOriginalContent(alias), 'earlier snapshot', 'preserve an existing outer key');
+                    tracker.fileSnapshots.delete(note);
+                } finally { folders[0] = { name: 'nested', uri: Uri.file(nested) }; }
+            }
+            if (process.platform !== 'win32' && !fs.existsSync(alternate)) {
+                fs.mkdirSync(other);
+                fs.writeFileSync(path.join(other, 'control.txt'), 'ordinary');
+                fs.symlinkSync(path.join(outer, '.vscode'), path.join(other, '.vscode'), 'dir');
+                folders[1] = { name: 'outer', uri: Uri.file(other) };
+                try {
+                    const linked = path.join(alternate, 'notes.md');
+                    assert.ok(tracker.validateResourceTarget(linked));
+                    assert.equal(tracker.canonicalTrackingPath(linked), linked, 'a linked path cannot borrow another root');
+                } finally { folders[1] = { name: 'outer', uri: Uri.file(outer) }; }
+            }
             assert.equal(validateAndCanonicalizeScope({ ...request, includes: [
                 { scope: 'folder', folder: 'nested', path: 'notes.md' }
             ] }, roots).ok, true);

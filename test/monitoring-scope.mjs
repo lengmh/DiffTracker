@@ -20,7 +20,9 @@ import {
     scopeMigrationMatches,
     detectScopeExpansion,
     evaluateConfiguredScope,
+    isCommentStorageCandidate,
     isHardUnmonitorableRelativePath,
+    isInOuterCommentStorage,
     validateAndCanonicalizeScope
 } from '../out/monitoringScope.js';
 import { createPathIdentityRuntimeContext, detectLocalPathCaseSensitivity } from '../out/utils/pathIdentity.js';
@@ -513,6 +515,63 @@ console.log('monitoring scope canonicalization and expansion tests passed');
         assert.deepEqual(checkNested('notes.md'), ordinary);
         assert.deepEqual(checkNested('C12345678.json'), managed);
         assert.deepEqual(checkNested('C12345678.0.reply.json'), ordinary);
+        // POSIX hosts on a case-insensitive volume can preserve the requested
+        // spelling in realpath even when lstat proves the same directory.
+        const aliasRoot = folder + '-alias';
+        const distinctRoot = path.join(folder, 'nested');
+        for (const slice of ['.difftracker/comments', parent]) {
+            const target = 'C12345678.json';
+            const alternate = { ...nested, uri: pathToFileURL(path.join(aliasRoot, slice)).href };
+            const request = valid({ includes: [{ scope: 'folder', folder: 'nested', path: target }] });
+            const alternativeRoots = [alternate, identity];
+            const evaluate = () => evaluateConfiguredScope({ ...whole, roots: alternativeRoots }, alternate, target, false);
+            await withLookups([[aliasRoot, folder]], [], async () => {
+                const native = fs.realpathSync.native;
+                fs.realpathSync.native = value => typeof value === 'string' && value.startsWith(aliasRoot + path.sep)
+                    ? value : native(value);
+                try {
+                    assert.deepEqual(evaluate(), managed);
+                    assert.equal(validateAndCanonicalizeScope(request, alternativeRoots).ok, false);
+                } finally { fs.realpathSync.native = native; }
+            });
+            create('nested/' + slice + '/' + target);
+            await withLookups([[aliasRoot, distinctRoot]], [], async () => {
+                assert.deepEqual(evaluate(), ordinary, 'spelling alone is not proof of an enclosing project');
+            });
+        }
+        // A case-only rename while offline must not make a former comment
+        // eligible for Revert as a new file. DrvFS can retain both spellings.
+        const variant = 'C12345678.JSON';
+        const alternatePath = path.join(folder, parent, variant);
+        // A second link elsewhere does not make the two spellings distinct.
+        fs.linkSync(path.join(folder, parent, 'C12345678.json'), path.join(folder, 'archive.json'));
+        await withLookups([[alternatePath, path.join(folder, parent, 'C12345678.json')]], [], async () => {
+            const native = fs.realpathSync.native;
+            fs.realpathSync.native = value => value === alternatePath ? value : native(value);
+            try {
+                assert.deepEqual(checkNested(variant), managed);
+                assert.equal(isInOuterCommentStorage(path.join(folder, parent), variant, overlapping.roots, 'possible'), true);
+                assert.equal(isCommentStorageCandidate(parent + variant, folder), true);
+            } finally { fs.realpathSync.native = native; }
+        });
+        if (identity.caseSensitive) {
+            const neighbor = parent + 'c12345678.json';
+            fs.linkSync(path.join(folder, parent, 'C12345678.json'), path.join(folder, neighbor));
+            assert.deepEqual(checkNested(path.basename(neighbor)), ordinary, 'another hard link is not an alias');
+            assert.equal(isCommentStorageCandidate(neighbor, folder), false);
+            assert.equal(isCommentStorageCandidate(parent + 'c87654321.json', folder), false);
+        }
+        if (process.platform !== 'win32') {
+            const linked = path.join(folder, 'linked'), unrelated = path.join(folder, 'unrelated');
+            fs.mkdirSync(linked);
+            await initializeProject(linked);
+            create('unrelated/.vscode/.difftracker/comments/C12345678.json');
+            fs.symlinkSync(path.join(unrelated, '.vscode'), path.join(linked, '.vscode'), 'dir');
+            const other = { ...nested, uri: pathToFileURL(path.join(unrelated, parent)).href };
+            const linkedRoots = [other, { ...identity, uri: pathToFileURL(linked).href }];
+            assert.deepEqual(evaluateConfiguredScope({ ...whole, roots: linkedRoots }, other, 'C12345678.json', false),
+                ordinary, 'a link from another project does not make that project an enclosing root');
+        }
         create(parent + '.C12345678.2.locks/1.claim');
         assert.deepEqual(checkNested('.C12345678.2.locks/1.claim'), managed);
         await withLookups([], [canonical], async () => {
