@@ -365,6 +365,7 @@ function canonicalizeScopeRequest(
                     : roots.filter(root => root.name === target.folder)
                 : [];
             const hardBoundary = validateLiveHardBoundaries && !!includePath && targetRoots.some(root =>
+                isInOuterCommentStorage(localRootPath(root), includePath, roots) ||
                 isHardUnmonitorableRelativePath(includePath, root)
             );
             if (hardBoundary) {
@@ -621,6 +622,45 @@ function commentStoragePrefix(parts: string[], rootCaseSensitive: boolean): stri
     const file = parts.length === 4 &&
         /^C[a-f0-9]{8}(?:\.json(?:\.(?:[a-f0-9]{16}|[a-f0-9]{32})\.bak)?|\.[1-9][0-9]*\.(?:reply|result)\.json)$/.test(name);
     return lock || file ? '.vscode/.difftracker/comments/' + name : undefined;
+}
+
+/** @internal Candidate for a previous exclusion, not evidence of current ownership. */
+export function isCommentStorageCandidate(relativePath: string): boolean {
+    const parts = normalizeRelativeParts(relativePath);
+    return parts.length > 1 && !!commentStoragePrefix(parts, false);
+}
+
+/** @internal A nested workspace folder changes rule ownership, not storage ownership. */
+export function isInOuterCommentStorage(
+    rootPath: string | undefined,
+    relativePath: string,
+    roots: readonly WorkspaceRootIdentity[] | (() => readonly string[])
+): boolean {
+    // Most roots cannot be inside either layout. Avoid resolving other roots or
+    // probing the filesystem for each ordinary file. Never search disk ancestors.
+    if (!rootPath || !/(?:^|[\\/])\.(?:difftracker|vscode)(?:[\\/]|$)/i.test(rootPath)) { return false; }
+    const candidates = typeof roots === 'function' ? roots() : roots;
+    for (const candidate of candidates) {
+        const outer = typeof candidate === 'string' ? candidate : localRootPath(candidate);
+        if (!outer) { continue; }
+        const prefix = path.relative(outer, rootPath);
+        if (!prefix || path.isAbsolute(prefix) || prefix === '..' || prefix.startsWith('..' + path.sep)) { continue; }
+        const parts = prefix.split(path.sep).concat(normalizeRelativeParts(relativePath));
+        const storage = commentStoragePrefix(parts, false);
+        if (!storage) { continue; }
+        // On Windows path.relative may fold even distinct case-sensitive roots.
+        const projected = path.join(outer, prefix);
+        if (projected !== rootPath && sameExistingDirectoryEntry(projected, rootPath) !== true) { continue; }
+        // Verify each case variant in its actual parent. These direct lookups
+        // cover at most four protocol components and never enumerate entries.
+        const matches = storage.split('/').every((name, index) => {
+            if (parts[index] === name) { return true; }
+            const parent = path.join(outer, ...parts.slice(0, index));
+            return sameExistingDirectoryEntry(path.join(parent, parts[index]), path.join(parent, name)) === true;
+        });
+        if (matches && isManagedProject(outer)) { return true; }
+    }
+    return false;
 }
 
 export function isHardUnmonitorableRelativePath(
@@ -917,7 +957,9 @@ export function evaluateConfiguredScope(
     // boundary, exclusion, final identity gate and include in this decision
     // reuses it. Preparation continues to use only the caller-owned workBudget.
     const runtimeContext = workBudget ? undefined : createPathIdentityRuntimeContext();
-    if (isHardUnmonitorableRelativePath(rel, root, directory, workBudget, runtimeContext)) {
+    const rootPath = localRootPath(root);
+    if (isInOuterCommentStorage(rootPath, rel, scope.roots) ||
+        isHardUnmonitorableRelativePath(rel, root, directory, workBudget, runtimeContext)) {
         return { monitored: false, source: 'hardBoundary' };
     }
     for (const rule of scope.excludes) {
@@ -926,7 +968,6 @@ export function evaluateConfiguredScope(
             return { monitored: false, source: 'explicitExclude' };
         }
     }
-    const rootPath = localRootPath(root);
     if (rootPath) {
         const resolvedIdentity = resolveRelativePathIdentity(rootPath, rel, caseSensitive, workBudget, runtimeContext);
         const componentCount = rel.replace(/\/$/, '').split('/').filter(Boolean).length;

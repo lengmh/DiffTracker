@@ -506,10 +506,21 @@ console.log('monitoring scope canonicalization and expansion tests passed');
         const actual = parent + 'cabcdef12.6.REPLY.JSON';
         const canonical = path.join(folder, parent, 'Cabcdef12.6.reply.json');
         create(actual);
+        const nested = { name: 'nested', uri: pathToFileURL(path.join(folder, parent)).href,
+            caseSensitive: detectLocalPathCaseSensitivity(path.join(folder, parent)) };
+        const overlapping = { ...whole, roots: [nested, identity] };
+        const checkNested = target => evaluateConfiguredScope(overlapping, nested, target, true);
+        assert.deepEqual(checkNested('notes.md'), ordinary);
+        assert.deepEqual(checkNested('C12345678.json'), managed);
+        assert.deepEqual(checkNested('C12345678.0.reply.json'), ordinary);
+        create(parent + '.C12345678.2.locks/1.claim');
+        assert.deepEqual(checkNested('.C12345678.2.locks/1.claim'), managed);
         await withLookups([], [canonical], async () => {
+            assert.deepEqual(checkNested(path.basename(actual)), ordinary);
             assert.deepEqual(check(actual), ordinary, 'a missing protocol spelling is not an alias');
         });
         await withLookups([[canonical, path.join(folder, actual)]], [], async () => {
+            assert.deepEqual(checkNested(path.basename(actual)), managed);
             assert.deepEqual(check(actual), managed, 'a proven alias is protected even under a sensitive root');
         });
         if (identity.caseSensitive) {

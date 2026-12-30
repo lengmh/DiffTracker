@@ -7087,6 +7087,146 @@ test('AUDIT-25 opening a genuinely new file after a complete scan cannot accept 
     const p=file(),q=file();fs.writeFileSync(p,'base');listedFiles=[Uri.file(p)];tracker.snapshotInitialized=false;await tracker.initializeWorkspaceSnapshots();
     fs.writeFileSync(q,'new');tracker.onDocumentOpened(document(q));assert.equal(tracker.getOriginalContent(q),'');assert.ok(pending(q));
 });
+async function withCommentWorkspace(policy, slice, run) {
+    const { initializeProject } = require('../out/agentIntegration.js');
+    const { validateAndCanonicalizeScope } = require('../out/monitoringScope.js');
+    const previousFolders = vscode.workspace.workspaceFolders;
+    const previousOwner = vscode.workspace.getWorkspaceFolder;
+    const storage = Uri.file(file('comment-policy-storage'));
+    await tracker.dispose();
+    // Other fixtures use a simulated .git at the shared root. Project setup
+    // verifies every enclosing worktree, so give it a separate real directory.
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'difftracker-comment-policy-'));
+    try {
+        const folders = [{ name: 'outer', uri: Uri.file(project) }];
+        fs.writeFileSync(path.join(project, 'chapter.tex'), 'original text');
+        if (slice) {
+            await initializeProject(project);
+            const nested = path.join(project, slice);
+            fs.mkdirSync(nested, { recursive: true });
+            fs.writeFileSync(path.join(nested, 'notes.md'), 'notes');
+            folders.unshift({ name: 'nested', uri: Uri.file(nested) });
+        }
+        vscode.workspace.workspaceFolders = folders;
+        vscode.workspace.getWorkspaceFolder = uri => folders.find(folder =>
+            uri.fsPath === folder.uri.fsPath || uri.fsPath.startsWith(folder.uri.fsPath + path.sep));
+        tracker = new DiffTracker(storage);
+        if (policy === 'legacy') {
+            tracker.effectiveMonitoringScope = tracker.createLegacyEffectiveScopeForRoots(tracker.getWorkspaceRoots());
+        } else {
+            const checked = validateAndCanonicalizeScope({ mode: policy, includes: [], excludes: [] }, tracker.currentWorkspaceRootIdentities());
+            assert.equal(checked.ok, true);
+            tracker.effectiveMonitoringScope = { kind: 'configured', ...checked.scope };
+        }
+        const start = async () => {
+            assert.ok(tracker.startRecording());
+            await waitUntil(() => tracker.getBaselineState() === 'ready', 5000);
+            assert.ok(tracker.scanCoverage && tracker.scanCoverage === tracker.ignoreFingerprint);
+        };
+        await run({ project, storage, start, initializeProject });
+    } finally {
+        await tracker.dispose();
+        vscode.workspace.workspaceFolders = previousFolders;
+        vscode.workspace.getWorkspaceFolder = previousOwner;
+        fs.rmSync(project, { recursive: true, force: true });
+    }
+}
+
+for (const policy of ['rules', 'legacy']) {
+    for (const kind of ['managed', 'legacy-lock', 'ordinary']) {
+        test(`COMMENT-POLICY ${policy} offline additions after ${kind} ignore event`, () =>
+            withCommentWorkspace(policy, undefined, async ({ project, storage, start, initializeProject }) => {
+                const added = path.join(project, 'offline.txt'), source = path.join(project, 'chapter.tex');
+                listedFiles = [Uri.file(source)];
+                await start();
+                const coverage = tracker.scanCoverage;
+                const ignore = kind === 'legacy-lock'
+                    ? path.join(project, '.vscode/.difftracker/comments/.C12345678.1.locks/.gitignore')
+                    : path.join(project, '.difftracker', '.gitignore');
+                if (kind === 'ordinary') {
+                    fs.mkdirSync(path.dirname(ignore));
+                    fs.writeFileSync(ignore, 'other.txt\n');
+                } else {
+                    await initializeProject(project);
+                    if (kind === 'legacy-lock') {
+                        fs.mkdirSync(path.dirname(ignore), { recursive: true });
+                        fs.writeFileSync(ignore, '*\n');
+                    }
+                }
+                listedIgnores = [Uri.file(ignore)];
+                const revision = tracker.ignoreRefreshVersion;
+                emitWatcher('create', Uri.file(ignore));
+                await tracker.ignoreRefreshPromise;
+                assert.equal(tracker.ignoreFingerprint === coverage, kind !== 'ordinary');
+                if (kind === 'ordinary') { assert.ok(tracker.ignoreRefreshVersion > revision); }
+                assert.ok(await tracker.flushPendingPersistence());
+                await tracker.dispose();
+                fs.writeFileSync(added, 'created offline');
+                listedFiles = [Uri.file(source), Uri.file(added)];
+                tracker = new DiffTracker(storage);
+                assert.equal(await tracker.restorePersistedState(), 'restored');
+                if (kind === 'ordinary') { assert.match(pending(added)?.unavailableReason ?? '', /unknown/i); }
+                else {
+                    assert.equal(tracker.getOriginalContent(added), '');
+                    assert.equal(tracker.baselineExistingFiles.has(added), false);
+                    assert.equal(pending(added)?.currentContent, 'created offline');
+                }
+            }));
+    }
+    test(`COMMENT-POLICY ${policy} reloads ordinary ignores when a nested store loses ownership`, () =>
+        withCommentWorkspace(policy, '.difftracker', async ({ project, start }) => {
+            const nested = path.join(project, '.difftracker');
+            const target = Uri.file(path.join(nested, 'comments/C12345678.json'));
+            const manifest = Uri.file(path.join(nested, 'manifest.json'));
+            const ignore = Uri.file(path.join(nested, '.gitignore'));
+            fs.writeFileSync(target.fsPath, 'comment');
+            listedIgnores = [ignore];
+            await start();
+            assert.equal(tracker.isPathIgnored(target), true);
+            assert.equal(tracker.testIgnorePath(target.fsPath).ignored, true, 'diagnostics and capture agree');
+            fs.writeFileSync(manifest.fsPath, '{}');
+            emitWatcher('change', manifest);
+            await tracker.ignoreRefreshPromise;
+            assert.equal(tracker.isPathIgnored(target), true, 'the existing * rule must now apply');
+            fs.writeFileSync(ignore.fsPath, 'other.txt\n');
+            emitWatcher('change', ignore);
+            await tracker.ignoreRefreshPromise;
+            assert.equal(tracker.isPathIgnored(target), false, 'a coincidental directory is not reserved');
+            assert.equal(tracker.testIgnorePath(target.fsPath).ignored, false);
+        }));
+}
+
+for (const slice of ['.difftracker/comments', '.vscode/.difftracker/comments']) {
+    test(`COMMENT-POLICY offline loss of ownership does not prove an addition: ${slice}`, () =>
+        withCommentWorkspace('wholeWorkspace', slice, async ({ project, storage, start }) => {
+            const target = path.join(project, slice, 'C12345678.json');
+            const ordinary = path.join(project, slice.startsWith('.vscode')
+                ? slice + '/new.txt' : 'docs/.difftracker/new.txt');
+            fs.mkdirSync(path.dirname(ordinary), { recursive: true });
+            fs.writeFileSync(target, 'existing discussion');
+            await start();
+            assert.equal(tracker.getOriginalContent(target), undefined);
+            assert.ok(await tracker.flushPendingPersistence());
+            await tracker.dispose();
+            fs.writeFileSync(path.join(project, '.difftracker/manifest.json'), '{}');
+            fs.writeFileSync(ordinary, 'new file');
+            tracker = new DiffTracker(storage);
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.equal(tracker.getOriginalContent(ordinary), '');
+            assert.equal(pending(ordinary)?.currentContent, 'new file');
+            assert.equal(tracker.isPathIgnored(Uri.file(target)), false);
+            assert.equal(pending(target)?.reviewKind, 'unknown');
+            assert.equal(tracker.getOriginalContent(target), undefined);
+            assert.equal((await tracker.revertBlock(target, 0)).status, 'conflict');
+            assert.equal(disk(target), 'existing discussion');
+            const created = path.join(project, slice, 'C87654321.json');
+            fs.writeFileSync(created, 'observed new file');
+            emitWatcher('create', Uri.file(created));
+            await waitUntil(() => pending(created)?.currentContent === 'observed new file', 5000);
+            assert.equal(tracker.getOriginalContent(created), '', 'a live creation proves its own absence');
+        }));
+}
+
 test('AUDIT-25 unreadable ignore rules cannot establish complete scan coverage',async()=>{
     const p=file(),ignorePath=file('.gitignore');fs.writeFileSync(p,'base');fs.writeFileSync(ignorePath,'*.m');
     listedFiles=[Uri.file(p)];listedIgnores=[Uri.file(ignorePath)];tracker.snapshotInitialized=false;tracker.baselineBuilding=true;
@@ -8831,6 +8971,79 @@ test('S4-A Whole Workspace discovery skips generic explicit-include findFiles fa
             'explicitly excluded descendants remain outside Whole Workspace discovery');
     } finally {
         vscode.workspace.findFiles=originalFindFiles;
+    }
+});
+
+for (const slice of ['.difftracker', '.difftracker/comments', '.vscode/.difftracker/comments'])
+test('Managed project boundary survives nested workspace root: ' + slice, async () => {
+    const { isManagedProject } = require('../out/agentIntegration.js');
+    const { validateAndCanonicalizeScope, evaluateConfiguredScope } = require('../out/monitoringScope.js');
+    const previousFolders = vscode.workspace.workspaceFolders;
+    const previousGetWorkspaceFolder = vscode.workspace.getWorkspaceFolder;
+    const outer = file('managed-outer');
+    const nested = path.join(outer, slice);
+    const legacy = slice.startsWith('.vscode');
+    const relative = slice === '.difftracker' ? 'comments/C12345678.json' : 'C12345678.json';
+    const target = path.join(nested, relative);
+    const manifest = path.join(outer, '.difftracker/manifest.json');
+    fs.mkdirSync(path.join(outer, '.difftracker/comments'), { recursive: true });
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(target, 'comment');
+    fs.writeFileSync(path.join(nested, 'notes.md'), 'notes');
+    fs.writeFileSync(path.join(outer, 'ordinary.txt'), 'ordinary');
+    const folders = [{ name: 'nested', uri: Uri.file(nested) }, { name: 'outer', uri: Uri.file(outer) }];
+    try {
+        vscode.workspace.workspaceFolders = folders;
+        vscode.workspace.getWorkspaceFolder = uri => folders.find(folder =>
+            uri.fsPath === folder.uri.fsPath || uri.fsPath.startsWith(folder.uri.fsPath + path.sep));
+        await tracker.dispose();
+        tracker = new DiffTracker();
+        tracker.isRecording = true;
+        tracker.externalWatcherEnabled = true;
+        tracker.snapshotInitialized = true;
+        const roots = tracker.currentWorkspaceRootIdentities();
+        const request = { mode: 'rules', includes: [{ scope: 'folder', folder: 'nested', path: relative }], excludes: [] };
+        const included = validateAndCanonicalizeScope(request, roots);
+        assert.equal(included.ok, true);
+        const whole = validateAndCanonicalizeScope({ mode: 'wholeWorkspace', includes: [], excludes: [] }, roots);
+        assert.equal(whole.ok, true);
+        tracker.effectiveMonitoringScope = { kind: 'configured', ...whole.scope };
+        await tracker.refreshIgnoreMatchers();
+        assert.equal(tracker.isPathIgnored(Uri.file(target)), false);
+        fs.writeFileSync(manifest, JSON.stringify({ format: 'difftracker.review-comments', version: 1,
+            id: '01234567-89ab-4cde-8012-3456789abcde' }));
+        assert.equal(isManagedProject(outer), true);
+        const preflight = await tracker.preflightConfiguredMonitoringScope(whole.scope, () => true);
+        assert.equal(preflight.status, 'ready', JSON.stringify(preflight));
+        const files = await tracker.findScopeFilesUnderDirectory(nested);
+        assert.deepEqual({
+            candidates: preflight.candidateFiles,
+            files: files.map(uri => path.basename(uri.fsPath)).sort(),
+            ignored: tracker.isPathIgnored(Uri.file(target)),
+            blocked: !!tracker.validateResourceTarget(target),
+            includeAllowed: validateAndCanonicalizeScope(request, roots).ok,
+            existingInclude: evaluateConfiguredScope(included.scope, 'nested', relative, true).source
+        }, {
+            candidates: legacy ? 2 : 1, files: legacy ? ['notes.md'] : [],
+            ignored: true, blocked: true, includeAllowed: false, existingInclude: 'hardBoundary'
+        });
+        assert.equal(validateAndCanonicalizeScope(request, roots.filter(root => root.name === 'nested')).ok, true,
+            'a managed project outside all open roots cannot claim the nested workspace');
+        assert.equal(evaluateConfiguredScope(whole.scope, 'nested', '', false, true).monitored, legacy);
+        if (legacy) {
+            assert.equal(tracker.validateResourceTarget(path.join(nested, 'notes.md')), undefined);
+            assert.equal(validateAndCanonicalizeScope({ ...request, includes: [
+                { scope: 'folder', folder: 'nested', path: 'notes.md' }
+            ] }, roots).ok, true);
+        } else {
+            assert.deepEqual(await tracker.findScopeFilesUnderDirectory(nested, { remainingEntries: 0 }), [],
+                'a protected workspace seed must be pruned before charging directory entries');
+        }
+        fs.writeFileSync(manifest, '{}');
+        assert.equal(tracker.isPathIgnored(Uri.file(target)), false, 'do not retain stale ownership');
+    } finally {
+        vscode.workspace.workspaceFolders = previousFolders;
+        vscode.workspace.getWorkspaceFolder = previousGetWorkspaceFolder;
     }
 });
 
