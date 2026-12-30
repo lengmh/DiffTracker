@@ -24,6 +24,9 @@ export interface WriteOptions {
     extensionHostShutdown: boolean;
     synchronousPublication: boolean;
     current(): boolean;
+    // A stale candidate must not report a session-wide failure, but its
+    // transaction still needs to distinguish invalid input from cancellation.
+    onInvalidCandidate?(): void;
     authorize?(): boolean;
     published(): void;
     failed(message: string, error?: unknown): void;
@@ -244,6 +247,7 @@ export class JsonSessionStore {
             if (payload.byteLength > maxPersistedBytes) {
                 limitError = `Failed to persist Code Diff Tracker session: state exceeds ${maxPersistedBytes} bytes.`;
             }
+            if (limitError) { options.onInvalidCandidate?.(); }
         }
 
         // The extension host can invalidate workbench RPC proxies before

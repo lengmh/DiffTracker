@@ -214,6 +214,7 @@ export class WorkspaceSessionStore extends JsonSessionStore {
     }
 
     private async failedCapture(options: WriteOptions, error: unknown): Promise<boolean> {
+        options.onInvalidCandidate?.();
         if (options.current()) {
             try { await this.worker!.request({ type: 'markFailure' }); }
             catch { this.unavailable = true; }
