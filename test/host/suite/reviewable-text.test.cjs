@@ -24,11 +24,13 @@ async function verifyNativeDirectoryTextFilter(workspace, until) {
     const pdf = path.join(directory, 'report.pdf');
     const gzip = path.join(directory, 'report.synctex.gz');
     const disguised = path.join(directory, 'binary.txt');
+    const placeholder = path.join(directory, 'generated.no-known-suffix');
     fs.mkdirSync(directory, { recursive: true });
     fs.writeFileSync(text, 'unproven text\n');
     fs.writeFileSync(pdf, Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.from([0,255,1])]));
     fs.writeFileSync(gzip, gzipSync('SyncTeX Version:1\n'));
     fs.writeFileSync(disguised, Buffer.from([65,0,66]));
+    fs.writeFileSync(placeholder, '');
     const tracker = new DiffTracker();
     const nativeWatch = fs.watch;
     let metadataEvents = 0;
@@ -61,7 +63,7 @@ async function verifyNativeDirectoryTextFilter(workspace, until) {
         assert.equal(tracker.fileWatchers.length, 0, 'this scenario uses only real native directory observation');
         fs.utimesSync(directory, new Date(), new Date(Date.now() + 2000));
         await until('native unproven directory observation', () =>
-            metadataEvents > 0 && tracker.getUnknownReviewToken(text) &&
+            metadataEvents > 0 && tracker.getUnknownReviewToken(text) && tracker.getUnknownReviewToken(placeholder) &&
             tracker.directoryObservations.size === 0 && tracker.getSubtreeCoverageGaps().length === 0);
         assert.equal(tracker.getOriginalContent(text), undefined, 'text without a before-image is still Unknown');
         for (const target of [pdf, gzip, disguised]) {
@@ -70,6 +72,15 @@ async function verifyNativeDirectoryTextFilter(workspace, until) {
                 `${path.basename(target)}: native directory observation must filter stable non-text; ${review?.reviewReason ?? ''}`);
             assert.equal(tracker.getOriginalContent(target), undefined);
         }
+        const bytes = Buffer.from([0x50,0x4b,3,4,0,255]);
+        fs.writeFileSync(placeholder, bytes);
+        fs.utimesSync(directory, new Date(), new Date(Date.now() + 4000));
+        await until('native fresh generated placeholder reclassified', () =>
+            !tracker.getTrackedChange(placeholder) && tracker.getOriginalContent(placeholder) === undefined &&
+            tracker.directoryObservations.size === 0);
+        assert.deepEqual(fs.readFileSync(placeholder), bytes);
+        assert.ok(tracker.getUnknownReviewToken(text), 'unverified real text is still Unknown');
+        console.log('PASS HOST ISSUE-123 native directory-only placeholder settles to binary without ghost review');
         const unknown = tracker.getUnknownReviewToken(text);
         fs.writeFileSync(text, 'later native edit\n');
         await until('continued native Unknown observation', () =>
@@ -212,11 +223,31 @@ module.exports = async function reviewableTextHost() {
             fs.rmSync(fixture(generated), { force: true });
         }
         console.log('PASS HOST ISSUE-120 generated PDF and SyncTeX gzip placeholders and completed outputs remain outside text review');
+        const verifyFreshGenerator = async (name, prefix) => {
+            const target = fixture(name), targetPath = vscode.Uri.file(target).fsPath;
+            fs.writeFileSync(target, prefix);
+            await until('observed fresh text-looking generator ' + name, async () =>
+                (await readState()).trackedChanges.some(c => c.filePath === targetPath &&
+                    (c.reviewKind === 'text' || c.reviewKind === 'unknown')));
+            const contents = Buffer.from([0x50,0x4b,3,4,0,255]);
+            fs.writeFileSync(target, contents);
+            await until('stable non-text filtered ' + name, async () =>
+                !(await readState()).trackedChanges.some(c => c.filePath === targetPath) &&
+                await original(name) === undefined);
+            assert.deepEqual(fs.readFileSync(target), contents);
+            fs.rmSync(target, { force: true });
+        };
+        await verifyFreshGenerator(path.join('__pycache__', 'pptA5C5.tmp'), '');
+        await verifyFreshGenerator(path.join('__pycache__', 'generator.no-known-suffix'), 'short textual prefix');
+        console.log('PASS HOST ISSUE-123 Whole Workspace fresh text-looking generators settle outside review');
         fs.writeFileSync(fixture(wholeText), 'cache fixture\n');
         await until('restored whole-workspace text', async () =>
             !(await readState()).trackedChanges.some(c => c.filePath === vscode.Uri.file(fixture(wholeText)).fsPath));
         await setScope('rules');
         assert.equal(await original(wholeText), undefined);
+        await verifyFreshGenerator('ppt1234.tmp', '');
+        await verifyFreshGenerator('generator.unidentified', 'text-looking prefix');
+        console.log('PASS HOST ISSUE-123 Rules fresh generators with ordinary/unknown suffixes settle outside review');
         console.log('PASS HOST REVIEWABLE TEXT Whole Workspace expands paths while the default text filter stays enabled');
         await config().update(extraKey, ['.svg', '.ipynb', '.txt'], vscode.ConfigurationTarget.Global);
         assert.equal(await vscode.commands.executeCommand('diffTracker._testClearDiffs'), true);
