@@ -5061,10 +5061,17 @@ export class DiffTracker {
         }
         // A listener can close the host synchronously on the pause signal.
         const marker = this.sessionStore.incremental ? this.retainPersistenceFailureMarker(message) : undefined;
+        const pause = this.sqliteCoveragePause;
         this._onDidChangeRecordingState.fire(false);
         this._onDidChangeBaselineState.fire('building');
-        await (marker ?? this.retainPersistenceFailureMarker(message));
-        this.reportPersistenceIssue(message, error);
+        const retained = await (marker ?? this.retainPersistenceFailureMarker(message));
+        if (pause && this.sqliteCoveragePause === pause && !retained) {
+            this.recoveryBlocked = true;
+            this.recoveryRequiresReload = true;
+            this.reportPersistenceIssue('Failed to retain the mandatory coverage failure marker.', error);
+        } else if (!pause || this.sqliteCoveragePause === pause) {
+            this.reportPersistenceIssue(message, error);
+        }
         this.emitTrackChangesEvent({ fullRefresh: true, baselineChanged: true });
     }
 

@@ -125,7 +125,7 @@ export class SqliteDatabase implements RecoveryConnection {
 
     public constructor(
         public readonly file: string, create: boolean,
-        access: 'exclusive' | 'readOnly' | 'resident' | 'checkpoint' = 'exclusive'
+        access: 'exclusive' | 'existing' | 'readOnly' | 'resident' | 'checkpoint' = 'exclusive'
     ) {
         const selectedEngine = engine();
         if (!selectedEngine || (create && access !== 'exclusive') || checkDatabaseFiles(file, create) === create) {
@@ -140,7 +140,7 @@ export class SqliteDatabase implements RecoveryConnection {
         if ('DatabaseSync' in sqlite) {
             // The background opener must not recreate a file lost between
             // the identity checks and sqlite3_open_v2().
-            const location = shared ? pathToFileURL(file).href + '?mode=rw' : file;
+            const location = shared || access === 'existing' ? pathToFileURL(file).href + '?mode=rw' : file;
             const db = new sqlite.DatabaseSync(location, { readOnly });
             const statements = new Map<string, Statement>();
             this.connection = db;

@@ -1371,7 +1371,7 @@ if (Module.isBuiltin('node:sqlite')) {
         assert.equal(pending(other)?.currentContent, 'pending when stopped');
     });
 
-    for (const finish of ['debounce', 'shutdown', 'reset', 'start']) {
+    for (const finish of ['debounce', 'shutdown', 'reset', 'start', 'lost receipt', 'worker exit']) {
         test(`SESSION-ORDER mandatory coverage pause during a granted Keep: ${finish}`, async () => {
             const { storage, target } = await legacyFixture();
             assert.equal(await tracker.restorePersistedState(), 'restored');
@@ -1381,6 +1381,17 @@ if (Module.isBuiltin('node:sqlite')) {
             const worker = tracker.sessionStore.worker;
             const request = worker.request.bind(worker);
             let closing, head, denyReplacement = false;
+            const lost = finish === 'lost receipt' || finish === 'worker exit';
+            if (finish === 'worker exit') {
+                const drop = reply => {
+                    if (!reply.value?.saved) { return; }
+                    worker.worker.off('message', drop);
+                    head = reply.value.head;
+                    reply.id = -1;
+                    worker.worker.postMessage({ request: { type: 'close' }, id: -1 });
+                };
+                worker.worker.prependListener('message', drop);
+            }
             const listener = tracker.onDidChangeRecordingState(recording => {
                 if (!recording && finish === 'shutdown') { closing = tracker.dispose(true); }
             });
@@ -1391,6 +1402,7 @@ if (Module.isBuiltin('node:sqlite')) {
                     // be observed before the Keep owner receives its result.
                     head = result.head;
                     await waitUntil(() => !tracker.getIsRecording(), 3000);
+                    if (finish === 'lost receipt') { throw new Error('lost Keep receipt'); }
                 }
                 return result;
             };
@@ -1402,10 +1414,16 @@ if (Module.isBuiltin('node:sqlite')) {
                     };
                     emitWatcher('change', Uri.file(path.join(root, '.gitignore')));
                 });
-                assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+                assert.equal(succeeded(await tracker.keepAllChangesInFile(target)), !lost);
                 check();
+                if (finish === 'worker exit') {
+                    // Exit and policy discovery finish independently. Keep the
+                    // failing policy in place until its pause has been observed.
+                    assert.match(worker.failure.message, /worker exited/);
+                    await waitUntil(() => !tracker.getIsRecording(), 3000);
+                }
                 assert.equal(tracker.getIsRecording(), false);
-                assert.equal(tracker.getOriginalContent(target), 'pending\n');
+                if (!lost) { assert.equal(tracker.getOriginalContent(target), 'pending\n'); }
                 assert.match(head, /^approved:/);
             } finally {
                 vscode.workspace.findFiles = find;
@@ -1417,7 +1435,10 @@ if (Module.isBuiltin('node:sqlite')) {
             } else {
                 await tracker.persistStateWriteQueue;
                 assert.ok(fs.existsSync(marker));
-                if (finish === 'debounce') {
+                if (lost) {
+                    assert.equal(tracker.sessionStore.blocked, true);
+                    assert.equal(await tracker.flushPendingPersistence(), false);
+                } else if (finish === 'debounce') {
                     await waitUntil(() => !tracker.persistTimer, 3000);
                     await tracker.persistStateWriteQueue;
                     assert.match(tracker.getPersistenceIssue() ?? '', /monitoring policy refresh/i);
@@ -1438,12 +1459,61 @@ if (Module.isBuiltin('node:sqlite')) {
                 }
                 await tracker.dispose();
             }
+            if (lost) { fs.writeFileSync(target, 'unobserved after pause'); }
             const replaced = finish === 'reset' || finish === 'start';
             assert.equal(fs.existsSync(marker), !replaced);
             tracker = new DiffTracker(storage, 'existing');
             assert.equal(await tracker.restorePersistedState(), replaced ? 'restored' : 'blocked');
             assert.equal(tracker.isRecoveryBlocked(), !replaced);
             assert.equal(tracker.getIsRecording(), finish === 'start');
+            if (lost) {
+                assert.equal(pending(target), undefined);
+                assert.equal(disk(target), 'unobserved after pause');
+            }
+        });
+    }
+
+    for (const changed of ['active writer', 'later commit', 'missing lease', 'new lease', 'missing control', 'lost witness', 'cancelled']) {
+        test(`SESSION-ORDER a late coverage marker cannot bypass ${changed}`, async () => {
+            const { storage, target } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.ok(await tracker.flushPendingPersistence());
+            const store = tracker.sessionStore;
+            const worker = store.worker;
+            const home = path.join(storage.fsPath, 'review-sessions-v1');
+            const lease = path.join(home, 'owner.sqlite');
+            const control = path.join(home, changed === 'lost witness' ? 'activation.json' : 'activated');
+            const fence = path.join(storage.fsPath, 'session-state.unsaved');
+            const savedFence = disk(fence);
+            await worker.close();
+            await waitUntil(() => !!worker.failure, 5000);
+            let other;
+            try {
+                if (changed === 'missing lease' || changed === 'new lease') {
+                    fs.renameSync(lease, lease + '.old');
+                    if (changed === 'new lease') { fs.copyFileSync(lease + '.old', lease); }
+                } else if (changed === 'missing control' || changed === 'lost witness') {
+                    fs.renameSync(control, control + '.old');
+                } else if (changed !== 'cancelled') {
+                    other = new DiffTracker(storage, 'existing');
+                    assert.equal(await other.restorePersistedState(), 'restored');
+                    if (changed === 'later commit') {
+                        assert.ok(succeeded(await other.keepAllChangesInFile(target)));
+                        await other.dispose();
+                    }
+                }
+                let current = true;
+                const attempt = store.retainFailureMarker('pause', () => current);
+                if (changed === 'cancelled') {
+                    current = false;
+                    assert.equal(await attempt, false);
+                } else { await assert.rejects(attempt); }
+                assert.equal(fs.existsSync(path.join(home, 'incomplete')), false);
+                assert.equal(fs.existsSync(lease), changed !== 'missing lease');
+                assert.equal(fs.existsSync(control), changed !== 'missing control' && changed !== 'lost witness');
+                assert.equal(disk(fence), savedFence);
+                if (changed === 'active writer') { assert.ok(succeeded(await other.keepAllChangesInFile(target))); }
+            } finally { await other?.dispose(); }
         });
     }
 
@@ -1570,6 +1640,68 @@ if (Module.isBuiltin('node:sqlite')) {
             assert.equal(pending(target)?.currentContent, 'pending\n');
         });
     }
+
+    test('SESSION-ORDER mandatory coverage pause after the archive worker exits before delivery', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.ok(await tracker.flushPendingPersistence());
+        const worker = tracker.sessionStore.worker;
+        const find = vscode.workspace.findFiles;
+        let archived;
+        const drop = reply => {
+            if (typeof reply.value !== 'string' || !reply.value.startsWith('archive:')) { return; }
+            worker.worker.off('message', drop);
+            archived = reply.value;
+            reply.id = -1;
+            vscode.workspace.findFiles = async (pattern, ...args) => {
+                if (pattern.pattern === '**/.gitignore') { throw error('NoPermissions'); }
+                return find(pattern, ...args);
+            };
+            emitWatcher('change', Uri.file(path.join(root, '.gitignore')));
+            worker.worker.postMessage({ request: { type: 'close' }, id: -1 });
+        };
+        worker.worker.prependListener('message', drop);
+        try {
+            assert.equal(await tracker.archiveCurrentSession(), false);
+            assert.match(archived, /^archive:/);
+            assert.match(worker.failure.message, /worker exited/);
+            await waitUntil(() => !tracker.getIsRecording(), 3000);
+            await tracker.persistStateWriteQueue;
+        } finally { vscode.workspace.findFiles = find; }
+        await tracker.dispose();
+        fs.writeFileSync(target, 'after forced pause');
+        tracker = new DiffTracker(storage, 'existing');
+        const opened = await tracker.restorePersistedState();
+        assert.equal(opened, 'blocked');
+        assert.equal(tracker.getIsRecording(), false);
+        assert.equal(fs.existsSync(path.join(storage.fsPath, 'review-sessions-v1', 'incomplete')), true);
+        assert.equal(disk(target), 'after forced pause');
+    });
+
+    test('SESSION-ORDER a previously absent activation witness stays absent after fencing a repaired pair', async () => {
+        const { storage } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        await tracker.dispose();
+        const home = path.join(storage.fsPath, 'review-sessions-v1');
+        const activation = path.join(home, 'activation.json');
+        const recovery = path.join(sessionDirectory(storage), 'recovery.sqlite');
+        fs.renameSync(activation, activation + '.prior');
+        fs.renameSync(recovery, recovery + '.prior');
+        tracker = new DiffTracker(storage, 'existing');
+        const outcome = await tracker.restorePersistedState();
+        assert.equal(outcome, 'recovered');
+        assert.equal(fs.existsSync(activation), false);
+        const store = tracker.sessionStore;
+        const worker = store.worker;
+        await worker.close();
+        await waitUntil(() => !!worker.failure, 5000);
+        assert.equal(await store.retainFailureMarker('pause', () => true), true);
+        assert.equal(fs.existsSync(activation), false);
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'blocked');
+        assert.equal(tracker.getIsRecording(), false);
+    });
 
     test('SESSION-ORDER a lost archive receipt blocks writes until a verified reopen', async () => {
         const { storage, target } = await legacyFixture();

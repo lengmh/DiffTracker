@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { fencePrefix, hasSwitchTrace, names, rollbackFiles, storeDirectory, storeName } from './sessionFiles';
 import { importSession, type SessionLimits } from './sessionProjection';
 import { parseSessionState, type PersistedTrackerState } from './sessionState';
-import { checkDatabaseFiles, regularFile, SqliteDatabase } from './sqliteDatabase';
+import { checkDatabaseFiles, regularFile, SqliteDatabase, sqliteEngineId } from './sqliteDatabase';
 import { materialize, SessionCopy, SqliteSession, type SavedSession } from './sqliteSession';
 
 const legacyNames: readonly string[] = [
@@ -38,6 +38,15 @@ interface Activation {
     storeId: string;
     switchedBy: number;
     checksum: string;
+}
+export interface CoverageOwner {
+    readonly engine: string;
+    readonly rootId: string;
+    readonly homeId: string;
+    readonly leaseId: string;
+    readonly identity: string;
+    readonly storeId: string;
+    readonly activation: string | undefined;
 }
 export interface RepairPreview { name: string; token: string }
 export interface LegacyImport {
@@ -231,12 +240,14 @@ export class SessionMigration {
     private verifiedRestart = false;
     private readonly homeId: string;
 
-    public constructor(private readonly root: string, private readonly limits: SessionLimits) {
+    public constructor(
+        private readonly root: string, private readonly limits: SessionLimits, previous?: CoverageOwner
+    ) {
         requireSafe(path.isAbsolute(root) && !root.startsWith('\\\\'));
         this.home = path.join(root, storeDirectory);
-        fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+        if (!previous) { fs.mkdirSync(root, { recursive: true, mode: 0o700 }); }
         this.rootId = directoryId(root);
-        fs.mkdirSync(this.home, { recursive: true, mode: 0o700 });
+        if (!previous) { fs.mkdirSync(this.home, { recursive: true, mode: 0o700 }); }
         this.homeId = directoryId(this.home);
         this.owner = digest(fs.realpathSync.native(root));
         this.current = path.join(this.home, 'current.json');
@@ -246,10 +257,22 @@ export class SessionMigration {
         this.activation = path.join(this.home, 'activation.json');
         this.fence = path.join(root, names.failure);
         const file = path.join(this.home, 'owner.sqlite');
-        this.lease = new SqliteDatabase(file, !regularFile(file));
+        const lease = regularFile(file);
+        if (previous) {
+            requireSafe(previous.engine === sqliteEngineId() && previous.rootId === this.rootId &&
+                previous.homeId === this.homeId && lease && previous.leaseId === id(lease));
+        }
+        this.lease = new SqliteDatabase(file, !lease, previous ? 'existing' : 'exclusive');
         try {
             this.lease.exec('BEGIN EXCLUSIVE');
             this.leaseId = id(regularFile(file)!);
+            if (previous) {
+                const raw = readSmall(this.current);
+                this.manifest = this.parseManifest(raw);
+                this.identity = digest(raw);
+                this.checkActive();
+                requireSafe(isDeepStrictEqual(this.coverageOwner, previous));
+            }
         } catch (error) { this.lease.close(); throw error; }
     }
 
@@ -615,24 +638,79 @@ export class SessionMigration {
     public get recovered(): boolean {
         return !!this.db?.recovered || !!(this.manifest?.recovered && this.db?.head.startsWith('import'));
     }
+    public get coverageOwner(): CoverageOwner {
+        requireSafe(this.manifest && this.identity);
+        // An older store can lack this witness on its first repaired open.
+        // Bind that absence as well; never recreate a missing control here.
+        const activation = regularFile(this.activation) && this.readActivation();
+        if (activation) { requireSafe(digest(activation.raw) === this.identity); }
+        return {
+            activation: activation?.checksum,
+            engine: sqliteEngineId(), rootId: this.rootId, homeId: this.homeId,
+            leaseId: this.leaseId, identity: this.identity,
+            storeId: this.manifest.storeId ?? directoryId(path.join(this.home, this.manifest.directory))
+        };
+    }
+
+    // A dead writer can no longer retain the mandatory pause. Reacquire only
+    // its original lease, never run migration, repair copies or publish data.
+    public static markAfterExit(
+        root: string, limits: SessionLimits, owner: CoverageOwner, heads: readonly string[], current: () => boolean
+    ): void {
+        const guard = new SessionMigration(root, limits, owner);
+        try {
+            const directory = path.join(guard.home, guard.manifest!.directory);
+            for (const role of ['main', 'recovery'] as const) {
+                const copy = new SessionCopy(path.join(directory, role + '.sqlite'), owner.identity, role, false, { readOnly: true });
+                try {
+                    // Another instance may already have published a replacement.
+                    // Only the known parent and our exact save or archive belong to us.
+                    requireSafe(heads.includes(copy.head));
+                    if (copy.pending) {
+                        requireSafe(role === 'recovery' && copy.pending.op.startsWith('archive:') &&
+                            copy.pending.parent === copy.head && heads.includes(copy.pending.op));
+                    }
+                    copy.checkIdentity();
+                } finally { copy.close(); }
+            }
+            requireSafe(current() && isDeepStrictEqual(guard.coverageOwner, owner));
+            guard.markFailure();
+        } finally { guard.lease.close(); }
+    }
+
     public get failure(): string { return path.join(this.home, 'incomplete'); }
     private restoreMarker(parent: string): string {
         return JSON.stringify({ identity: this.identity, restoreParent: parent });
+    }
+    private validatedFailureMarker(): string {
+        const marker = readSmall(this.failure);
+        if (marker !== this.identity) {
+            const parent = JSON.parse(marker).restoreParent;
+            requireSafe(typeof parent === 'string' && marker === this.restoreMarker(parent));
+        }
+        return marker;
     }
     public markFailure(restoreParent?: string): void {
         this.checkActive();
         if (!regularFile(this.failure)) {
             writeNew(this.failure, restoreParent ? this.restoreMarker(restoreParent) : this.identity!);
+        } else if (!restoreParent) {
+            // A rollback can publish no changes. An independent coverage failure
+            // must still survive reopening at that exact restore parent.
+            const previous = this.validatedFailureMarker();
+            if (previous === this.identity) { return; }
+            const staged = path.join(this.home, `incomplete-${randomUUID()}.tmp`);
+            writeNew(staged, this.identity!);
+            this.checkActive();
+            requireSafe(readSmall(this.failure) === previous);
+            fs.renameSync(staged, this.failure);
+            syncDirectory(this.home);
         }
     }
     public clearFailure(): void {
         this.checkActive();
         if (regularFile(this.failure)) {
-            const marker = readSmall(this.failure);
-            if (marker !== this.identity) {
-                const parent = JSON.parse(marker).restoreParent;
-                requireSafe(typeof parent === 'string' && marker === this.restoreMarker(parent));
-            }
+            this.validatedFailureMarker();
             fs.unlinkSync(this.failure);
             syncDirectory(this.home);
         }

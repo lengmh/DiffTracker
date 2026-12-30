@@ -21,10 +21,12 @@ export interface SavedSession extends SessionDelta {
     seq: number;
 }
 
+type AuthorizeSave = (gate: Int32Array, operation: string) => boolean;
+
 interface WaitingSave {
     parent: string;
     delta: SessionDelta;
-    authorize(gate: Int32Array): boolean;
+    authorize: AuthorizeSave;
 }
 
 export interface StagedPublication {
@@ -725,15 +727,15 @@ export class SqliteSession {
         return [mirror.value, primary.value];
     }
 
-    public publish(input: SessionDelta, authorize: (gate: Int32Array) => boolean): Promise<boolean> {
+    public publish(input: SessionDelta, authorize: AuthorizeSave): Promise<boolean> {
         return this.publishDelta(input, authorize);
     }
 
-    private async publishDelta(input: SessionDelta, authorize: (gate: Int32Array) => boolean, foldProof?: string): Promise<boolean> {
+    private async publishDelta(input: SessionDelta, authorize: AuthorizeSave, foldProof?: string): Promise<boolean> {
         this.opening = undefined;
         const gate = new Int32Array(new SharedArrayBuffer(4));
-        const decide = () => {
-            const approved = authorize(gate);
+        const decide = (operation: string) => {
+            const approved = authorize(gate, operation);
             // A callback return value alone is not the host's one-shot
             // decision. Seal an untouched gate before either side can reuse it.
             const decision = Atomics.compareExchange(gate, 0, 0, -1);
@@ -742,7 +744,7 @@ export class SqliteSession {
         const main = this.main;
         if (!input.edits.length && input.header === main.header && !main.head.startsWith('import')) {
             if (this.replica) { this.checkReplica(); } else { this.agree(); }
-            return decide();
+            return decide(main.head);
         }
         await this.separate();
         this.checkReplica();
@@ -759,7 +761,7 @@ export class SqliteSession {
             const confirmation = peer.request({ type: 'decide', gate });
             let approved: boolean;
             try {
-                try { approved = decide(); }
+                try { approved = decide(op); }
                 finally {
                     // An absent host cannot notify the other writer. Release
                     // it before our own rollback or FULL commit can block.
@@ -858,7 +860,7 @@ export class SqliteSession {
     /** Archive changes retain the original decision order, not the ordinary
      * save gate. Verify both sides and build the primary's private pin while
      * the replica records an unconfirmed candidate on its own connection. */
-    public async archiveActive(checkOwner: () => void): Promise<void> {
+    public async archiveActive(checkOwner: () => void, op = `archive:${randomUUID()}`): Promise<void> {
         // Immediately after migration or repair both copies can still be
         // local. Use the same final ownership check in that case too.
         await this.separate();
@@ -866,7 +868,6 @@ export class SqliteSession {
         requireValid(state?.header && this.replica && this.replicaStatus);
         const { main, replica } = this;
         const prior = this.replicaStatus;
-        const op = `archive:${randomUUID()}`;
         const delta = { header: state.header, bytes: state.bytes, snapshotCount: state.snapshotCount, edits: [] };
         try {
             const [prepared, primary] = await this.parallel({ type: 'stageArchive', op, delta },
