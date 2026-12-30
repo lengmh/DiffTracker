@@ -33,7 +33,7 @@ Review changes as they happen, then keep or safely revert them by block, file, o
 
 [中文说明](./README_CN.md)
 
-For version-specific changes, see the [release notes](CHANGELOG.md).
+**Upgrading to 1.0.0?** JSON storage and private comments remain the defaults. See [Upgrade Notes](#upgrade-notes) and the [changelog](CHANGELOG.md).
 
 This repository is the `lengmh/DiffTracker` continuation of the DiffTracker fork lineage:
 [`wizyoung/DiffTracker`](https://github.com/wizyoung/DiffTracker) →
@@ -66,7 +66,9 @@ The project retains the MIT license and upstream attribution. The Marketplace ex
 - Git-context protection for branch, detached HEAD, worktree, and conflict changes
 - Automation-only tracking mode for AI/agent or extension-driven edits
 - Configurable WebView opening position (`current group` or `beside`)
-- Automatic recording after activation when the effective scope and baseline are ready
+- Automatic recovery of active sessions; recording in new workspaces is opt-in
+- Private review comments with optional per-folder agent collaboration
+- Optional per-file SQLite storage with an independent recovery copy
 - Activity Bar **Change Recording** tree with file grouping
 - Workspace baseline snapshots with start/stop recording controls
 - Rules and Whole Workspace monitoring modes with local consent for scope expansion
@@ -147,6 +149,8 @@ Choose **Copy Agent Instructions** for one folder. Copying private storage locat
 
 Threads contain an absolute project root, a relative file path, a selection (up to 32,000 UTF-16 units), 64 units of surrounding context on either side, position hints, a document hash and discussion. Use the current filename only. Create a new UTF-8 JSON reply and copy `requestHash` to `inReplyTo` (omit it only for older threads with no hash). Never replace a thread or reply. Example: `{"status":"review","kind":"proposal","inReplyTo":"<requestHash>","body":"Change only the first example."}`. See `.difftracker/README.md` for the project protocol. Older `status`/`body` replies remain readable, but do not create a proposal. A message is limited to 16,000 UTF-16 units and a JSON file to 256 KiB.
 
+The recorder excludes managed comment storage even if you add its directory as a second root alongside the project. Other folders named `.difftracker` are not automatically excluded. If a path could have belonged to a hidden comment store and the recorder has no evidence of its creation, it reports an unknown original instead of treating the file as new.
+
 Updates need local storage with atomic hard-link support. Old replies stay on disk until deletion and are not imported into a new revision. If a reply races a committed edit, check the old reply before continuing. Deleting a migrated thread does not erase backups or reply files left in its original location.
 
 ## Monitoring Scope and File Types
@@ -202,7 +206,9 @@ JSON remains the default. To try SQLite, enable `diffTracker.useSQLiteStorage` i
 
 On Windows x64 and glibc-based Linux x64, including Ubuntu in WSL, the VSIX includes the SQLite engine. You do not need to install SQLite. Each workspace keeps its own two databases and write-ahead logs in extension storage, separate from the installed extension.
 
-Keep and Acknowledge write changed records to the primary and recovery databases in parallel. Both must confirm the save. This avoids repeatedly copying unrelated text, but small reviews can still be slower on slow storage. Each database retains the current and previous confirmed states, Undo and the latest archive. It schedules consolidation after 50 confirmed increments, 16 MiB of new text in those increments, or 10 minutes from the first outstanding increment, whichever comes first. Freed pages can be reused without shrinking the files. Keep the databases, their journals and the migration records together.
+Keep and Acknowledge update the primary and recovery databases in parallel. Each database can reuse identical text. Files keep separate histories and review decisions. A batch confirms one file at a time. Files already accepted stay accepted if another file conflicts.
+
+Each database retains the current and previous confirmed states, Undo records and the latest archive. Consolidation is scheduled after 50 confirmed increments, 16 MiB of text referenced by those increments (counting repeated references), or 10 minutes from the first outstanding increment, whichever comes first. Freed pages can be reused without shrinking the files. Keep the databases, their journals and the migration records together.
 
 The old JSON files remain in extension storage. After a successful restart you can select **View Cleanup Preview** or run **Code Diff Tracker: Clean Up Legacy Review Data…**. Check the names and estimated space, then choose **Keep All Copies** or **Delete Listed Copies**. Closing the dialog retains everything. Only verified, migrated copies can be deleted. Reopen the preview to retry files that were in use. Cleaning up removes those older rollback copies and leaves current reviews, Undo, archives, comments and project files intact.
 
@@ -211,7 +217,7 @@ Use a build with a compatible driver to reopen a migrated workspace. Older versi
 ### Storage limits
 
 - Review state lives in VS Code's workspace-scoped extension storage on the extension host. In Remote-WSL, that host is in WSL. Supported text baselines store full original content, including unchanged files in the captured scope; opaque files store identity metadata, not binary copies. This is not an unlimited copy of every edit. Undo retains up to 10 operations, each potentially covering several files.
-- The 50 MiB limit applies to one serialized session, **not the whole storage directory**. The primary state and last-good copy can use roughly twice that session's size; a temporary write can add another copy. The latest archive and recovery backups can add more.
+- The 50 MiB limit applies to one serialized session, **not the whole storage directory**. In JSON mode, the primary state and last-good copy can use roughly twice that session's size; a temporary write can add another copy. The latest archive and recovery backups can add more.
 - To reduce future baseline size, exclude unneeded build output, dependencies or logs through **Manage Monitoring Scope**, then review and explicitly apply the proposed scope. Exclusion is not a guarantee that all historical or recovery copies are deleted.
 - When the current review is no longer needed, stop recording, then run **Clear Pending Diffs** and confirm to clear its saved baseline, pending review and Undo. This loses review evidence but does not change workspace files; it does not guarantee removal of every backup or secure erasure. While recording, Clear Pending Diffs instead captures a new baseline and may not reduce storage. **Archive and Rebuild** keeps the latest previous archive, so it is not a space-cleanup shortcut.
 
@@ -245,7 +251,7 @@ The separate `diffTracker.nativeQuickDiff` setting remains `false` by default; s
 
 ### Review consistency and persistence
 
-Code Diff Tracker rejects an action when the displayed review is stale, the baseline is incomplete, persistence has failed, or the target cannot be validated safely. Session state is written atomically and retains a last-known-good copy. If recovery data is corrupt or a session write is interrupted, automatic restoration is blocked instead of silently replacing the saved review state.
+Code Diff Tracker rejects an action when the displayed review is stale, the baseline is incomplete, persistence has failed, or the target cannot be validated safely. JSON saves use atomic replacement and keep a last-known-good copy. SQLite commits each database separately and reports success only after both confirm. If the extension cannot verify the saved state after an interruption, it pauses recovery rather than silently starting over.
 
 Baseline growth and Keep operations must be persisted before review actions resume.
 
@@ -322,7 +328,7 @@ code --install-extension lengmh.code-diff-tracker
 
 ### From VSIX
 
-1. Download the `.vsix` file.
+1. Download the `.vsix` and its `.sha256` file from the same [GitHub Release](https://github.com/lengmh/DiffTracker/releases). Compare the VSIX SHA-256 with the checksum before installing.
 2. Open VS Code.
 3. Open Extensions (`Cmd+Shift+X` / `Ctrl+Shift+X`).
 4. Open the Extensions menu and select **Install from VSIX...**.
@@ -331,7 +337,7 @@ code --install-extension lengmh.code-diff-tracker
 ## Requirements
 
 - VS Code `^1.80.0`
-- Verified local Host combinations: Windows Stable 1.140.0, Ubuntu Stable 1.140.0 and Ubuntu 1.80.2. This is a finite Windows/Linux support scope, not verification of every platform, filesystem or future Stable version. The minimum-version Host uses the single-file Native Diff fallback.
+- The extension requires a trusted workspace. The bundled SQLite engine targets Windows x64 and glibc-based Linux x64. On platforms without a bundled module, SQLite storage requires a compatible built-in `node:sqlite`. On VS Code 1.80, Native Review opens a single-file diff instead of Multi Diff.
 
 ## Extension Settings
 
@@ -352,6 +358,7 @@ code --install-extension lengmh.code-diff-tracker
 | `diffTracker.openWebviewBeside` | `false` | Open WebView diff in a side editor group instead of the current editor group |
 | `diffTracker.watchExclude` | `[]` | Structured explicit exclusions without `!` negation; legacy string entries retain compatibility until migration |
 | `diffTracker.ignoredCacheDirectories` | `["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"]` | Directory names ignored by default in Rules mode |
+| `diffTracker.useSQLiteStorage` | `false` | Migrate workspaces as they open after reload. Machine setting; turning it off does not undo migration. |
 | `diffTracker.onlyRecordReviewableText` | `true` | Record new writable, supported text files that normally open in the text editor |
 | `diffTracker.reviewableTextExtensions` | `[]` | Allow additional text suffixes such as `.svg` in text-only mode |
 | `diffTracker.autoRevealNextChange` | `false` | After a single inline or Webview Keep or Revert, reveal the next pending block in this file |
@@ -373,7 +380,7 @@ Use **Stop Recording This File or Folder** from Explorer or a pending file/folde
 
 Hover over a tracked source change for a short `diff` preview: removed lines start with `-`, added lines with `+`, and the current VS Code theme provides syntax colors. Open the full review when the preview is shortened.
 
-In the source editor, the **↑ Previous / ↓ Next** CodeLens links move to adjacent blocks in the same file. Enable **Recording → Reveal next change in file** to move after a successful block Keep or Revert in the source editor or Inline Diff. The inline document remains read-only. Its CodeLens actions apply to the reviewed source file. Navigation uses the refreshed line positions and wraps to the first pending block when needed. Webview block navigation stays manual.
+In the source editor, the **↑ Previous / ↓ Next** CodeLens links move to adjacent blocks in the same file. Enable **Recording → Reveal next change in file** to move after a successful block Keep or Revert in the source editor or Inline Diff. The inline document remains read-only. Its CodeLens actions apply to the reviewed source file. Navigation uses the refreshed line positions and wraps to the first pending block when needed. In the Webview, the same setting selects the next pending block after a successful single-block review.
 
 The separate **Auto-open next pending file** option applies when a single-file action clears the last pending review in that file. It uses stable path order and the configured open mode, wrapping to earlier files if necessary. Failed, stale, cancelled, paused and batch actions do not navigate. Switching editors cancels a pending jump.
 
@@ -400,18 +407,24 @@ try {
 
 ## Upgrade Notes
 
+**From 0.9.1:** Update the existing `lengmh.code-diff-tracker` installation. You do not need to start a new recording, clear pending diffs or enable SQLite. Private comments stay in workspace storage. Enabling project comments does not move existing threads.
+
+Before opting into SQLite, back up the workspace and its extension storage. For a migrated workspace, use a compatible version to resume reviewing. Disabling the setting or reinstalling an older version does not restore the latest progress to JSON. See [Storage and Cleanup](#storage-and-cleanup).
+
 When upgrading from older DiffTracker builds, saved review sessions remain associated with the extension ID that created them. Sessions from `TinyTigerPan.diff-tracker` or earlier `lengmh.diff-tracker` test builds are not migrated automatically to `lengmh.code-diff-tracker`.
 
 This build saves review sessions as **Session V5**, adding bounded stopped-review snapshots to the effective scope and durable gap evidence introduced in V4. Valid V1–V4 sessions remain readable; observation coverage is re-established after activation. Restored older sessions remain in scope-compatibility mode until explicit rule migration and scope preparation succeed. Cancelled or failed migration retains the existing review state.
 
 Version `0.7.2` already stores existence and content identity for opaque files. Upgrading preserves the evidence available in the saved session; it cannot reconstruct a missing historical fingerprint from the current file. Paths without a known before-image or reliable baseline scan remain visibly unknown.
 
-Text review sessions and ordered legacy rules have been verified when upgrading from released `0.7.2` to V4. Migration of opaque-file state from that release has not been verified. Recovery of opaque state newly created by the candidate build has been checked across process restarts; this does not verify recovery of older opaque state or behavior after **Reload Window**. Preserve the workspace and extension storage before upgrading, especially when opaque changes are pending.
+The installed upgrade check uses the official `0.7.2` VSIX and verifies text reviews and ordered legacy rules from V3 through V5 with SQLite enabled. It tests recovery of newly recorded opaque changes across separate VS Code processes, not migration of opaque changes from `0.7.2` or the **Reload Window** menu action.
 
 V5 is incompatible with builds that only read V4 or older formats; downgrade recovery is blocked rather than silently recapturing post-Stop edits or discarding saved review data. Older stopped sessions did not save pending current-content snapshots, so their baselines are preserved in an incomplete, paused state without guessing the missing review. Start or rebuild explicitly when ready. Explicit archived-review restoration retains its documented one-time current-filesystem reconciliation. Preserve the workspace and extension storage before changing versions. Do not delete recovery markers or saved state merely to bypass a compatibility warning.
 
 ## Known Issues
 
+- SQLite waits for both copies of each file update. Slow disk synchronization can add up in a batch, and small sessions may be faster with JSON.
+- Submit or copy unsent inline replies before disabling project comments or changing workspace folders. Hiding the thread can discard text in the native reply box.
 - Pure line-ending-style changes (CRLF/LF only) are treated as no logical content change.
 - Unsupported or unsafe files are not eligible for text Keep/Revert actions.
 - If you find a reproducible diff/render edge case, open an issue with a minimal file sample.
