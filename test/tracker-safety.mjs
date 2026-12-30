@@ -10773,6 +10773,55 @@ for(const action of ['keepBlock','revertBlock']) for(const oneBlock of [false,tr
     assert.notEqual((await tracker.undoWebviewBlock(receipt)).status,'success','exact receipt cannot be replayed');
     assert.equal(disk(p),afterDisk);
 });
+
+for (const event of ['notification', 'delayed read']) {
+    for (const state of ['unchanged', 'external write', 'new editor version', 'new baseline']) {
+        test(`ISSUE-114 late Revert save ${event} after Webview Undo: ${state}`, async () => {
+            const target = file('undo.txt'), baseline = 'a\nseparator\nb\n', edited = 'A\nseparator\nB\n';
+            seed(target, baseline, edited);
+            await scan(target);
+            const result = await tracker.revertBlock(target, tracker.getChangeBlocks(target)[0].blockId, tracker.getReviewToken(target));
+            assert.equal(result.status, 'success', result.reason);
+            const saved = disk(target), doc = document(target);
+            assert.equal(saved, 'a\nseparator\nB\n');
+            const apply = vscode.workspace.applyEdit;
+            vscode.workspace.applyEdit = async edit => {
+                const applied = await apply(edit);
+                if (applied) { tracker.onDocumentChanged({ document: doc }); }
+                return applied;
+            };
+            const receipt = webviewUndoReceipt(result, 'revertBlock');
+            try { assert.equal((await tracker.undoWebviewBlock(receipt)).status, 'success'); }
+            finally { vscode.workspace.applyEdit = apply; }
+            assert.equal(doc.isDirty, true);
+            assert.equal(tracker.getChangeBlocks(target).length, 2);
+            const before = tracker.getReviewToken(target);
+            if (state === 'external write') { fs.writeFileSync(target, saved.replace('a', 'x')); }
+            if (state === 'new editor version') { doc.version++; }
+            if (state === 'new baseline') { tracker.fileSnapshots.set(target, 'different baseline'); }
+            if (event === 'notification') { await tracker.onExternalFileChanged(Uri.file(target)); }
+            else { await scan(target); }
+            if (state === 'unchanged') {
+                assert.deepEqual(tracker.getReviewToken(target), before);
+                assert.equal(tracker.getChangeBlocks(target).length, 2);
+                assert.equal(pending(target)?.currentContent, edited);
+                assert.equal((await tracker.undoWebviewBlock(receipt)).status, 'conflict');
+            } else {
+                assert.equal(pending(target)?.reviewKind, 'unknown');
+                assert.equal(tracker.getReviewToken(target), undefined);
+                if (state === 'external write') {
+                    await waitUntil(() => !tracker.documentChangeTimers.has(target), 5000);
+                    assert.equal(pending(target)?.reviewKind, 'unknown', 'an older editor event cannot clear the conflict');
+                }
+            }
+            assert.equal(doc.isDirty, true);
+            assert.equal(doc.getText(), edited);
+            assert.equal(disk(target), state === 'external write' ? saved.replace('a', 'x') : saved);
+            assert.ok(tracker.revertHistory.some(record => record.id === receipt.revertRecordId));
+        });
+    }
+}
+
 for(const action of ['keepBlock','revertBlock']) test(`ISSUE-114 Ctrl+Z refuses a different latest file or newer review`,async()=>{
     const p=file('first.txt'),q=file('second.txt');
     for(const f of [p,q]){seed(f,'base\n','current\n');await scan(f);}

@@ -1039,6 +1039,9 @@ export class DiffTracker {
     private pendingWriteFiles = new Set<string>();
     private activeWriteFiles = new Set<string>();
     private activeReviewedEdit?: ReviewedEdit;
+    private readonly webviewUndoBuffers = new WeakMap<vscode.TextDocument, {
+        version: number; epoch: number; scopeRevision: string; recordId: string;
+    }>();
     private fileSnapshots = new Map<string, string>();
     private baselineExistingFiles = new Set<string>();
     private unresolvedBaselineFiles: Map<string, string> = new UnresolvedBaselineMap();
@@ -7947,6 +7950,7 @@ export class DiffTracker {
     }
 
     private onDidSaveDocument(doc: vscode.TextDocument): void {
+        this.webviewUndoBuffers.delete(doc);
         const uri=doc.uri.scheme==='file' ? vscode.Uri.file(this.canonicalTrackingPath(doc.uri.fsPath)) : doc.uri;
         if (uri.scheme === 'file') { this.pendingSnapshotReads.delete(uri.fsPath); }
         if (this.deferArchiveRestoreEvent(uri, 'change')) { return; }
@@ -11564,6 +11568,27 @@ export class DiffTracker {
         return job.done;
     }
 
+    // A Revert save can be reported after Webview Undo has restored the
+    // editor but deliberately left the disk unchanged. No time-based grace:
+    // require the exact Undo, review, dirty document and current disk bytes.
+    private matchesUndoneRevert(filePath: string, document: vscode.TextDocument, observed?: CurrentFileState): boolean {
+        const undo = this.webviewUndoBuffers.get(document);
+        if (!undo) { return false; }
+        const record = this.revertHistory[this.revertHistory.length - 1];
+        const item = record?.items[0];
+        const review = this.getReviewToken(filePath);
+        if (this.isCurrentEpoch(undo.epoch) && undo.scopeRevision === this.effectiveMonitoringScope.scopeRevision &&
+            !document.isClosed && document.version === undo.version && record?.id === undo.recordId &&
+            item?.filePath === filePath && review && review.baselineRevision === item.baselineRevision &&
+            review.currentRevision === this.revision(item.before.content, true) && document.getText() === item.before.content &&
+            (!observed || (observed.kind === 'text' && observed.content === item.after.content)) &&
+            this.diskIdentityStillCurrent(filePath, { kind: 'text', content: item.after.content, mode: item.after.mode })) {
+            return true;
+        }
+        this.webviewUndoBuffers.delete(document);
+        return false;
+    }
+
     private async onExternalFileChanged(uri: vscode.Uri): Promise<void> {
         if (uri.scheme === 'file') { uri = vscode.Uri.file(this.canonicalTrackingPath(uri.fsPath)); }
         const epoch = this.sessionEpoch;
@@ -11614,6 +11639,7 @@ export class DiffTracker {
                     edit.version + 1 === doc.version && edit.next === doc.getText() && this.matchesReview(edit.review) &&
                     (this.diskIdentityStillCurrent(filePath, { kind: 'text', content: edit.next }) ||
                         this.diskIdentityStillCurrent(filePath, { kind: 'text', content: edit.content }))) { return; }
+                if (this.matchesUndoneRevert(filePath, doc)) { return; }
                 this.markFileUnavailable(filePath, 'External change while editor has unsaved content; reconcile disk and buffer before review');
                 return;
             }
@@ -12657,6 +12683,7 @@ export class DiffTracker {
         // Its disk snapshot must not erase the newer unsaved review.
         const document = vscode.workspace.textDocuments.find(doc => doc.uri.scheme === 'file' && this.canonicalTrackingPath(doc.uri.fsPath) === filePath);
         if (document?.isDirty && !this.activeWriteFiles.has(filePath)) {
+            if (this.matchesUndoneRevert(filePath, document, state)) { return; }
             this.markFileUnavailable(filePath, 'Disk notification while editor has unsaved content; reconcile disk and buffer before review');
             return;
         }
@@ -14492,7 +14519,7 @@ export class DiffTracker {
     }
 
     private async applyUndoItem(item: PersistedRevertItem, epoch: number,
-        bufferRecovery?: {stillCurrent:()=>boolean}): Promise<ActionResult> {
+        bufferRecovery?: { recordId: string; stillCurrent: () => boolean }): Promise<ActionResult> {
         const isCurrent = () => this.isCurrentEpoch(epoch) && (!bufferRecovery || bufferRecovery.stillCurrent());
         if (!isCurrent()) {
             return this.actionResult(item.filePath, 'cancelled', 'Session changed before recovery');
@@ -14594,6 +14621,16 @@ export class DiffTracker {
                         'Session, baseline or action target changed during recovery; buffer changed and recovery retained',true);
                 }
                 this.pendingWriteFiles.delete(item.filePath);
+                if (document.isDirty) {
+                    // Publish this exact version now. Its delayed editor event
+                    // must not clear a subsequent genuine disk conflict.
+                    const timer = this.documentChangeTimers.get(item.filePath);
+                    if (timer) { clearTimeout(timer); this.documentChangeTimers.delete(item.filePath); }
+                    this.webviewUndoBuffers.set(document, {
+                        version: document.version, epoch, scopeRevision: this.effectiveMonitoringScope.scopeRevision,
+                        recordId: bufferRecovery.recordId
+                    });
+                }
                 this.updateTrackedDiff(item.filePath,item.before.content,{currentExists:true});
                 return {...this.actionResult(item.filePath,'success',undefined,true),bufferNeedsSave:document.isDirty};
             }
@@ -14658,8 +14695,10 @@ export class DiffTracker {
                 this.revision(item.after.content,true)!==token.currentRevision){return conflict();}
             // Leave the recovery evidence available, just like native editor
             // undo before an explicit save. Never consume other records/items.
-            return this.applyUndoItem(item,token.epoch,{stillCurrent:()=>current()&&
-                this.revertHistory[this.revertHistory.length-1]===record});
+            return this.applyUndoItem(item, token.epoch, {
+                recordId: record.id,
+                stillCurrent: () => current() && this.revertHistory[this.revertHistory.length - 1] === record
+            });
         });
     }
 
