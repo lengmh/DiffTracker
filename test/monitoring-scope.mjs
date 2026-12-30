@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import ignore from 'ignore';
+import { initializeProject } from '../out/agentIntegration.js';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -19,9 +20,10 @@ import {
     scopeMigrationMatches,
     detectScopeExpansion,
     evaluateConfiguredScope,
+    isHardUnmonitorableRelativePath,
     validateAndCanonicalizeScope
 } from '../out/monitoringScope.js';
-import { detectLocalPathCaseSensitivity } from '../out/utils/pathIdentity.js';
+import { createPathIdentityRuntimeContext, detectLocalPathCaseSensitivity } from '../out/utils/pathIdentity.js';
 import {ScopeOperationProgress,notifyScopeProgress} from '../out/utils/scopeOperationProgress.js';
 
 const roots = [
@@ -435,6 +437,95 @@ console.log('monitoring scope canonicalization and expansion tests passed');
     }), roots, 'linux').scope;
     assert.equal(evaluateConfiguredScope(whole, 'frontend', 'node_modules/a.js', true).monitored, true);
     assert.equal(evaluateConfiguredScope(whole, 'frontend', 'secret/a.txt', false).monitored, false);
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-comment-boundary-'));
+    try {
+        const create = relative => {
+            fs.mkdirSync(path.dirname(path.join(folder, relative)), { recursive: true });
+            fs.writeFileSync(path.join(folder, relative), 'ordinary data');
+        };
+        create('AGENTS.md');
+        const identity = { name: 'frontend', uri: pathToFileURL(folder).href,
+            caseSensitive: detectLocalPathCaseSensitivity(folder) };
+        const check = target => evaluateConfiguredScope(whole, identity, target, true);
+        const file = '.difftracker/comments/C12345678.json';
+        const ordinary = { monitored: true, source: 'wholeWorkspace' };
+        const managed = { monitored: false, source: 'hardBoundary' };
+        create(file);
+        assert.deepEqual(check(file), ordinary, 'a directory name alone is not an internal project');
+        fs.mkdirSync(path.join(folder, 'nested'));
+        fs.renameSync(path.join(folder, '.difftracker'), path.join(folder, 'nested', '.difftracker'));
+        create('.vscode/' + file);
+        assert.deepEqual(check('.vscode/' + file), ordinary, 'unrelated old-style names are not enough to claim ownership');
+        create('.vscode/.difftracker/comments/notes.md');
+        create('.difftracker-notes/file.md');
+        fs.writeFileSync(path.join(folder, '.difftracker'), 'ordinary user file');
+        assert.deepEqual(check('.difftracker'), ordinary);
+        fs.renameSync(path.join(folder, '.difftracker'), path.join(folder, 'user.txt'));
+        await initializeProject(folder);
+        create(file);
+        assert.deepEqual(check(file), managed);
+        assert.deepEqual(check('.difftracker/manifest.json'), managed);
+        assert.deepEqual(check('.difftracker/README.md'), managed);
+        assert.deepEqual(check('nested/' + file), ordinary);
+        assert.deepEqual(check('.vscode/' + file), managed);
+        assert.deepEqual(check('.vscode/.difftracker/comments/notes.md'), ordinary);
+        assert.deepEqual(check('.difftracker-notes/file.md'), ordinary);
+        assert.deepEqual(check('AGENTS.md'), ordinary);
+        const alias = '.DIFFTRACKER/comments/C12345678.json';
+        if (identity.caseSensitive) { create(alias); }
+        assert.deepEqual(check(alias), identity.caseSensitive ? ordinary : managed);
+        const requested = valid({ includes: [{ scope: 'all', path: '.difftracker' }] });
+        assert.equal(validateAndCanonicalizeScope(requested, [identity]).ok, false);
+        // Exercise the spelling on disk, not just a differently cased request.
+        if (!identity.caseSensitive) {
+            fs.renameSync(path.join(folder, '.difftracker'), path.join(folder, '.DIFFTRACKER'));
+            fs.renameSync(path.join(folder, '.vscode'), path.join(folder, '.VSCODE'));
+            fs.renameSync(path.join(folder, '.VSCODE/.difftracker'), path.join(folder, '.VSCODE/.DIFFTRACKER'));
+            fs.renameSync(path.join(folder, '.VSCODE/.DIFFTRACKER/comments'), path.join(folder, '.VSCODE/.DIFFTRACKER/COMMENTS'));
+        }
+        const old = '.VSCODE/.DIFFTRACKER/COMMENTS/';
+        for (const target of [alias, old + 'C12345678.json', old + 'cabcdef12.3.REPLY.JSON',
+            old + 'cabcdef12.4.RESULT.JSON', old + 'cabcdef12.JSON.0123456789ABCDEF.BAK',
+            old + 'cabcdef12.JSON.0123456789ABCDEF0123456789ABCDEF.BAK', old + '.cabcdef12.5.LOCKS/1.claim']) {
+            create(target);
+            const request = valid({ includes: [{ scope: 'all', path: target }] });
+            assert.deepEqual(check(target), identity.caseSensitive ? ordinary : managed, target);
+            assert.deepEqual(evaluateConfiguredScope(valid(), identity, target, false),
+                identity.caseSensitive ? { monitored: true, source: 'ordinaryPolicy' } : managed, target);
+            assert.equal(validateAndCanonicalizeScope(request, [identity]).ok, identity.caseSensitive, target);
+            assert.deepEqual(evaluateConfiguredScope(request, identity, target, true),
+                identity.caseSensitive ? { monitored: true, source: 'explicitInclude' } : managed, target);
+        }
+        for (const name of ['notes.md', 'C12345678.0.reply.json', 'C12345678.json.0123.bak',
+            '.C12345678.01.locks/1.claim', 'C00000000.json/extra.txt']) {
+            create(old + name);
+            assert.deepEqual(check(old + name), ordinary, name);
+        }
+        // The comments directory can have different lookup semantics from the root.
+        const parent = identity.caseSensitive ? '.vscode/.difftracker/comments/' : old;
+        const actual = parent + 'cabcdef12.6.REPLY.JSON';
+        const canonical = path.join(folder, parent, 'Cabcdef12.6.reply.json');
+        create(actual);
+        await withLookups([], [canonical], async () => {
+            assert.deepEqual(check(actual), ordinary, 'a missing protocol spelling is not an alias');
+        });
+        await withLookups([[canonical, path.join(folder, actual)]], [], async () => {
+            assert.deepEqual(check(actual), managed, 'a proven alias is protected even under a sensitive root');
+        });
+        if (identity.caseSensitive) {
+            const bounded = createPathIdentityRuntimeContext();
+            bounded.prefixBudget.remainingEntries = bounded.budget.remainingEntries = 0;
+            assert.equal(isHardUnmonitorableRelativePath(actual, identity, false, undefined, bounded), false);
+            if (process.platform !== 'win32') {
+                fs.symlinkSync(path.basename(actual), canonical);
+                assert.deepEqual(check(actual), ordinary, 'a neighboring protocol symlink cannot claim an ordinary file');
+            }
+        }
+        assert.deepEqual(check(file), managed);
+        fs.writeFileSync(path.join(folder, '.difftracker', 'manifest.json'), '{}');
+        assert.deepEqual(check(file), ordinary, 'an invalid marker cannot suppress unrelated data');
+        assert.deepEqual(check(old + 'C12345678.json'), ordinary);
+    } finally { fs.rmSync(folder, { recursive: true, force: true }); }
 }
 
 

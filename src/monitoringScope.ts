@@ -3,6 +3,7 @@ import { fileURLToPath } from 'url';
 import * as path from 'path';
 import * as fs from 'fs';
 import ignore from 'ignore';
+import { isManagedProject } from './agentIntegration';
 import {
     asciiCaseFold,
     createPathIdentityRuntimeContext,
@@ -604,6 +605,24 @@ function explicitPatternForIgnore(pattern: string): string {
     return value;
 }
 
+// ASCII folding only finds candidates. Distinct entries with similar names
+// must not become owned resources, even below an insensitive workspace root.
+function commentStoragePrefix(parts: string[], rootCaseSensitive: boolean): string | undefined {
+    // Only the first lookup is governed by the root's verified case semantics.
+    const first = rootCaseSensitive ? parts[0] : asciiCaseFold(parts[0] ?? '');
+    if (first === '.difftracker') { return first; }
+    if (first !== '.vscode' || !parts[3] || asciiCaseFold(parts[1]) !== '.difftracker' ||
+        asciiCaseFold(parts[2]) !== 'comments') { return undefined; }
+
+    // A confirmed migration keeps only these protocol names reserved. Locks
+    // cover their descendants; a file name does not reserve a subtree.
+    const name = asciiCaseFold(parts[3]).replace(/^(\.?)c/, '$1C');
+    const lock = /^\.C[a-f0-9]{8}\.[1-9][0-9]*\.locks$/.test(name);
+    const file = parts.length === 4 &&
+        /^C[a-f0-9]{8}(?:\.json(?:\.(?:[a-f0-9]{16}|[a-f0-9]{32})\.bak)?|\.[1-9][0-9]*\.(?:reply|result)\.json)$/.test(name);
+    return lock || file ? '.vscode/.difftracker/comments/' + name : undefined;
+}
+
 export function isHardUnmonitorableRelativePath(
     relativePath: string,
     identity: boolean | WorkspaceRootIdentity = true,
@@ -615,11 +634,28 @@ export function isHardUnmonitorableRelativePath(
     const rootCaseSensitive = typeof identity === 'boolean'
         ? identity
         : identity.caseSensitive ?? false;
+    const lookupContext = runtimeContext ?? (rootPath && !workBudget ? createPathIdentityRuntimeContext() : undefined);
     const resolved = rootPath
-        ? resolveRelativePathIdentity(rootPath, relativePath, rootCaseSensitive, workBudget, runtimeContext)
+        ? resolveRelativePathIdentity(rootPath, relativePath, rootCaseSensitive, workBudget, lookupContext)
         : undefined;
     const parts = (resolved?.resolvedRelativePath ?? relativePath)
         .replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/$/, '').split('/').filter(Boolean);
+    // Reserve only the owned project metadata at this workspace root. A file or
+    // unrelated nested directory of the same name is still ordinary user data.
+    const storage = rootPath && commentStoragePrefix(parts, rootCaseSensitive);
+    if (storage && rootPath && resolved && isManagedProject(rootPath)) {
+        const depth = storage.split('/').length;
+        const target = parts.slice(0, depth).join('/');
+        if (target === storage) { return true; }
+        const canonical = resolveRelativePathIdentity(rootPath, storage, rootCaseSensitive, workBudget, lookupContext);
+        if (canonical.identity === target) { return true; }
+        // A missing or linked protocol spelling must not hide a distinct file.
+        // Even after enumeration stops, direct lookup can distinguish the two.
+        if ((resolved.unavailable || canonical.unavailable) &&
+            sameExistingDirectoryEntry(path.join(rootPath, target), path.join(rootPath, storage)) !== false) {
+            return true;
+        }
+    }
     return parts.some((part, index) => {
         const folded = asciiCaseFold(part);
         const reserved = folded === '.git' ||

@@ -17,8 +17,8 @@ This guide is for contributors building Code Diff Tracker from source. For insta
 - `npm run lint`: check source code with ESLint.
 - `npm test`: compile and run the automated test suite.
 - `npm run test:host`: run the VS Code Extension Host tests.
-- `npm run test:comments`: run the local review comment tests after compilation.
-- `npm run test:comments-host`: run the comment round trip in an isolated VS Code profile after compilation. Set `VSCODE_EXECUTABLE_PATH` to use a local VS Code executable. To run in Simplified Chinese, set `VSCODE_TEST_LANGUAGE_PACKS` to the `languagepacks.json` file of a VS Code profile with that language pack installed. The test checks the actual host language.
+- `npm run test:comments`: after compilation, exercise private defaults, Git tracking and ignore rules, instruction previews, revision-bound replies and migration recovery. The fixtures use disposable local Git repositories and terminate their own writers at explicit checkpoints.
+- `npm run test:comments-host`: run the comment round trip in an isolated VS Code profile after compilation. Set `VSCODE_EXECUTABLE_PATH` to use a local VS Code executable. To run in Simplified Chinese, set `VSCODE_TEST_LANGUAGE_PACKS` to the `languagepacks.json` file of a VS Code profile with that language pack installed. The test checks the actual host language. It substitutes interactive choices while using the registered commands, real editor, preview provider, storage, watcher and recording paths. Check persisted folder consent separately in a normal two-root development profile; an extension-test host may use an in-memory workspace database.
 - `npm run test:performance`: run performance checks.
 - `npm run package`: build a VSIX for local installation.
 

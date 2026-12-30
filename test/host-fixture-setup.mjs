@@ -239,7 +239,12 @@ test('S4 settings are seeded after Native exits and restores its files, before t
                 assert.equal(path.resolve(options.launchArgs[0]), path.resolve(workspace));
                 assert.equal(path.basename(options.extensionTestsPath), 'review-comments.test.cjs');
                 assert.equal(env.EXPECTED_COMMENT_LOCALE, 'en');
-                assert.deepEqual(fs.readdirSync(workspace).sort(), ['deleted-directory', '章节.tex']);
+                assert.deepEqual(fs.readdirSync(workspace).sort(), ['deleted-directory', 'notes', '章节.tex']);
+                assert.deepEqual(fs.readdirSync(path.join(workspace, 'notes')), ['.difftracker']);
+                const ordinary = path.join(workspace, 'notes', '.difftracker');
+                assert.deepEqual(fs.readdirSync(ordinary), ['chapter.tex']);
+                assert.equal(fs.readFileSync(path.join(ordinary, 'chapter.tex'), 'utf8'), 'ordinary same-name directory\\n',
+                    'the unowned same-name directory must be present before recording starts');
                 assert.equal(fs.readFileSync(path.join(workspace, 'deleted-directory', 'nested', 'deleted.tex'), 'utf8'),
                     'An actual recorded before-image\\n', 'the deletion before-image must be seeded before the Host starts');
                 assert.ok(options.launchArgs.some(value => value.includes('review-comments-user-data')));
