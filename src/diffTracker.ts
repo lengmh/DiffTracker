@@ -309,6 +309,7 @@ interface ImportedDirectoryRollbackState {
 
 interface BaselineTransaction {
     epoch: number;
+    invalidCandidate?: boolean;
     valid?: () => boolean;
     // Scope preparation can reuse the checked affected-review set until its
     // review version changes. Durable barriers always use valid above.
@@ -2145,13 +2146,20 @@ export class DiffTracker {
             const relevantOwner=(directory:string) => selected(directory) || fileTargets.some(target => path.dirname(target.path)===directory);
             const owners = new Map([...this.supplementalDirectoryWatchers].filter(([directory])=>relevantOwner(directory)).map(([directory, owner]) =>
                 [directory, { owner, revision: owner.eventRevision ?? 0 }]));
+            // Record the veto at validation. A notification queued after a
+            // failed write is not evidence that it cancelled certification.
+            let interruptedByEvent = false;
+            const recordDeferredEventVeto = () => {
+                interruptedByEvent = [...this.restoreEvents.keys()].some(selected);
+                return interruptedByEvent;
+            };
             const ownerCoverageCurrent = () => current() && this.coverageGeneration === generation &&
                 (hostParents.size === 0 || (this.fileWatchers === hostWatchers && this.fileWatchers.length > 0)) &&
                 [...hostParents].every(([directory,identity]) => {
                     try { return this.supplementalIdentityMatches(fs.lstatSync(directory,{bigint:true}),identity); }
                     catch { return false; }
                 }) &&
-                !this.coverageRecheckOverflow && ![...this.restoreEvents.keys()].some(selected) &&
+                !this.coverageRecheckOverflow && !recordDeferredEventVeto() &&
                 [...deferredTargets].every(([target,{identity}])=>{
                     try {
                         const live=fs.lstatSync(target,{bigint:true});
@@ -2207,9 +2215,11 @@ export class DiffTracker {
                 }
                 recoverableControls.push([target, evidence]);
             }
-            if (!ownerCoverageCurrent() || handoffs.some(handoff => !handoff.stillCurrent())) {
-                return { status: 'limited', reason: `Files, settings or watcher ownership changed during ${operation}. Coverage remains unverified; retry after activity settles.` };
-            }
+            const coverageChanged = (): ObservationCoverageRecheckResult => ({
+                status: 'limited',
+                reason: `Files, settings or watcher ownership changed during ${operation}. Coverage remains unverified; retry after activity settles.`
+            });
+            if (!ownerCoverageCurrent() || handoffs.some(handoff => !handoff.stillCurrent())) { return coverageChanged(); }
 
             // Only retirement is transactional. Discovery must not run inside
             // this transaction: its bounded additions have their own save barrier.
@@ -2282,7 +2292,14 @@ export class DiffTracker {
                 }
                 committed = await this.flushPersistState(false, transaction) && ownerCoverageCurrent();
                 this.endBaselineTransaction(transaction, committed);
-                if (!committed) { return { status: 'failed', reason: 'Coverage certification could not be saved or became stale; original review and unverified coverage are retained.' }; }
+                if (!committed) {
+                    // Neither an invalid candidate nor a failure to restore
+                    // the write marker is a clean cancellation by a watcher.
+                    if (interruptedByEvent && !transaction.invalidCandidate && !this.persistenceFailed && current()) {
+                        return coverageChanged();
+                    }
+                    return { status: 'failed', reason: 'Coverage certification could not be saved or became stale; original review and unverified coverage are retained.' };
+                }
             } finally {
                 if (this.baselineTransaction === transaction) { this.endBaselineTransaction(transaction, false); }
             }
@@ -5125,6 +5142,7 @@ export class DiffTracker {
             extensionHostShutdown,
             synchronousPublication: creations.length > 0,
             current: transactionCurrent,
+            onInvalidCandidate: transaction ? () => { transaction.invalidCandidate = true; } : undefined,
             authorize: () => {
                 if (!transactionCurrent() ||
                     (transaction?.baselineRecovery && completionVersion !== this.baselineCompletionVersion) ||

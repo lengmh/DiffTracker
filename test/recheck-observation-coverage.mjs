@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { isBuiltin } from 'node:module';
 import path from 'node:path';
 import { validateAndCanonicalizeScope } from '../out/monitoringScope.js';
 
@@ -1141,6 +1142,126 @@ export function registerRecheckObservationCoverage(h, fixture) {
         assert.equal(tracker.getTrackedChanges().find(change => change.filePath === created)?.baselineExists, false);
         assert.ok(tracker.getSubtreeCoverageGaps().length > 0);
     }));
+
+    async function seedCertification(context, store = 'json') {
+        const { dir } = context;
+        let { tracker } = context;
+        const sibling = path.join(dir, 'sibling.txt');
+        fs.writeFileSync(sibling, 'original sibling');
+        const target = await seed(context);
+        if (store === 'sqlite') {
+            const storage = tracker.storageUri;
+            await tracker.dispose();
+            tracker = new h.DiffTracker(storage, store);
+            h.setTracker(tracker);
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.ok(tracker.sessionStore.incremental);
+        }
+        const token = tracker.getReviewToken(target);
+        assert.ok(token);
+        const editSibling = () => {
+            fs.writeFileSync(sibling, 'edited during certification');
+            tracker.fileWatchers[0].emit('change', Uri.file(sibling));
+        };
+        const checkReview = () => {
+            assert.equal(tracker.getOriginalContent(target), 'baseline');
+            assert.deepEqual(tracker.getReviewToken(target), token);
+            assert.equal(tracker.getOriginalContent(sibling), 'original sibling');
+            assert.equal(tracker.getTrackedChange(sibling)?.currentContent, 'edited during certification');
+        };
+        const checkUnverified = () => {
+            assert.ok(tracker.getSubtreeCoverageGaps().some(gap =>
+                gap.targetPath === dir && gap.reasonCode === 'coverage-recheck-incomplete'));
+            if (store === 'json') {
+                assert.ok(savedState(tracker).coverageGaps.some(([root, gap]) =>
+                    root === dir && gap.subtree?.reasonCode === 'coverage-recheck-incomplete'));
+            }
+            checkReview();
+        };
+        return { tracker, editSibling, checkReview, checkUnverified };
+    }
+
+    test('RECHECK certification interrupted by a watcher preserves the review and replays the edit', () => fixture(async context => {
+        const { tracker, editSibling, checkReview, checkUnverified } = await seedCertification(context);
+        const gate = h.pause(path.join(tracker.storageUri.fsPath, 'session-state.json'), 'copy',
+            () => tracker.getMonitoringLifecycleStatus().baselineTransactionActive);
+        const recheck = tracker.recheckObservationCoverage();
+        try {
+            await Promise.race([gate.entered, recheck.then(result => assert.fail(JSON.stringify(result)))]);
+            editSibling();
+        } finally { gate.release(); }
+        const result = await recheck;
+        assert.equal(result.status, 'limited', result.reason);
+        checkUnverified();
+        assert.equal((await tracker.recheckObservationCoverage()).status, 'rechecked');
+        assert.deepEqual(tracker.getSubtreeCoverageGaps(), []);
+        checkReview();
+    }));
+
+    const stores = isBuiltin('node:sqlite') ? ['json', 'sqlite'] : ['json'];
+    for (const store of stores) {
+        for (const overLimit of [false, true]) {
+            test(`RECHECK certification with an early notification (${store}, over limit=${overLimit})`, () => fixture(async context => {
+                const { tracker, editSibling, checkUnverified } = await seedCertification(context, store);
+                const limit = tracker.maxPersistedSnapshots;
+                let delivered = false;
+                const listener = tracker.onDidChangeLifecycleState(() => {
+                    if (!tracker.getMonitoringLifecycleStatus().baselineTransactionActive) {
+                        tracker.maxPersistedSnapshots = limit;
+                    } else if (!delivered) {
+                        delivered = true;
+                        // Only the certification candidate can exceed the limit, not the cleanup save.
+                        if (overLimit) { tracker.maxPersistedSnapshots = 0; }
+                        editSibling();
+                    }
+                });
+                try {
+                    const result = await tracker.recheckObservationCoverage();
+                    assert.equal(delivered, true);
+                    assert.equal(result.status, overLimit ? 'failed' : 'limited', result.reason);
+                    assert.equal(tracker.getIsRecording(), true);
+                    checkUnverified();
+                } finally {
+                    listener.dispose();
+                    tracker.maxPersistedSnapshots = limit;
+                }
+            }));
+        }
+    }
+
+    for (const failure of ['backup copy', 'marker rewrite']) {
+        test(`RECHECK certification reports a failed ${failure} despite a watcher notification`, () => fixture(async context => {
+            const { tracker, editSibling, checkUnverified } = await seedCertification(context);
+            const atCopy = failure === 'backup copy';
+            const file = path.join(tracker.storageUri.fsPath, atCopy ? 'session-state.json' : 'session-state.unsaved');
+            const gate = h.pause(file, atCopy ? 'copy' : 'afterDelete',
+                () => tracker.getMonitoringLifecycleStatus().baselineTransactionActive);
+            let failed = false;
+            const listener = tracker.onDidChangeLifecycleState(() => {
+                const state = tracker.getMonitoringLifecycleStatus();
+                if (!state.baselineTransactionActive || !state.persistenceFailed || failed) { return; }
+                failed = true;
+                h.faults.delete(file); // The subsequent cleanup save can succeed.
+                if (atCopy) { editSibling(); } // Late activity did not cause the copy failure.
+            });
+            const recheck = tracker.recheckObservationCoverage();
+            try {
+                await Promise.race([gate.entered, recheck.then(result => assert.fail(JSON.stringify(result)))]);
+                h.faults.set(file, { [atCopy ? 'copy' : 'write']: new Error('Cannot complete ' + failure) });
+                if (!atCopy) { editSibling(); } // The veto requires the deleted marker to be restored.
+                gate.release();
+                const result = await recheck;
+                assert.equal(failed, true);
+                assert.equal(result.status, 'failed', result.reason);
+                assert.equal(tracker.getIsRecording(), true);
+                checkUnverified();
+            } finally {
+                gate.release();
+                listener.dispose();
+                h.faults.delete(file);
+            }
+        }));
+    }
 
     test('RECHECK event overflow remains visibly unverified after bounded replay', () => fixture(async context => {
         const { tracker, dir } = context;
