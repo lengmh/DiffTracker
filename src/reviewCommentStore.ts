@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'crypto';
 import * as fs from 'fs/promises';
 import { hostname } from 'os';
 import * as path from 'path';
+import { commentsDirectory, directoryAvailable, DirtyCheck, hasCommentsDirectory, verifyPreviousProject, verifyProject } from './agentIntegration';
 
 export const statuses = ['open', 'discuss', 'review', 'reopened', 'resolved'] as const;
 export type Status = typeof statuses[number];
@@ -14,6 +15,10 @@ export interface Anchor {
     documentHash: string;
     unique: boolean;
 }
+export type Message =
+    | { author: 'user'; body: string; confirmedProposal?: number }
+    | { author: 'agent'; body: string; kind?: 'question' | 'proposal' | 'result' };
+
 export interface ReviewComment {
     id: string;
     revision: number;
@@ -21,8 +26,10 @@ export interface ReviewComment {
     file: string;
     anchor: Anchor;
     status: Status;
-    messages: { author: 'user' | 'agent'; body: string }[];
+    messages: Message[];
     replyFile?: string;
+    resultFile?: string;
+    requestHash?: string;
 }
 
 const idPattern = /^C[a-f0-9]{8}$/;
@@ -71,7 +78,7 @@ export function locateAnchor(text: string, anchor: Anchor, hash = documentDigest
     return match >= 0 && text.indexOf(context, match + 1) < 0 ? match + before.length : undefined;
 }
 
-export function sourcePath(comment: ReviewComment, roots: readonly string[]): string | undefined {
+export function sourcePath(comment: Pick<ReviewComment, 'root' | 'file'>, roots: readonly string[]): string | undefined {
     if (!roots.includes(comment.root) || !path.isAbsolute(comment.root) ||
         typeof comment.file !== 'string' || /[\\:\0]/.test(comment.file) ||
         comment.file.split('/').some(part => !part || part === '.' || part === '..' || part === '.git')) {
@@ -84,18 +91,43 @@ function expectedReply(id: string, revision: number, status: Status) {
     return status === 'open' || status === 'reopened' ? `${id}.${revision}.reply.json` : undefined;
 }
 
+// The path and revision alone cannot distinguish a same-revision replacement.
+// This binds replies to a snapshot, not to an identity or permission to execute.
+function requestHash(record: ReviewComment): string {
+    return documentDigest(JSON.stringify({ ...record, requestHash: undefined }));
+}
+
+function validMessage(message: Message, index: number, messages: Message[]): boolean {
+    if (!validBody(message?.body)) { return false; }
+    if (message.author === 'agent') {
+        return !('confirmedProposal' in message) &&
+            (message.kind === undefined || ['question', 'proposal', 'result'].includes(message.kind));
+    }
+    if (message.author !== 'user' || 'kind' in message) { return false; }
+    if (message.confirmedProposal === undefined) { return true; }
+    const prior = messages[index - 1];
+    return Number.isSafeInteger(message.confirmedProposal) && message.confirmedProposal > 0 &&
+        prior?.author === 'agent' && prior.kind === 'proposal';
+}
+
 function validate(record: ReviewComment, id: string): void {
     const a = record.anchor;
     if (!idPattern.test(id) || record.id !== id || !Number.isSafeInteger(record.revision) || record.revision < 1 ||
         typeof record.root !== 'string' || !sourcePath(record, [record.root]) || !statuses.includes(record.status) ||
         record.replyFile !== expectedReply(id, record.revision, record.status) ||
+        (record.requestHash !== undefined && !/^[0-9a-f]{64}$/.test(record.requestHash)) ||
         !a || typeof a.unique !== 'boolean' || !Number.isSafeInteger(a.startLine) || a.startLine < 1 ||
         !Number.isSafeInteger(a.startColumn) || a.startColumn < 1 ||
         typeof a.originalText !== 'string' || !a.originalText || a.originalText.length > 32000 ||
         typeof a.before !== 'string' || a.before.length > 64 || typeof a.after !== 'string' || a.after.length > 64 ||
         typeof a.documentHash !== 'string' || !/^[a-f0-9]{64}$/.test(a.documentHash) ||
         !Array.isArray(record.messages) || record.messages[0]?.author !== 'user' ||
-        !record.messages.every(m => (m.author === 'user' || m.author === 'agent') && validBody(m.body))) {
+        !record.messages.every(validMessage)) {
+        throw new Error(`Invalid comment ${id}.`);
+    }
+    const last = record.messages[record.messages.length - 1];
+    const proposal = record.status === 'review' && last.author === 'agent' && last.kind === 'proposal';
+    if (record.resultFile !== (proposal ? `${id}.${record.revision}.result.json` : undefined)) {
         throw new Error(`Invalid comment ${id}.`);
     }
 }
@@ -107,6 +139,7 @@ async function readJson(file: string) {
 }
 
 const localHost = `${process.platform}:${hostname()}`;
+const hostId = documentDigest(localHost);
 const busy = () => new Error('Another extension host is updating this comment. Refresh Comments and try again.');
 
 async function exists(file: string) {
@@ -116,7 +149,7 @@ async function exists(file: string) {
 }
 
 function ownerHasExited(owner: { host?: unknown; pid?: unknown }) {
-    if (owner?.host !== localHost || typeof owner.pid !== 'number' ||
+    if ((owner?.host !== localHost && owner?.host !== hostId) || typeof owner.pid !== 'number' ||
         !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || owner.pid > 0x7fffffff) {
         return false;
     }
@@ -134,7 +167,7 @@ async function withRevisionLock(
     work: (temp: string, commit: () => void) => Promise<void>
 ) {
     const locks = path.join(directory, `.${record.id}.${record.revision}.locks`);
-    await fs.mkdir(locks, { recursive: true, mode: 0o700 });
+    await directoryAvailable(locks, true);
     let last = 0;
     for (const name of await fs.readdir(locks)) {
         const match = /^([1-9][0-9]*)\.claim$/.exec(name);
@@ -153,7 +186,7 @@ async function withRevisionLock(
     let claimed = false;
     let committed = false;
     try {
-        await fs.writeFile(owner, JSON.stringify({ pid: process.pid, host: localHost }), { mode: 0o600 });
+        await fs.writeFile(owner, JSON.stringify({ pid: process.pid, host: hostId }), { mode: 0o600 });
         try {
             // Claim a new generation atomically: never remove/replace the old owner's claim
             // during recovery, so two recovering hosts cannot clear a fresh writer's lock.
@@ -179,18 +212,113 @@ async function withRevisionLock(
     }
 }
 
-export class ReviewCommentStore {
-    constructor(readonly directory: string, private readonly onLateReply?: (file: string) => void) {}
+interface Migration {
+    id: string;
+    revision: number;
+    source: 'workspace' | 'previous';
+    token: string;
+    digest: string;
+}
 
-    private async write(record: ReviewComment, previous?: ReviewComment, importing = false) {
+async function readMigration(file: string, id: string): Promise<Migration> {
+    const data = await readJson(file);
+    if (data?.id !== id || !Number.isSafeInteger(data.revision) || data.revision < 1 ||
+        (data.source !== 'workspace' && data.source !== 'previous') ||
+        typeof data.token !== 'string' || !/^[a-f0-9]{32}$/.test(data.token) ||
+        typeof data.digest !== 'string' || !/^[a-f0-9]{64}$/.test(data.digest)) {
+        throw new Error(`Invalid migration for ${id}.`);
+    }
+    return data;
+}
+
+async function stage(file: string, data: string) {
+    const handle = await fs.open(file, 'wx', 0o600);
+    try {
+        await handle.writeFile(data);
+        await handle.sync();
+    } finally { await handle.close(); }
+}
+
+type SourceCheck = (record: ReviewComment, creating?: boolean) => Promise<void>;
+
+export class ReviewCommentStore {
+    constructor(readonly directory: string, private readonly onLateReply?: (file: string) => void,
+        private readonly project?: { root: string; dirty?: DirtyCheck; previousLayout?: boolean;
+            expectedId?: string; current?: () => boolean }, private readonly checkSource?: SourceCheck) {}
+
+    static forProject(root: string, onLateReply?: (file: string) => void, dirty?: DirtyCheck,
+        expectedProjectId?: string, current?: () => boolean, checkSource?: SourceCheck) {
+        return new ReviewCommentStore(commentsDirectory(root), onLateReply,
+            { root, dirty, expectedId: expectedProjectId, current }, checkSource);
+    }
+
+    static previousProject(root: string, onLateReply?: (file: string) => void, dirty?: DirtyCheck,
+        current?: () => boolean, checkSource?: SourceCheck) {
+        return new ReviewCommentStore(commentsDirectory(path.join(root, '.vscode')), onLateReply,
+            { root, dirty, previousLayout: true, current }, checkSource);
+    }
+
+    get isLegacy() { return !this.project || !!this.project.previousLayout; }
+
+    async available() {
+        if (this.project?.previousLayout) {
+            const settings = path.join(this.project.root, '.vscode');
+            return await directoryAvailable(settings, false) && await hasCommentsDirectory(settings);
+        }
+        return this.project ? hasCommentsDirectory(this.project.root) : directoryAvailable(this.directory, false);
+    }
+
+    private async verifyAccess(root: string, expectedId = this.project?.expectedId) {
+        if (this.project && (this.project.root !== root || this.project.current?.() === false)) {
+            throw new Error('The workspace folder is unavailable.');
+        }
+        if (this.project && !this.project.previousLayout) {
+            const id = await verifyProject(root, expectedId);
+            const directory = path.dirname(this.directory);
+            this.checkSaved(path.join(directory, 'manifest.json'), path.join(directory, '.gitignore'),
+                path.join(directory, 'README.md'));
+            return id;
+        }
+        if (!await this.available()) { throw new Error('The workspace folder is unavailable.'); }
+    }
+
+    private checkSaved(...files: (string | undefined)[]) {
+        if (this.project?.current?.() === false) { throw new Error('The workspace folder is unavailable.'); }
+        for (const file of files) {
+            if (file && this.project?.dirty?.(file)) { throw new Error(`Save your changes before continuing: ${file}`); }
+        }
+    }
+
+    private migrationFile(id: string) { return path.join(this.directory, `.${id}.migration`); }
+
+    private async checkWritable(record: ReviewComment, creating = false) {
+        await this.verifyAccess(record.root);
+        if (this.project?.previousLayout) { await verifyPreviousProject(record.root, record.id); }
+        // A nested workspace folder may have taken ownership since the thread
+        // was rendered. Recheck on the locked write path, not only on refresh.
+        await this.checkSource?.(record, creating);
+        const channel = record.replyFile ?? record.resultFile;
+        this.checkSaved(path.join(this.directory, `${record.id}.json`), channel && path.join(this.directory, channel));
+        // A crash after exclusive publication may leave the journal behind. No edit,
+        // reply import or deletion may overtake the final removal of that journal.
+        if (!this.isLegacy && await exists(this.migrationFile(record.id))) { throw busy(); }
+    }
+
+    private async write(record: ReviewComment, previous?: ReviewComment, imported?: unknown) {
         validate(record, record.id);
+        // Keep the in-memory shape identical to the JSON returned after restart.
+        if (record.replyFile === undefined) { delete record.replyFile; }
+        if (record.resultFile === undefined) { delete record.resultFile; }
+        if (record.replyFile || record.resultFile) { record.requestHash = requestHash(record); }
+        else { delete record.requestHash; }
         const data = JSON.stringify(record, null, 2) + '\n';
         if (Buffer.byteLength(data) > maxBytes) { throw new Error('Comment exceeds 256 KiB.'); }
         const file = path.join(this.directory, `${record.id}.json`);
         if (!previous) {
+            await this.checkWritable(record, true);
             await fs.writeFile(file, data, { flag: 'wx', mode: 0o600 });
         } else {
-            await this.update(previous, data, importing);
+            await this.update(previous, data, imported);
         }
         return record;
     }
@@ -214,23 +342,28 @@ export class ReviewCommentStore {
     }
 
     // Deletions take the same lock and check the same snapshot as edits and imports.
-    private async update(previous: ReviewComment, data: string | undefined, importing = false) {
+    private async update(previous: ReviewComment, data: string | undefined, imported?: unknown) {
+        validate(previous, previous.id);
         const file = path.join(this.directory, `${previous.id}.json`);
-        const reply = !importing && previous.replyFile ? path.join(this.directory, previous.replyFile) : undefined;
+        const channel = previous.replyFile ?? previous.resultFile;
+        const reply = channel && path.join(this.directory, channel);
+        await this.checkWritable(previous);
         await this.checkCurrent(previous);
         await withRevisionLock(this.directory, previous, async (temp, commit) => {
+            await this.checkWritable(previous);
             await this.checkCurrent(previous);
             if (data === undefined) {
                 await this.checkPendingReply(reply);
                 // Keep the complete conversation until its old reply files are gone.
                 await this.discardAbandonedStaging(previous, temp);
-                const replyPattern = new RegExp(`^${previous.id}\\.([1-9][0-9]*)\\.reply\\.json$`);
+                const replyPattern = new RegExp(`^${previous.id}\\.([1-9][0-9]*)\\.(?:reply|result)\\.json$`);
                 for (const name of await fs.readdir(this.directory)) {
                     const match = replyPattern.exec(name);
                     if (match && Number(match[1]) < previous.revision) {
                         await fs.unlink(path.join(this.directory, name));
                     }
                 }
+                await this.checkWritable(previous);
                 await this.checkPendingReply(reply);
                 await this.checkCurrent(previous);
                 await fs.unlink(file);
@@ -242,7 +375,12 @@ export class ReviewCommentStore {
                 for (let attempt = 0; ; attempt++) {
                     // A reply lookup can yield to another writer. Compare the
                     // whole conversation after that lookup on every attempt.
-                    await this.checkPendingReply(reply);
+                    await this.checkWritable(previous);
+                    if (imported === undefined) {
+                        await this.checkPendingReply(reply);
+                    } else if (!reply || JSON.stringify(await readJson(reply)) !== JSON.stringify(imported)) {
+                        throw new Error('The conversation changed. Refresh Comments and try again.');
+                    }
                     await this.checkCurrent(previous);
                     try {
                         await fs.rename(temp, file);
@@ -257,7 +395,7 @@ export class ReviewCommentStore {
             commit();
             // Agent writers do not take the extension's lock. A reply arriving after the
             // final check is kept on disk but must not be mistaken for an imported reply.
-            if (reply && await exists(reply).catch(() => false)) {
+            if (imported === undefined && reply && await exists(reply).catch(() => false)) {
                 this.onLateReply?.(path.basename(reply));
             }
         });
@@ -284,19 +422,231 @@ export class ReviewCommentStore {
 
     async create(root: string, file: string, anchor: Anchor, body: string) {
         const id = 'C' + randomBytes(4).toString('hex');
-        await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
+        if (!this.project) { await fs.mkdir(this.directory, { recursive: true, mode: 0o700 }); }
         return this.write({
             id, revision: 1, root, file, anchor, status: 'open',
             messages: [{ author: 'user', body: body.trim() }], replyFile: expectedReply(id, 1, 'open')
         });
     }
 
-    private advance(record: ReviewComment, status: Status, message?: ReviewComment['messages'][number]) {
+    async importLegacy(legacy: ReviewCommentStore, record: ReviewComment) {
+        validate(record, record.id);
+        if (this.isLegacy || this.project?.root !== record.root || !legacy.isLegacy ||
+            (legacy.project && legacy.project.root !== record.root) || !await legacy.available()) {
+            throw new Error('The workspace folder is unavailable.');
+        }
+        await this.migrate(legacy, record);
+    }
+
+    // Only replay explicit, per-thread intents. The source directory is supplied by
+    // the caller, never read from a project file. A backup alone is not a live intent.
+    // A journal proves consistency, not consent. Automatic callers must supply
+    // the local authorization check; project files cannot authorize a replay.
+    async recoverMigrations(legacy: ReviewCommentStore, allow: (record: ReviewComment) => boolean, onlyId?: string): Promise<void> {
+        if (!this.project || this.isLegacy || !legacy.isLegacy ||
+            (legacy.project && legacy.project.root !== this.project.root)) {
+            throw new Error('The workspace folder is unavailable.');
+        }
+        if (!await this.available()) { return; }
+        const errors: string[] = [];
+        for (const file of await fs.readdir(this.directory)) {
+            const match = /^\.(C[a-f0-9]{8})\.migration$/.exec(file);
+            if (!match) { continue; }
+            const id = match[1];
+            if (onlyId !== undefined && onlyId !== id) { continue; }
+            try {
+                const intent = await readMigration(this.migrationFile(id), id);
+                if (intent.source !== (legacy.project ? 'previous' : 'workspace')) { continue; }
+                if (!await legacy.available()) { throw new Error('The workspace folder is unavailable.'); }
+                const source = path.join(legacy.directory, `${id}.json`);
+                const record = await readJson(await exists(source) ? source : `${source}.${intent.token}.bak`);
+                validate(record, id);
+                if (allow(record) !== true) {
+                    throw new Error('Migration needs local confirmation.');
+                }
+                await this.migrate(legacy, record, intent);
+            } catch (error) {
+                errors.push(`${id}: ${(error as Error).message}`);
+            }
+        }
+        if (errors.length) { throw new Error(errors.join('; ')); }
+    }
+
+    private async migrate(legacy: ReviewCommentStore, record: ReviewComment, replay?: Migration) {
+        const { id, revision, root } = record;
+        const replyFile = record.replyFile ?? record.resultFile;
+        const projectId = await this.verifyAccess(root);
+        if (legacy.project?.previousLayout) { await verifyPreviousProject(root, id); }
+        const name = `${id}.json`;
+        const source = path.join(legacy.directory, name);
+        const target = path.join(this.directory, name);
+        const journal = this.migrationFile(id);
+        const oldReply = replyFile && path.join(legacy.directory, replyFile);
+        const newReply = replyFile && path.join(this.directory, replyFile);
+        const kind = legacy.project ? 'previous' : 'workspace';
+        const digest = documentDigest(JSON.stringify([projectId, kind, legacy.directory, record]));
+        const data = JSON.stringify(record, null, 2) + '\n';
+        if (Buffer.byteLength(data) > maxBytes) { throw new Error('Comment exceeds 256 KiB.'); }
+        const changed = () => new Error('The conversation changed. Refresh Comments and try again.');
+        if (replay && (replay.revision !== revision || replay.digest !== digest)) { throw changed(); }
+        const checkTarget = async () => {
+            if (!await exists(target)) { return false; }
+            if (!sameConversation(await readJson(target), record)) {
+                throw new Error(`Comment already exists in the project: ${name}`);
+            }
+            return true;
+        };
+        const checkReplies = async () => {
+            await this.checkPendingReply(oldReply);
+            await this.checkPendingReply(newReply);
+        };
+        this.checkSaved(source, target, journal, oldReply, newReply);
+        // Preflight avoids touching either store for a known stale or conflicting snapshot.
+        if (await exists(source)) {
+            await legacy.checkCurrent(record);
+            if (!replay) { await checkReplies(); }
+        } else if (!await exists(journal)) {
+            if (await checkTarget()) { return; }
+            throw changed();
+        }
+        await checkTarget();
+        await withRevisionLock(legacy.directory, record, async (_, retired) => {
+            await this.verifyAccess(root, projectId);
+            await withRevisionLock(this.directory, record, async temp => {
+                const prior = await exists(journal) ? await readMigration(journal, id) : undefined;
+                if (replay && !prior) { return; } // Another host finished, possibly even deleted, this thread.
+                if ((replay && prior?.token !== replay.token) || (prior &&
+                    (prior.source !== kind || prior.revision !== revision || prior.digest !== digest))) {
+                    throw changed();
+                }
+                const intent: Migration = prior ?? {
+                    id, revision, source: kind, digest, token: randomBytes(16).toString('hex')
+                };
+                const backup = `${source}.${intent.token}.bak`;
+                const candidate = path.join(this.directory, `.${id}.${intent.token}.candidate`);
+                const checkFiles = async () => {
+                    await this.verifyAccess(root, projectId);
+                    await legacy.verifyAccess(root);
+                    if (legacy.project?.previousLayout) { await verifyPreviousProject(root, id); }
+                    await this.checkSource?.(record);
+                    this.checkSaved(source, backup, target, journal, candidate, oldReply, newReply);
+                    legacy.checkSaved(source, backup, oldReply);
+                };
+                await checkFiles();
+                const live = await exists(source);
+                const published = await checkTarget();
+                if (live) {
+                    if (await exists(backup)) { throw changed(); }
+                    await legacy.checkCurrent(record);
+                } else if (!prior) {
+                    if (published) { return; }
+                    throw changed();
+                }
+                // If the old owner is still live, a reply delivered after an
+                // interrupted backup belongs there. Cancel only this unpublished
+                // transfer, leaving the original and its reply untouched. A new
+                // revision needs a new confirmation before it can be moved.
+                if (replay && live && !published && oldReply && await exists(oldReply)) {
+                    await checkFiles();
+                    await legacy.checkCurrent(record);
+                    if (await exists(target) || await exists(backup) ||
+                        JSON.stringify(await readMigration(journal, id)) !== JSON.stringify(intent)) { throw changed(); }
+                    if (await exists(candidate)) {
+                        if (!sameConversation(await readJson(candidate), record)) { throw changed(); }
+                        await fs.unlink(candidate);
+                    }
+                    await fs.unlink(journal);
+                    return;
+                }
+                if (live || !published) { await checkReplies(); }
+                // A hard link makes the complete intent visible atomically without
+                // replacing a rival's. Only a still-live source can mint a candidate.
+                if (!prior) {
+                    const stagedIntent = path.join(path.dirname(temp), 'intent');
+                    await stage(stagedIntent, JSON.stringify(intent));
+                    await fs.link(stagedIntent, journal);
+                }
+                if (live && !published && !await exists(candidate)) {
+                    await stage(temp, data);
+                    await fs.link(temp, candidate);
+                }
+                const checkIntent = async () => {
+                    if ((!published || await exists(candidate)) && !sameConversation(await readJson(candidate), record)) {
+                        throw changed();
+                    }
+                    if (JSON.stringify(await readMigration(journal, id)) !== JSON.stringify(intent)) { throw changed(); }
+                };
+                if (live) {
+                    await checkFiles();
+                    await checkIntent();
+                    if (await checkTarget() !== published || await exists(backup)) { throw changed(); }
+                    await checkReplies();
+                    await legacy.checkCurrent(record);
+                    await fs.rename(source, backup);
+                }
+                await checkFiles();
+                if (!published) { await checkReplies(); }
+                await checkIntent();
+                if (await exists(source) || !sameConversation(await readJson(backup), record)) { throw changed(); }
+                retired();
+                if (!published) {
+                    // Exclusive publication: never replace an externally created target.
+                    await fs.link(candidate, target);
+                }
+                if (!await checkTarget() || await exists(source)) { throw changed(); }
+                await checkIntent();
+                // Consume the candidate before clearing the journal lockout. Even a
+                // restored journal cannot recreate a subsequently deleted comment.
+                if (await exists(candidate)) { await fs.unlink(candidate); }
+                await fs.unlink(journal);
+                if (oldReply && await exists(oldReply)) { legacy.onLateReply?.(path.basename(oldReply)); }
+            });
+        });
+    }
+
+    async importReply(record: ReviewComment): Promise<ReviewComment> {
+        validate(record, record.id);
+        const channel = record.replyFile ?? record.resultFile;
+        if (!channel) { throw new Error('This conversation has no pending reply.'); }
+        if (!await this.available()) { throw new Error('The workspace folder is unavailable.'); }
+        const file = path.join(this.directory, channel);
+        const data = await readJson(file);
+        const { status, kind, body, inReplyTo } = data ?? {};
+        if ((record.requestHash && requestHash(record) !== record.requestHash) ||
+            ((kind !== undefined || inReplyTo !== undefined) && inReplyTo !== record.requestHash)) {
+            throw new Error('The conversation changed. Refresh Comments and try again.');
+        }
+        const last = record.messages[record.messages.length - 1];
+        const confirmed = last.author === 'user' && last.confirmedProposal === record.revision - 1;
+        const result = kind === 'result' && status === 'review';
+        const discussion = (kind === 'question' && status === 'discuss') ||
+            (kind === 'proposal' && status === 'review');
+        // Older agents wrote just status/body. Keep those responses readable,
+        // but never treat them as an executable proposal or a result slot.
+        const legacy = kind === undefined && (status === 'discuss' || status === 'review');
+        if (!validBody(body) || (record.resultFile ? !result : !(discussion || legacy || (result && confirmed)))) {
+            throw new Error('Invalid agent reply.');
+        }
+        return this.advance(record, status, { author: 'agent', body: body.trim(), ...(kind && { kind }) }, data);
+    }
+
+    async confirmProposal(record: ReviewComment) {
+        validate(record, record.id);
+        if (!record.resultFile) { throw new Error('Refresh Comments and select an unmodified proposal.'); }
+        return this.advance(record, 'reopened', {
+            author: 'user', confirmedProposal: record.revision,
+            body: `Confirmed proposal at revision ${record.revision}.`
+        });
+    }
+
+    private advance(record: ReviewComment, status: Status, message?: Message, imported?: unknown) {
         const revision = record.revision + 1;
+        const resultFile = message?.author === 'agent' && message.kind === 'proposal'
+            ? `${record.id}.${revision}.result.json` : undefined;
         return this.write({
-            ...record, revision, status, replyFile: expectedReply(record.id, revision, status),
+            ...record, revision, status, replyFile: expectedReply(record.id, revision, status), resultFile,
             messages: message ? [...record.messages, message] : record.messages
-        }, record, message?.author === 'agent');
+        }, record, imported);
     }
 
     reply(record: ReviewComment, body: string) {
@@ -311,16 +661,15 @@ export class ReviewCommentStore {
         const text = body.trim();
         if (record.messages[index].body === text) {
             validate(record, record.id);
-            await this.checkPendingReply(record.replyFile && path.join(this.directory, record.replyFile));
+            const channel = record.replyFile ?? record.resultFile;
+            await this.checkWritable(record);
+            await this.checkPendingReply(channel && path.join(this.directory, channel));
             await this.checkCurrent(record);
             return record;
         }
         const messages = record.messages.slice();
         messages[index] = { author: 'user', body: text };
-        const revision = record.revision + 1;
-        return this.write({
-            ...record, messages, revision, replyFile: expectedReply(record.id, revision, record.status)
-        }, record);
+        return this.revise(record, { messages });
     }
 
     setResolved(record: ReviewComment, resolved: boolean) {
@@ -328,11 +677,21 @@ export class ReviewCommentStore {
     }
 
     reattach(record: ReviewComment, anchor: Anchor) {
-        const revision = record.revision + 1;
-        return this.write({ ...record, anchor, revision, replyFile: expectedReply(record.id, revision, record.status) }, record);
+        return this.revise(record, { anchor });
     }
 
-    async load() {
+    private revise(record: ReviewComment, changed: { messages: Message[] } | { anchor: Anchor }) {
+        const revision = record.revision + 1;
+        // Editing the request or location cancels the proposal's result slot.
+        const status = record.resultFile ? 'reopened' : record.status;
+        return this.write({ ...record, ...changed, revision, status, resultFile: undefined,
+            replyFile: expectedReply(record.id, revision, status) }, record);
+    }
+
+    async load(importReplies: boolean | ((record: ReviewComment) => boolean) = true) {
+        if (!await this.available()) {
+            return { records: [], errors: [] };
+        }
         const records: ReviewComment[] = [];
         const errors: string[] = [];
         const files = new Set(await fs.readdir(this.directory).catch((e: NodeJS.ErrnoException) => {
@@ -345,15 +704,15 @@ export class ReviewCommentStore {
             try {
                 record = await readJson(path.join(this.directory, file));
                 validate(record, file.slice(0, -5));
+                if (this.project && path.resolve(record.root) !== path.resolve(this.project.root)) {
+                    throw new Error('Comment belongs to another workspace.');
+                }
             } catch { errors.push(file); continue; }
-            const reply = record.replyFile;
-            if (reply && files.has(reply)) {
+            const reply = record.replyFile ?? record.resultFile;
+            if (reply && files.has(reply) &&
+                (typeof importReplies === 'function' ? importReplies(record) : importReplies)) {
                 try {
-                    const { status, body } = await readJson(path.join(this.directory, reply));
-                    if ((status !== 'review' && status !== 'discuss') || !validBody(body)) {
-                        throw new Error('Invalid agent reply.');
-                    }
-                    record = await this.advance(record, status, { author: 'agent', body: body.trim() });
+                    record = await this.importReply(record);
                 } catch { errors.push(reply); }
             }
             records.push(record);

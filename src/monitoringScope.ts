@@ -3,6 +3,7 @@ import { fileURLToPath } from 'url';
 import * as path from 'path';
 import * as fs from 'fs';
 import ignore from 'ignore';
+import { isManagedProject } from './agentIntegration';
 import {
     asciiCaseFold,
     createPathIdentityRuntimeContext,
@@ -604,6 +605,16 @@ function explicitPatternForIgnore(pattern: string): string {
     return value;
 }
 
+// A confirmed migration keeps the old replies and backups in place. Reserve
+// only their protocol names, never a user's entire nested .difftracker tree.
+function isPreviousCommentArtifact(parts: string[]): boolean {
+    if (parts[0] !== '.vscode' || parts[1] !== '.difftracker' || parts[2] !== 'comments' || !parts[3]) {
+        return false;
+    }
+    return /^\.C[a-f0-9]{8}\.[1-9][0-9]*\.locks$/.test(parts[3]) || (parts.length === 4 &&
+        /^C[a-f0-9]{8}(?:\.json(?:\.(?:[a-f0-9]{16}|[a-f0-9]{32})\.bak)?|\.[1-9][0-9]*\.(?:reply|result)\.json)$/.test(parts[3]));
+}
+
 export function isHardUnmonitorableRelativePath(
     relativePath: string,
     identity: boolean | WorkspaceRootIdentity = true,
@@ -620,6 +631,11 @@ export function isHardUnmonitorableRelativePath(
         : undefined;
     const parts = (resolved?.resolvedRelativePath ?? relativePath)
         .replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/$/, '').split('/').filter(Boolean);
+    // Reserve only the owned project metadata at this workspace root. A file or
+    // unrelated nested directory of the same name is still ordinary user data.
+    if (rootPath && (parts[0] === '.difftracker' || isPreviousCommentArtifact(parts)) && isManagedProject(rootPath)) {
+        return true;
+    }
     return parts.some((part, index) => {
         const folded = asciiCaseFold(part);
         const reserved = folded === '.git' ||

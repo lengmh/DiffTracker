@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import ignore from 'ignore';
+import { initializeProject } from '../out/agentIntegration.js';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -435,6 +436,48 @@ console.log('monitoring scope canonicalization and expansion tests passed');
     }), roots, 'linux').scope;
     assert.equal(evaluateConfiguredScope(whole, 'frontend', 'node_modules/a.js', true).monitored, true);
     assert.equal(evaluateConfiguredScope(whole, 'frontend', 'secret/a.txt', false).monitored, false);
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-comment-boundary-'));
+    try {
+        const create = relative => {
+            fs.mkdirSync(path.dirname(path.join(folder, relative)), { recursive: true });
+            fs.writeFileSync(path.join(folder, relative), 'ordinary data');
+        };
+        create('AGENTS.md');
+        const identity = { name: 'frontend', uri: pathToFileURL(folder).href,
+            caseSensitive: detectLocalPathCaseSensitivity(folder) };
+        const check = target => evaluateConfiguredScope(whole, identity, target, true);
+        const file = '.difftracker/comments/C12345678.json';
+        const ordinary = { monitored: true, source: 'wholeWorkspace' };
+        const managed = { monitored: false, source: 'hardBoundary' };
+        create(file);
+        assert.deepEqual(check(file), ordinary, 'a directory name alone is not an internal project');
+        fs.mkdirSync(path.join(folder, 'nested'));
+        fs.renameSync(path.join(folder, '.difftracker'), path.join(folder, 'nested', '.difftracker'));
+        create('.vscode/' + file);
+        assert.deepEqual(check('.vscode/' + file), ordinary, 'unrelated old-style names are not enough to claim ownership');
+        create('.vscode/.difftracker/comments/notes.md');
+        create('.difftracker-notes/file.md');
+        fs.writeFileSync(path.join(folder, '.difftracker'), 'ordinary user file');
+        assert.deepEqual(check('.difftracker'), ordinary);
+        fs.renameSync(path.join(folder, '.difftracker'), path.join(folder, 'user.txt'));
+        await initializeProject(folder);
+        create(file);
+        assert.deepEqual(check(file), managed);
+        assert.deepEqual(check('.difftracker/manifest.json'), managed);
+        assert.deepEqual(check('.difftracker/README.md'), managed);
+        assert.deepEqual(check('nested/' + file), ordinary);
+        assert.deepEqual(check('.vscode/' + file), managed);
+        assert.deepEqual(check('.vscode/.difftracker/comments/notes.md'), ordinary);
+        assert.deepEqual(check('.difftracker-notes/file.md'), ordinary);
+        assert.deepEqual(check('AGENTS.md'), ordinary);
+        const alias = '.DIFFTRACKER/comments/C12345678.json';
+        if (identity.caseSensitive) { create(alias); }
+        assert.deepEqual(check(alias), identity.caseSensitive ? ordinary : managed);
+        const requested = valid({ includes: [{ scope: 'all', path: '.difftracker' }] });
+        assert.equal(validateAndCanonicalizeScope(requested, [identity]).ok, false);
+        fs.writeFileSync(path.join(folder, '.difftracker', 'manifest.json'), '{}');
+        assert.deepEqual(check(file), ordinary, 'an invalid marker cannot suppress unrelated data');
+    } finally { fs.rmSync(folder, { recursive: true, force: true }); }
 }
 
 

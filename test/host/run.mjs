@@ -259,6 +259,9 @@ try {
     const commentsWorkspace = path.join(tempRoot, 'review-comments-workspace');
     const commentsNestedSource = path.join(commentsWorkspace, 'deleted-directory', 'nested');
     mkdirSync(commentsNestedSource, { recursive: true });
+    const ordinaryCommentsPath = path.join(commentsWorkspace, 'notes', '.difftracker');
+    mkdirSync(ordinaryCommentsPath, { recursive: true });
+    writeFileSync(path.join(ordinaryCommentsPath, 'chapter.tex'), 'ordinary same-name directory\n');
     writeFileSync(path.join(commentsNestedSource, 'deleted.tex'), 'An actual recorded before-image\n');
     writeFileSync(path.join(commentsWorkspace, '章节.tex'), '\\section{背景}\n需要修改的内容\n');
     await runTests({
