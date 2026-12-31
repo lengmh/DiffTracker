@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { removeFixtureDirectorySync } from '../fixture-cleanup.cjs';
 import reviewableTextHost from './suite/reviewable-text.test.cjs';
 
 const selected = process.argv[2];
@@ -41,4 +42,6 @@ try {
         launchArgs: [workspace, `--user-data-dir=${path.join(temporary, 'profile')}`,
             `--extensions-dir=${path.join(temporary, 'extensions')}`, '--locale=en', '--disable-workspace-trust', '--skip-welcome', '--skip-release-notes']
     });
-} finally { fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
+} finally {
+    removeFixtureDirectorySync(temporary, { nonWindowsRetries: 5 });
+}

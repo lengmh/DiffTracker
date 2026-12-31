@@ -5,6 +5,7 @@ import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { englishL10n } from './english-l10n-fixture.mjs';
@@ -458,5 +459,5 @@ test('recording automation settings are opt-in in the manifest',()=>{
 let failures=0;
 for(const {name,run} of tests){try{await run();console.log(`PASS ${name}`);}catch(error){failures++;console.error(`FAIL ${name}\n${error.stack}`);}}
 console.log(`${tests.length-failures}/${tests.length} production Git-context adapter tests passed (VS Code Git API boundary mocked).`);
-rmSync(repoRoot,{recursive:true,force:true});
+removeFixtureDirectorySync(repoRoot);
 process.exitCode=failures?1:0;

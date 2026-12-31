@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { removeFixtureDirectory } = require('../../fixture-cleanup.cjs');
 const vscode = require('vscode');
 const { DiffTracker } = require('../../../out/diffTracker.js');
 const { validateAndCanonicalizeScope } = require('../../../out/monitoringScope.js');
@@ -151,8 +152,8 @@ module.exports = async function nestedRecheckDeletionHost(workspacePath) {
             await changeFolders(event => event.removed.some(item => item.uri.fsPath === inner), () =>
                 vscode.workspace.updateWorkspaceFolders(folder.index, 1));
         }
-        await fs.promises.rm(path.join(outerPath, 'excluded-recheck'), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+        await removeFixtureDirectory(path.join(outerPath, 'excluded-recheck'), { nonWindowsRetries: 5 });
         await fs.promises.rm(outside, { force: true });
-        await fs.promises.rm(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+        await removeFixtureDirectory(storage, { nonWindowsRetries: 5 });
     }
 };

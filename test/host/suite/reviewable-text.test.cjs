@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { removeFixtureDirectory } = require('../../fixture-cleanup.cjs');
 const { gzipSync } = require('node:zlib');
 
 const cacheNames = ['__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'];
@@ -91,7 +92,7 @@ async function verifyNativeDirectoryTextFilter(workspace, until) {
     } finally {
         fs.watch = nativeWatch;
         await tracker.dispose();
-        fs.rmSync(root, { recursive: true, force: true });
+        await removeFixtureDirectory(root);
     }
 }
 

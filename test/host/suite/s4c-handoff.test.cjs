@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { removeFixtureDirectory } = require('../../fixture-cleanup.cjs');
 const vscode = require('vscode');
 const { DiffTracker } = require('../../../out/diffTracker.js');
 const { validateAndCanonicalizeScope } = require('../../../out/monitoringScope.js');
@@ -318,8 +319,8 @@ module.exports = async function s4cHandoffHost(workspace) {
     } finally {
         fs.watch = nativeWatch;
         await tracker.dispose();
-        await fs.promises.rm(includedParent, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-        await fs.promises.rm(source, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-        await fs.promises.rm(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+        await removeFixtureDirectory(includedParent, { nonWindowsRetries: 5 });
+        await removeFixtureDirectory(source, { nonWindowsRetries: 5 });
+        await removeFixtureDirectory(storage, { nonWindowsRetries: 5 });
     }
 };

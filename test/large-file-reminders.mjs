@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import os from 'node:os';
 
 export function registerLargeFileReminders(h) {
@@ -533,7 +534,7 @@ export function registerLargeFileReminders(h) {
                 } finally {
                     fs.statSync = stat;
                     try { if (linked) { fs.unlinkSync(linkPath); } }
-                    finally { fs.rmSync(outside, { recursive: true, force: true }); }
+                    finally { removeFixtureDirectorySync(outside); }
                 }
             });
         }

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { removeFixtureDirectory } = require('../../fixture-cleanup.cjs');
 const vscode = require('vscode');
 const { DiffTracker } = require('../../../out/diffTracker.js');
 const { validateAndCanonicalizeScope } = require('../../../out/monitoringScope.js');
@@ -144,7 +145,7 @@ module.exports = async function nestedWorkspaceCoverageHost(outerPath) {
                 });
         }
         await filesConfig.update('watcherExclude', previousExcludes, vscode.ConfigurationTarget.WorkspaceFolder);
-        await fs.promises.rm(vendor, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-        await fs.promises.rm(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+        await removeFixtureDirectory(vendor, { nonWindowsRetries: 5 });
+        await removeFixtureDirectory(storage, { nonWindowsRetries: 5 });
     }
 };

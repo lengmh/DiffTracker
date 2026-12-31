@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { removeFixtureDirectory } = require('../../fixture-cleanup.cjs');
 const vscode = require('vscode');
 const {createHash} = require('node:crypto');
 const {DiffTracker} = require('../../../out/diffTracker.js');
@@ -99,6 +100,7 @@ module.exports = async function monitoringLifecycleStatusHost(workspace) {
         console.log('PASS HOST-LIFECYCLE-DIAGNOSTICS public recovery commands refuse an unrelated healthy session without mutation');
     } finally {
         controller?.dispose();await tracker.dispose();
-        await fs.promises.rm(storage,{recursive:true,force:true});await fs.promises.rm(file,{force:true});
+        await removeFixtureDirectory(storage);
+        await fs.promises.rm(file,{force:true});
     }
 };

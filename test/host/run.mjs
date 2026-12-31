@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { cp } from 'node:fs/promises';
+import { removeFixtureDirectorySync } from '../fixture-cleanup.cjs';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from 'node:net';
@@ -367,6 +368,9 @@ try {
     console.error('Code Diff Tracker Extension Host tests failed.', error);
     process.exitCode = 1;
 } finally {
-    try { rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
-    catch (error) { console.warn(`Unable to remove host-test workspace ${tempRoot}:`, error); }
+    try { removeFixtureDirectorySync(tempRoot, { nonWindowsRetries: 5 }); }
+    catch (error) {
+        console.warn(`Unable to remove host-test workspace ${tempRoot}:`, error);
+        if (process.platform === 'win32') { process.exitCode = 1; }
+    }
 }

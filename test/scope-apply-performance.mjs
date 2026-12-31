@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import {pathToFileURL} from 'node:url';
 import Module,{createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
@@ -116,4 +117,8 @@ try{
     const receipt=controller.getStatus().operationProgress?.last;
     console.log(JSON.stringify({cell,platform:process.platform,fileCount,includeCount,noiseCount,
         elapsedMs:Math.round(elapsed),receipt,metrics:Object.fromEntries(Object.entries(metrics).map(([k,v])=>[k,{calls:v.calls,ms:Math.round(v.ms*10)/10}]))},null,2));
-}finally{controller?.dispose();await tracker.dispose();fs.rmSync(temp,{recursive:true,force:true});}
+} finally {
+    controller?.dispose();
+    await tracker.dispose();
+    removeFixtureDirectorySync(temp);
+}

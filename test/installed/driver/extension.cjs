@@ -12,6 +12,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
+const { removeFixtureDirectorySync } = require('../../fixture-cleanup.cjs');
 
 function bodyReader(db) {
     const select = db.prepare('SELECT * FROM body WHERE id=?');
@@ -223,5 +224,5 @@ exports.readInstalledReview = function readInstalledReview(statePath) {
         assert.deepEqual(fs.readFileSync(statePath), raw);
         assert.equal(fs.readFileSync(activationPath, 'utf8'), activation, 'activation changed during inspection');
         return a?.state;
-    } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+    } finally { removeFixtureDirectorySync(scratch); }
 };

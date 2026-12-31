@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { removeFixtureDirectorySync } from '../fixture-cleanup.cjs';
 import { deflateRawSync } from 'node:zlib';
 import test from 'node:test';
 import { parseFinalArtifactArgs, verifyFinalArtifact, verifyFinalEvidence } from './final-artifact.mjs';
@@ -83,7 +84,7 @@ function zip(entries) {
 
 function fixture(t) {
     const root = mkdtempSync(path.join(os.tmpdir(), 'dt-final-artifact-'));
-    t.after(() => rmSync(root, { recursive: true, force: true }));
+    t.after(() => removeFixtureDirectorySync(root));
     const put = (name, bytes) => {
         mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
         writeFileSync(path.join(root, name), bytes);

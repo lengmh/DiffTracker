@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { removeFixtureDirectorySync } from '../fixture-cleanup.cjs';
 import test from 'node:test';
 import trace from './workspace-trace.cjs';
 import { observeScopePublication, workspaceFixtureSettings } from './scope-publication-probe.cjs';
@@ -39,7 +40,7 @@ test('workspace observation distinguishes its own empty, invalid, valid and fail
         observation?.finish(); console.log = log;
         if (prior === undefined) { delete process.env.DIFF_TRACKER_HOST_TRACE_WORKSPACE; }
         else { process.env.DIFF_TRACKER_HOST_TRACE_WORKSPACE = prior; }
-        fs.rmSync(directory, { recursive: true, force: true });
+        removeFixtureDirectorySync(directory);
     }
 });
 
@@ -73,7 +74,7 @@ test('standard Host trace emits only fixed metadata and keeps actual workbench r
         assert.equal(summary.counts['profile:configuration-parser-exception-unscoped'], 1);
         assert.equal(summary.oversizedLines, 1);
         assert.deepEqual(summary.capabilities, { actualReadContent: false, parserResult: false, successfulRootValidation: false });
-    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+    } finally { removeFixtureDirectorySync(directory); }
 });
 
 test('workspace observation is disabled by default and does not access the workspace', () => {
@@ -263,7 +264,7 @@ test('scope fixture rejects a remove/add after the last write and publishes only
         fixture?.dispose(); publication?.finish(); console.log = log;
         if (previous === undefined) { delete process.env.DIFF_TRACKER_HOST_TRACE_PUBLICATION; }
         else { process.env.DIFF_TRACKER_HOST_TRACE_PUBLICATION = previous; }
-        fs.rmSync(root, { recursive: true, force: true });
+        removeFixtureDirectorySync(root);
     }
     assert.equal(folderListeners.size, 0);
     assert.doesNotMatch(output, /SECRET/);
@@ -307,7 +308,7 @@ test('#90 distinguishes a transient publication from a cleared or unreadable set
         assert.doesNotMatch(JSON.stringify(result), /SECRET|settings-trace-/);
     } finally {
         probe.finish();
-        fs.rmSync(directory, { recursive: true, force: true });
+        removeFixtureDirectorySync(directory);
     }
 });
 
@@ -339,6 +340,6 @@ test('#90 correlates separate API calls without assigning a file event to its ap
         assert.doesNotMatch(JSON.stringify(result), /PRIVATE_FIXTURE|settings-proof-/);
     } finally {
         probe.finish();
-        fs.rmSync(directory, {recursive:true, force:true});
+        removeFixtureDirectorySync(directory);
     }
 });

@@ -2,7 +2,8 @@
 // contributions. This does not change the five release-acceptance phases.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,writeFileSync} from 'node:fs';
+import { removeFixtureDirectorySync } from '../fixture-cleanup.cjs';
 import {createHash} from 'node:crypto';
 import {createServer} from 'node:net';
 import os from 'node:os';
@@ -102,4 +103,6 @@ try{
                 '--disable-workspace-trust','--skip-welcome','--skip-release-notes']
         });
     }
-}finally{rmSync(root,{recursive:true,force:true});}
+} finally {
+    removeFixtureDirectorySync(root);
+}

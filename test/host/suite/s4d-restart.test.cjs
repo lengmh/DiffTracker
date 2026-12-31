@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { removeFixtureDirectory } = require('../../fixture-cleanup.cjs');
 const vscode = require('vscode');
 const { DiffTracker } = require('../../../out/diffTracker.js');
 const { validateAndCanonicalizeScope } = require('../../../out/monitoringScope.js');
@@ -101,8 +102,8 @@ function assertReview(tracker, filePath, baseline, current) {
 }
 
 async function removeFixture(f) {
-    await fs.promises.rm(f.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    await fs.promises.rm(f.storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await removeFixtureDirectory(f.root, { nonWindowsRetries: 5 });
+    await removeFixtureDirectory(f.storage, { nonWindowsRetries: 5 });
 }
 
 exports.prepare = async () => {
@@ -196,7 +197,7 @@ exports.prepare = async () => {
                 if (!disposed) { await tracker.dispose(); }
                 await until('prepare cleanup to release native owners', () => handles.every(handle => handle.closed));
             } finally {
-                await fs.promises.rm(source, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+                await removeFixtureDirectory(source, { nonWindowsRetries: 5 });
                 if (!prepared) { await removeFixture(f); }
             }
         }

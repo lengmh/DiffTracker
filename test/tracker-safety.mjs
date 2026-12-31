@@ -2,6 +2,7 @@ import { englishL10n } from './english-l10n-fixture.mjs';
 import { registerEmptyWindowGit } from './empty-window-git.mjs';
 import { registerLargeFileReminders } from './large-file-reminders.mjs';
 import { symlinkSkipReason } from './symlink-probe.cjs';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import { registerIssue41SelectedOpaque } from './issue41-selected-opaque.mjs';
 import { registerIssue41GitResume } from './issue41-git-resume.mjs';
 import { registerIssue41AckRecovery } from './issue41-ack-recovery.mjs';
@@ -5092,7 +5093,7 @@ for(const symlink of [false,true]) test(`DT-03 ${symlink?'symlink escape':'outsi
         assert.equal((await tracker.readCurrentFileState(p)).kind,'unavailable');
         assert.equal(fs.readFileSync(target,'utf8'),'outside user content'); assert.deepEqual(counters,before);
         assert.equal(tracker.getOriginalContent(p),'review baseline');
-    } finally { fs.rmSync(outside,{recursive:true,force:true}); }
+    } finally { removeFixtureDirectorySync(outside); }
 });
 test('DT-03 applyEdit throws after text mutation retains failed buffer and pending',async()=>{
     const p=file(); seed(p,'baseline','changed'); await scan(p);
@@ -5889,7 +5890,7 @@ for(const eventKind of ['Changed','Created']) test(`DT-08 opaque file replaced b
     await tracker[`onExternalFile${eventKind}`](Uri.file(p));
     await waitUntil(()=>!!pending(p)?.unavailableReason);
     assert.match(pending(p)?.unavailableReason??'',/directory/i);
-    fs.rmSync(p,{recursive:true,force:true});
+    removeFixtureDirectorySync(p);
 });
 test('DT-08 oversized opaque baseline detects same-size same-mtime rewrite',async()=>{
     const p=file('opaque-large-same-mtime.bin');
@@ -7128,7 +7129,7 @@ async function withCommentWorkspace(policy, slice, run) {
         await tracker.dispose();
         vscode.workspace.workspaceFolders = previousFolders;
         vscode.workspace.getWorkspaceFolder = previousOwner;
-        fs.rmSync(project, { recursive: true, force: true });
+        removeFixtureDirectorySync(project);
     }
 }
 
@@ -7391,7 +7392,10 @@ test('IGNORE-RETRY info exclude disappearing after exists check is rediscovered'
     const p=file(),exclude=path.join(root,'.git','info','exclude');fs.mkdirSync(path.dirname(exclude),{recursive:true});fs.writeFileSync(exclude,'*.ignored');fs.writeFileSync(p,'known');listedFiles=[Uri.file(p)];tracker.snapshotInitialized=false;
     const read=fs.readFileSync;let failed=false;fs.readFileSync=function(filePath,...args){if(filePath===exclude&&!failed){failed=true;fs.unlinkSync(exclude);throw error('ENOENT');}return read.call(this,filePath,...args);};
     try{await tracker.initializeWorkspaceSnapshots();assert.equal(failed,true);assert.equal(tracker.getBaselineState(),'ready');assert.equal(tracker.getOriginalContent(p),'known');const fingerprint=tracker.ignoreFingerprint;await tracker.refreshIgnoreMatchers();assert.equal(tracker.ignoreFingerprint,fingerprint);}
-    finally{fs.readFileSync=read;fs.rmSync(path.join(root,'.git'),{recursive:true,force:true});}
+    finally {
+        fs.readFileSync = read;
+        removeFixtureDirectorySync(path.join(root,'.git'));
+    }
 });
 for(const setting of ['files.exclude','files.watcherExclude','search.exclude']) test(`ROUND26 folder-scoped ${setting} excludes only its own workspace root`,async()=>{
     const a=file('root-a'),b=file('root-b');fs.mkdirSync(a);fs.mkdirSync(b);const pa=path.join(a,'generated.txt'),pb=path.join(b,'generated.txt');fs.writeFileSync(pa,'generated');fs.writeFileSync(pb,'source');
@@ -11383,7 +11387,7 @@ for(const {name,run} of tests) {
     }
     finally { await tracker.dispose(); }
 }
-fs.rmSync(root,{recursive:true,force:true});
+removeFixtureDirectorySync(root);
 if (symlinkSkips) { console.log(`Symlink permission skips: ${symlinkSkips}`); }
 console.log(`${tests.length-failures-symlinkSkips}/${tests.length} ${process.env.DT_LEGACY_MANUAL==='1'?'historical authorship-inference diagnostics':process.env.DT_KNOWN_P0==='1'?'known-P0 conservative safety probes':'production tracker regressions'} passed (mocked VS Code boundary; not Extension Host).`);
 process.exitCode = failures || (symlinkSkips && process.env.DT_TEST_FILTER) ? 1 : 0;

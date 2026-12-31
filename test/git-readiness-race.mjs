@@ -1,7 +1,8 @@
 /** Regression coverage for delayed vscode.git initialization.
  * Production GitContextMonitor is loaded with only the VS Code extension boundary mocked. */
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync } from 'node:fs';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import os from 'node:os';
 import path from 'node:path';
 import Module, { createRequire } from 'node:module';
@@ -132,5 +133,5 @@ try {
     console.log('PASS delayed Git initialization emits ready before repository changes');
 } finally {
     monitor.dispose();
-    rmSync(repoRoot, { recursive: true, force: true });
+    removeFixtureDirectorySync(repoRoot);
 }

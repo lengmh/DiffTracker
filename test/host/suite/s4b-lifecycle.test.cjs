@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { removeFixtureDirectory } = require('../../fixture-cleanup.cjs');
 const vscode = require('vscode');
 const { DiffTracker } = require('../../../out/diffTracker.js');
 const { validateAndCanonicalizeScope } = require('../../../out/monitoringScope.js');
@@ -355,9 +356,11 @@ async function directoryChangeHost(workspace) {
         fs.lstatSync = nativeLstat;
         if (providerTracing) { providerApi.stat=providerStat; }
         await tracker.dispose();
-        fs.rmSync(root, {recursive:true,force:true});
-        for (let round = 0; round < 3; round++) { fs.rmSync(`${root}-incoming-${round}`, {recursive:true,force:true}); }
-        fs.rmSync(storage, {recursive:true,force:true});
+        await removeFixtureDirectory(root);
+        for (let round = 0; round < 3; round++) {
+            await removeFixtureDirectory(`${root}-incoming-${round}`);
+        }
+        await removeFixtureDirectory(storage);
     }
 }
 
@@ -405,8 +408,8 @@ module.exports = async function s4bLifecycleHost(workspace) {
         console.log('PASS HOST-S4-B replaced direct directory identity retains baseline and durable gap without parent watcher');
     } finally {
         await tracker.dispose();
-        fs.rmSync(root, { recursive: true, force: true });
-        fs.rmSync(moved, { recursive: true, force: true });
-        fs.rmSync(storage, { recursive: true, force: true });
+        await removeFixtureDirectory(root);
+        await removeFixtureDirectory(moved);
+        await removeFixtureDirectory(storage);
     }
 };

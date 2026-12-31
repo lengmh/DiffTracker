@@ -10,6 +10,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import Module, { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 
 const require = createRequire(import.meta.url);
 const originalLoad = Module._load;
@@ -397,7 +398,7 @@ try {
         catch (error) { failures++; console.error(`FAIL ${name}\n${error.stack}`); }
     }
 } finally {
-    rmSync(tempRoot, { recursive: true, force: true });
+    removeFixtureDirectorySync(tempRoot);
 }
 console.log(`${tests.length - failures}/${tests.length} real temporary Git-repository scenarios passed.`);
 process.exitCode = failures ? 1 : 0;

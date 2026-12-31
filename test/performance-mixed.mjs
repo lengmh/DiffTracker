@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import Module, { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const require = createRequire(import.meta.url);
@@ -576,5 +577,5 @@ try {
     if (!disposed) { await tracker.dispose(); }
     fs.watch = nativeWatch;
     for (const watcher of nativeWatchers.keys()) { watcher.close(); }
-    fs.rmSync(parent, { recursive: true, force: true });
+    removeFixtureDirectorySync(parent);
 }

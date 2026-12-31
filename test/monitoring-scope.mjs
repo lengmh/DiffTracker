@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import ignore from 'ignore';
 import { initializeProject } from '../out/agentIntegration.js';
 import path from 'node:path';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withLookups } from './pr11-final-scope-regressions.mjs';
@@ -276,7 +277,7 @@ assert.equal(canonicalizeExcludePattern('name   ', 'linux'), 'name   ', 'trailin
             fs.opendirSync = originalOpendirSync;
         }
     } finally {
-        fs.rmSync(parent, { recursive: true, force: true });
+        removeFixtureDirectorySync(parent);
     }
 }
 
@@ -595,7 +596,7 @@ console.log('monitoring scope canonicalization and expansion tests passed');
         fs.writeFileSync(path.join(folder, '.difftracker', 'manifest.json'), '{}');
         assert.deepEqual(check(file), ordinary, 'an invalid marker cannot suppress unrelated data');
         assert.deepEqual(check(old + 'C12345678.json'), ordinary);
-    } finally { fs.rmSync(folder, { recursive: true, force: true }); }
+    } finally { removeFixtureDirectorySync(folder); }
 }
 
 
@@ -647,7 +648,7 @@ console.log('monitoring scope canonicalization and expansion tests passed');
                 'include matching must follow verified lookup at each boundary'
             );
         });
-    } finally { fs.rmSync(workspace, { recursive: true, force: true }); }
+    } finally { removeFixtureDirectorySync(workspace); }
 }
 
 
@@ -705,7 +706,7 @@ console.log('monitoring scope canonicalization and expansion tests passed');
                 'all-root evaluation must use the actual root identity, not the first matching display name'
             );
         });
-    } finally { fs.rmSync(workspace, { recursive: true, force: true }); }
+    } finally { removeFixtureDirectorySync(workspace); }
 }
 
 
@@ -750,7 +751,7 @@ console.log('monitoring scope canonicalization and expansion tests passed');
             'configured scope must fail closed when root case semantics are unverified');
         assert.match(result.errors.map(error => error.message).join(' '), /case-sensitivity/i);
     } finally {
-        fs.rmSync(parent, { recursive: true, force: true });
+        removeFixtureDirectorySync(parent);
     }
 }
 
@@ -778,7 +779,7 @@ console.log('monitoring scope canonicalization and expansion tests passed');
             );
         }
     } finally {
-        fs.rmSync(parent, { recursive: true, force: true });
+        removeFixtureDirectorySync(parent);
     }
 }
 
@@ -805,7 +806,7 @@ console.log('monitoring scope canonicalization and expansion tests passed');
             );
         }
     } finally {
-        fs.rmSync(parent, { recursive: true, force: true });
+        removeFixtureDirectorySync(parent);
     }
 }
 
@@ -867,7 +868,7 @@ for(const pattern of patterns.filter(p=>p!=='/'))for(const rel of paths)for(cons
  const got=evaluateConfiguredScope({roots:[identity],mode:'rules',includes:[],excludes:[{scope:'all',pattern}]},identity,rel,false,directory).source==='explicitExclude';
  checked++;if(expected!==got&&failed.length<30)failed.push({pattern,rel,directory,expected,got});
 }
-fs.rmSync(root,{recursive:true,force:true});
+removeFixtureDirectorySync(root);
 assert.deepEqual(failed, [], 'filesystem-aware matching must preserve ordinary gitignore glob semantics');
 console.log(`PR11 checked ${checked} exclusion decisions against the installed ignore engine`);
 }

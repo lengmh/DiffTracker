@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import Module, { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -78,7 +79,7 @@ async function withFixture(run) {
             set inherited(value) { inherited = value; },
             set isRecording(value) { isRecording = value; }
         });
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    } finally { removeFixtureDirectorySync(root); }
 }
 
 test('S4 fixture preparation verifies preseeded folder settings without a live configuration write', async () => {

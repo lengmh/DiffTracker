@@ -1,6 +1,7 @@
-import { copyFile, mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { removeFixtureDirectory } from '../fixture-cleanup.cjs';
 import { fileURLToPath } from 'node:url';
 import { runTests } from '@vscode/test-electron';
 
@@ -46,5 +47,5 @@ try {
         ]
     });
 } finally {
-    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+    await removeFixtureDirectory(root, { nonWindowsRetries: 5, retryDelay: 250 });
 }

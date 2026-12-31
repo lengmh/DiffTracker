@@ -1,6 +1,7 @@
 // These are harness guard tests, not installed Host acceptance evidence.
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, mkdtempSync } from 'node:fs';
+import { removeFixtureDirectorySync } from '../fixture-cleanup.cjs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -38,7 +39,10 @@ test('release metadata credentials stay on the pinned API request and never reac
         assert.equal(requests[0].options.redirect,'error','authenticated metadata must not redirect credentials');
         assert.equal(requests[1].url,RELEASE.url);
         assert.equal(requests[1].options.headers.Authorization,undefined);
-    } finally {globalThis.fetch=originalFetch;rmSync(destination,{recursive:true,force:true});}
+    } finally {
+        globalThis.fetch = originalFetch;
+        removeFixtureDirectorySync(destination);
+    }
 });
 test('an anonymous metadata refusal stops before any asset download or retry', async () => {
     const destination=mkdtempSync(path.join(os.tmpdir(),'dt-release-refusal-'));
@@ -48,7 +52,10 @@ test('an anonymous metadata refusal stops before any asset download or retry', a
         await assert.rejects(prepareReleasedArtifact(destination,{githubToken:''}),/HTTP 403/);
         assert.equal(requests.length,1);
         assert.equal(requests[0].options.headers.Authorization,undefined);
-    } finally {globalThis.fetch=originalFetch;rmSync(destination,{recursive:true,force:true});}
+    } finally {
+        globalThis.fetch = originalFetch;
+        removeFixtureDirectorySync(destination);
+    }
 });
 for (const [label, mutate] of [
     ['different commit', value => { value.target_commitish = '0'.repeat(40); }],
