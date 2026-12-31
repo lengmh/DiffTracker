@@ -330,8 +330,15 @@ function inspectWorkbench(request) {
             const rows=matches[0];
             const removed=rows[0].tokens.find(token=>token.text.includes('alpha=old'));
             const added=rows[1].tokens.find(token=>token.text.includes('alpha=NEW'));
+            // Read emphasized inline code from the same visible native hover,
+            // never from the syntax tokens or another provider's tooltip.
+            const block=blocks[result.hoverCodeBlocks.indexOf(rows)];
+            const hover=block.closest('.monaco-hover, .workbench-hover-container');
+            const changedFragments=[...hover.querySelectorAll('strong code')]
+                .filter(element=>visible(element)&&!block.contains(element))
+                .map(element=>element.textContent);
             result.renderedDiff={rows:rows.map(row=>row.text),removedColor:removed?.color,addedColor:added?.color,
-                removedToken:removed?.tokenClass,addedToken:added?.tokenClass};
+                removedToken:removed?.tokenClass,addedToken:added?.tokenClass,changedFragments};
         }
     }
     if (request.kind === 'monitoring-notice') {
@@ -572,11 +579,13 @@ export async function runNativeUiDriver(portText, operation, argument) {
             return {operation,locale,mode,title:before.nativeHeading,toolbar:before.nativeToolbar,tooltip,menu};
         }
         if (operation === 'rendered-diff-hover') {
-            const state=await until('visible sequential removed and added hover lines with actual theme token colors',async()=>{
+            const state=await until('visible colored diff rows and emphasized old and new hover fragments',async()=>{
                 const value=await inspect('rendered-diff-hover');
                 const diff=value.renderedDiff;
                 return value.hoverWorkbenchThemes.some(themes=>themes.includes(argument))&&value.hoverMatches===1&&
-                    diff?.removedColor&&diff.addedColor&&diff.removedColor!==diff.addedColor?value:undefined;
+                    diff?.removedColor&&diff.addedColor&&diff.removedColor!==diff.addedColor&&
+                    diff.changedFragments.length===2&&diff.changedFragments[0]==='old'&&diff.changedFragments[1]==='NEW'
+                    ?value:undefined;
             });
             return {operation,theme:argument,...state.renderedDiff};
         }

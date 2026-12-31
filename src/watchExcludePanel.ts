@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { webviewText, webviewLanguage, webviewMeta, webviewReason, webviewDiagnostics } from './utils/webviewL10n';
 import { DiffTracker } from './diffTracker';
+import type { StorageControls } from './reviewStorage';
 import { ignoredCacheDirectories } from './utils/cacheDirectories';
 import { MonitoringScopeApplyOutcome, MonitoringScopeConfirmation, MonitoringScopeController, QuickExclusionProposal, ScopeOperationReportToken } from './monitoringScopeController';
 import { MonitoringScopeRequest } from './monitoringScope';
@@ -19,6 +20,8 @@ type ScopeMessage = {
     leaseId?: number;
     ready?: boolean;
     snapshot?: QuickExclusionDraftSnapshot;
+    enabled?: unknown;
+    version?: unknown;
 };
 
 export class WatchExcludePanel {
@@ -31,6 +34,7 @@ export class WatchExcludePanel {
     private draftKnown = false;
     private draftRevision = 0;
     private actionInProgress = false;
+    private storageActionInProgress = false;
     private activeActionId?: number;
     private disposed = false;
     private nextLease = 0;
@@ -40,13 +44,20 @@ export class WatchExcludePanel {
         panel: vscode.WebviewPanel,
         extensionUri: vscode.Uri,
         private diffTracker: DiffTracker,
-        private scopeController: MonitoringScopeController
+        private scopeController: MonitoringScopeController,
+        private readonly storage: StorageControls
     ) {
         this.panel = panel;
         this.extensionUri = extensionUri;
         this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
         this.panel.webview.onDidReceiveMessage(async message => this.handleMessage(message), null, this.disposables);
         this.panel.webview.html = this.getHtmlContent();
+        if (storage) {
+            this.disposables.push(storage.onDidChange(() => this.postStorageStatus()),
+                panel.onDidChangeViewState(({webviewPanel}) => {
+                    if (webviewPanel.visible) { this.postStorageStatus(); }
+                }));
+        }
         this.disposables.push(this.scopeController.onDidChangeStatus(() => {
             if (!this.disposed) { void this.postStatus(); }
         }),this.scopeController.onDidChangeProgress(snapshot => {
@@ -57,11 +68,13 @@ export class WatchExcludePanel {
     public static createOrShow(
         extensionUri: vscode.Uri,
         diffTracker: DiffTracker,
-        scopeController: MonitoringScopeController
+        scopeController: MonitoringScopeController,
+        storage: StorageControls
     ): WatchExcludePanel {
         const column = vscode.window.activeTextEditor?.viewColumn;
         if (WatchExcludePanel.currentPanel) {
             WatchExcludePanel.currentPanel.panel.reveal(column);
+            WatchExcludePanel.currentPanel.postStorageStatus();
             void WatchExcludePanel.currentPanel.postStatus();
             return WatchExcludePanel.currentPanel;
         }
@@ -76,12 +89,36 @@ export class WatchExcludePanel {
                 localResourceRoots: [extensionUri]
             }
         );
-        WatchExcludePanel.currentPanel = new WatchExcludePanel(panel, extensionUri, diffTracker, scopeController);
+        WatchExcludePanel.currentPanel = new WatchExcludePanel(panel, extensionUri, diffTracker, scopeController, storage);
         return WatchExcludePanel.currentPanel;
+    }
+
+    private postStorageStatus(): void {
+        if (this.disposed || !this.storage) { return; }
+        void this.panel.webview.postMessage({command: 'storageStatus', state: this.storage.snapshot(), busy: this.storageActionInProgress});
     }
 
     private async handleMessage(message: ScopeMessage): Promise<void> {
         if (this.disposed) { return; }
+        if (message.command === 'setStorageEnabled' || message.command === 'cleanupLegacyReviewData') {
+            const state = this.storage?.snapshot();
+            if (this.storageActionInProgress || !state || message.version !== state.version) {
+                this.postStorageStatus();
+                return;
+            }
+            this.storageActionInProgress = true;
+            try {
+                if (message.command === 'cleanupLegacyReviewData') {
+                    if (state.canClean) { await vscode.commands.executeCommand('diffTracker.cleanupLegacyReviewData'); }
+                } else if (state.canToggle && typeof message.enabled === 'boolean' && message.enabled !== state.enabled) {
+                    await this.storage.setEnabled(message.enabled);
+                }
+            } finally {
+                this.storageActionInProgress = false;
+                this.postStorageStatus();
+            }
+            return;
+        }
         if (message.command === 'draftLockAck') {
             const lease = this.editorLease;
             if (lease && lease.id === message.leaseId) {
@@ -114,6 +151,7 @@ export class WatchExcludePanel {
             return;
         }
         if (message.command === 'reload') {
+            this.postStorageStatus();
             await this.postStatus();
             return;
         }
@@ -523,6 +561,11 @@ fieldset{margin:12px 0;padding:8px 12px;border:1px solid var(--vscode-panel-bord
 .suffix-presets{display:flex;gap:12px;flex-wrap:wrap}
 .suffix-presets label{display:flex;align-items:center;gap:5px}
 .suffix-presets input{width:auto}
+#storage-enabled{width:auto;vertical-align:middle}
+#storage-cleanup:disabled{opacity:.6;cursor:default}
+#storage-detail,#storage-progress,#storage-result{overflow-wrap:anywhere;white-space:pre-wrap}
+#storage-progress:empty,#storage-result:empty{display:none}
+#storage-progress-bar{width:100%;height:8px;accent-color:var(--vscode-progressBar-background)}
 .suffix-entry{display:flex;gap:8px;margin-top:6px}
 .suffix-entry input,.suffix-entry select{flex:1;min-width:0}
 .suffix-entry button{flex-shrink:0}
@@ -538,6 +581,16 @@ pre{white-space:pre-wrap;word-break:break-word;background:var(--vscode-textCodeB
 <body>
 <h1>${webviewText('Manage Monitoring Scope')}</h1>
 <p id="pending-scope" role="status" hidden></p>
+<fieldset>
+<legend>${webviewText('Storage')}</legend>
+<label><input type="checkbox" id="storage-enabled" aria-describedby="storage-detail" disabled> ${webviewText('Use SQLite (device)')}</label>
+<div>${webviewText('Current workspace')}: <strong id="storage-backend"></strong></div>
+<p id="storage-detail"></p>
+<button id="storage-cleanup" class="secondary" aria-describedby="storage-detail" disabled>${webviewText('Clean Up Legacy JSON…')}</button>
+<p id="storage-progress" role="status"></p>
+<progress id="storage-progress-bar" aria-labelledby="storage-progress" hidden></progress>
+<p id="storage-result" role="status"></p>
+</fieldset>
 <p>${webviewText('Save and Apply validates this draft, confirms expanded access and review discards together, and verifies the resulting observation state. Workspace files are not modified.')}</p>
 <label for="mode">${webviewText('Requested mode')}</label>
 <select id="mode"><option value="rules">${webviewText('Rules')}</option><option value="wholeWorkspace">${webviewText('Whole Workspace')}</option></select>

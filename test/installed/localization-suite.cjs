@@ -94,6 +94,8 @@ exports.run = async()=>{
         assert.ok(markdown);
         assert.match(markdown.value,/- alpha=old\n\+ alpha=NEW/);
         assert.notEqual(markdown.isTrusted,true);
+        assert.ok(markdown.value.includes('**`old`** → **`NEW`**'),markdown.value);
+        assert.notEqual(markdown.supportHtml,true);
         results.push({sourceNavigation:lenses.map(lens=>lens.command.title),hover:true});
         // The provider assertion above cannot prove that the workbench
         // actually tokenizes and displays the Markdown diff. Drive the
@@ -125,6 +127,7 @@ exports.run = async()=>{
                     const evidence=JSON.parse(stdout);
                     assert.deepEqual(evidence.rows,['- alpha=old','+ alpha=NEW']);
                     assert.ok(evidence.removedColor&&evidence.addedColor&&evidence.removedColor!==evidence.addedColor);
+                    assert.deepEqual(evidence.changedFragments,['old','NEW']);
                     assert.equal(evidence.theme,theme.css);
                     rendered.push({id:theme.id,...evidence});
                     await vscode.commands.executeCommand('editor.action.hideHover');
@@ -137,6 +140,7 @@ exports.run = async()=>{
             assert.equal(fs.readFileSync(uri.fsPath,'utf8'),after);
             results.push({renderedDiffHover:rendered});
             console.log('PASS HOST ISSUE-107 visible syntax-highlighted diff Hover in light/dark/high contrast themes',JSON.stringify(rendered));
+            console.log('PASS HOST ISSUE-129 visible emphasized old and new fragments in all three Hover themes');
         }
     }finally{await vscode.commands.executeCommand('diffTracker.stopRecording');}
     // The localized Manage button is exercised in the actual production

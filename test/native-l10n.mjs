@@ -110,6 +110,16 @@ test('catalogs preserve interpolation data and do not translate unrecognized dia
 });
 
 
+test('ISSUE-130 device preference, workspace verification and cleanup counts are distinct in Chinese', () => {
+    const { l10n: { t } } = loadRuntime('zh-cn');
+    assert.equal(t('Storage'), '存储');
+    assert.equal(t('Use SQLite (device)'), '使用 SQLite（设备级）');
+    assert.equal(t('Current workspace'), '当前工作区');
+    assert.equal(t('Clean Up Legacy JSON…'), '清理旧版 JSON 数据…');
+    assert.match(t('Restart to verify both SQLite databases before cleaning up old JSON copies.'), /重启.*核验.*清理/);
+    assert.match(t('Removed file size: {0} bytes.', 77), /77 字节/);
+});
+
 test('read-only acknowledgements and cross-branch Keep explain their different effects', () => {
     const acknowledge = 'Acknowledge advances only the saved file identity. It does not write, delete, restore, or copy read-only file content.';
     const keep = ' Keep advances text review baselines without changing workspace files. Revert across branches remains blocked.';

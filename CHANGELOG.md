@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.1
+
+- **Hover previews** now highlight the changed words alongside the theme-colored `-` and `+` lines. Long lines focus on the edit. Turn off **Highlight → Word changes** to keep the plain diff preview. (#129)
+- **Settings → Storage** and **Manage Monitoring Scope → Storage** now show the device preference and the current workspace's actual storage separately. Enable SQLite there, close other windows for this workspace and reload. JSON remains the default. Turning the preference off does not undo previous migrations. (#130)
+- Follow migration and cleanup progress without keeping the settings page open. Migration keeps old JSON copies. After a successful restart verifies both databases, **Clean Up Legacy JSON…** previews the copies and their sizes. Nothing is deleted until you explicitly choose **Delete Listed Copies**.
+
+### 中文
+
+- **悬停预览**在红绿增删行之外突出显示具体改动的词句，长行优先显示改动附近的内容。关闭 **Highlight → 词级变化** 可保留普通差异预览。 (#129)
+- **设置 → 存储** 和 **管理监控范围 → 存储** 都可以启用 SQLite，并单独显示当前工作区实际使用的存储方式。启用后，请关闭打开同一工作区的其他窗口，再重新加载窗口。默认仍用 JSON；关闭开关不会撤回已完成的迁移。 (#130)
+- 迁移和清理时，即使未打开管理页，也能看到处理进度。迁移会保留旧版 JSON。重启并核验主库和恢复库后，点击 **清理旧版 JSON 数据…** 可预览副本及其大小。只有选择 **删除所列副本** 才会删除。
+
 ## 1.0.0
 
 ### Review changes

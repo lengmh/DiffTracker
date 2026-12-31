@@ -1,6 +1,7 @@
 import { t, tr } from './l10n';
 import * as vscode from 'vscode';
 import type { DiffTracker } from './diffTracker';
+import type { StorageControls } from './reviewStorage';
 
 /**
  * Tree item for a setting toggle
@@ -44,7 +45,7 @@ class SettingGroupItem extends vscode.TreeItem {
  * Tree item for an action entry
  */
 class SettingActionItem extends vscode.TreeItem {
-    constructor(public readonly label: string, command: vscode.Command, iconId: string) {
+    constructor(public readonly label: string, command: vscode.Command | undefined, iconId: string) {
         super(label, vscode.TreeItemCollapsibleState.None);
         this.iconPath = new vscode.ThemeIcon(iconId);
         this.command = command;
@@ -66,6 +67,7 @@ export class SettingsTreeDataProvider implements vscode.TreeDataProvider<Setting
     private _onDidChangeTreeData = new vscode.EventEmitter<SettingItem | SettingGroupItem | SettingActionItem | undefined>();
     readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
     private configurationChangeDisposable: vscode.Disposable;
+    private readonly storageChangeDisposable: vscode.Disposable;
 
     private settings: SettingGroup[] = [
         {
@@ -105,6 +107,11 @@ export class SettingsTreeDataProvider implements vscode.TreeDataProvider<Setting
             ]
         },
         {
+            id: 'storage',
+            label: t('Storage'),
+            items: []
+        },
+        {
             id: 'tools',
             label: t('Tools'),
             items: []
@@ -113,7 +120,8 @@ export class SettingsTreeDataProvider implements vscode.TreeDataProvider<Setting
 
     private changingTextFilter = false;
 
-    constructor(private readonly tracker: DiffTracker) {
+    constructor(private readonly tracker: DiffTracker, private readonly storage: StorageControls) {
+        this.storageChangeDisposable = storage?.onDidChange(() => this.refresh());
         // Refresh when settings change
         this.configurationChangeDisposable = vscode.workspace.onDidChangeConfiguration(e => {
             if (e.affectsConfiguration('diffTracker')) {
@@ -140,6 +148,26 @@ export class SettingsTreeDataProvider implements vscode.TreeDataProvider<Setting
         const group = this.settings.find(g => g.label === element.label);
         if (!group) {
             return [];
+        }
+
+        if (group.id === 'storage') {
+            const state = this.storage.snapshot();
+            const toggle = new SettingItem('useSQLiteStorage', t('Use SQLite (device)'), state.enabled);
+            if (!state.canToggle) {
+                toggle.command = undefined;
+                toggle.tooltip = state.detail || state.progress?.message || t('Unavailable');
+            }
+            const backend = new SettingActionItem(t('Current workspace'), undefined, 'database');
+            backend.description = state.backend;
+            backend.tooltip = [state.backend, state.detail, state.progress?.message, state.result].filter(Boolean).join('\n');
+            const title = t('Clean Up Legacy JSON…');
+            const cleanup = new SettingActionItem(title, state.canClean
+                ? {command: 'diffTracker.cleanupLegacyReviewData', title} : undefined, 'trash');
+            if (!state.canClean) {
+                cleanup.description = t('Unavailable');
+                cleanup.tooltip = state.detail || state.progress?.message || t('Unavailable');
+            }
+            return [toggle, backend, cleanup];
         }
 
         if (group.id === 'tools') {
@@ -216,6 +244,11 @@ export class SettingsTreeDataProvider implements vscode.TreeDataProvider<Setting
      * Toggle a setting
      */
     public async toggleSetting(settingKey: string): Promise<void> {
+        if (settingKey === 'useSQLiteStorage') {
+            const state = this.storage.snapshot();
+            if (state.canToggle) { await this.storage.setEnabled(!state.enabled); }
+            return;
+        }
         if (settingKey === 'onlyRecordReviewableText') {
             await this.toggleReviewableText();
             return;
@@ -302,6 +335,7 @@ export class SettingsTreeDataProvider implements vscode.TreeDataProvider<Setting
     }
 
     public dispose(): void {
+        this.storageChangeDisposable?.dispose();
         this.configurationChangeDisposable.dispose();
         this._onDidChangeTreeData.dispose();
     }

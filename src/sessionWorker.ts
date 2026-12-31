@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
-import { SessionMigration, type CoverageOwner, type LegacyImport } from './sessionMigration';
+import { SessionMigration, type CoverageOwner, type LegacyImport, type StorageReporter } from './sessionMigration';
 import { storeDirectory } from './sessionFiles';
 import { monotonicMs, recoveryDelay, recoveryQuietMs, RecoveryTimer, RecoveryTurn } from './sessionRecovery';
 import { hasSqlite, regularFile } from './sqliteDatabase';
@@ -125,6 +125,10 @@ function authorize(id: number, cell: Int32Array = new Int32Array(new SharedArray
 }
 
 async function execute(request: StorageRequest, id: number): Promise<unknown> {
+    const report: StorageReporter = progress => {
+        // Presentation is not a storage receipt or an authorization message.
+        try { port.postMessage({ id, progress }); } catch { /* detached host */ }
+    };
     if (request.type === 'close') {
         closing = true;
         timer.cancel();
@@ -148,18 +152,19 @@ async function execute(request: StorageRequest, id: number): Promise<unknown> {
                 return 'unsupported';
             }
             storage = new SessionMigration(root, limits);
-            const mode = await storage.open(true);
+            const mode = await storage.open(true, report);
             active = mode === 'active';
             return mode;
         }
         case 'migrate':
-            storage.migrate(request.input);
+            storage.migrate(request.input, report);
             active = true;
             return;
         case 'load': {
             const session = storage.session;
             return { saved: await session.readActive(), recovered: storage.recovered, head: session.head,
-                incomplete: !!regularFile(storage.failure), owner: storage.coverageOwner };
+                incomplete: !!regularFile(storage.failure), owner: storage.coverageOwner,
+                cleanup: storage.cleanupAvailability };
         }
         case 'markAfterExit':
             if (storage) { throw new Error('A marker-only request requires a fresh worker'); }
@@ -190,7 +195,7 @@ async function execute(request: StorageRequest, id: number): Promise<unknown> {
         }
         case 'offer': return storage.offer();
         case 'preview': return storage.preview();
-        case 'cleanup': return storage.cleanup(request.token, () => authorize(id));
+        case 'cleanup': return storage.cleanup(request.token, () => authorize(id), report);
         case 'previewRepair': return active ? undefined : storage?.previewRepair();
         case 'repairControl':
             if (active || !storage) { throw new Error('No blocked review storage to repair'); }
