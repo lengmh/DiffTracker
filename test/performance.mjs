@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import Module, { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -99,7 +100,7 @@ const result = {
 console.log(JSON.stringify(result, null, 2));
 
 await tracker.dispose();
-fs.rmSync(root, { recursive: true, force: true });
+removeFixtureDirectorySync(root);
 
 // Isolate the mixed RC fixture's VS Code module stub and process RSS from this
 // original 1,100-text smoke. Its metrics do not inherit the thresholds above.

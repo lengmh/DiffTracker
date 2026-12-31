@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import fs, { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import fs, { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { removeFixtureDirectory } from './fixture-cleanup.cjs';
 import {
     agentInstructions, commentsDirectory, initializeProject, isManagedProject, protocol, verifyProject
 } from '../out/agentIntegration.js';
@@ -17,7 +18,7 @@ const anchor = captureAnchor(text, text.indexOf('研究'), text.indexOf('\r\n下
 
 async function fixture(t) {
     const root = await mkdtemp(path.join(tmpdir(), 'review-comments-'));
-    t.after(() => rm(root, { recursive: true, force: true }));
+    t.after(() => removeFixtureDirectory(root, { retryDelay: 250 }));
     const directory = path.join(root, 'comments');
     const store = new ReviewCommentStore(directory);
     const create = (body = '请具体说明') => store.create(root, '章节/一.tex', anchor, body);

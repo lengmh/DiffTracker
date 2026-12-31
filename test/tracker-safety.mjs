@@ -2,6 +2,7 @@ import { englishL10n } from './english-l10n-fixture.mjs';
 import { registerEmptyWindowGit } from './empty-window-git.mjs';
 import { registerLargeFileReminders } from './large-file-reminders.mjs';
 import { symlinkSkipReason } from './symlink-probe.cjs';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import { registerIssue41SelectedOpaque } from './issue41-selected-opaque.mjs';
 import { registerIssue41GitResume } from './issue41-git-resume.mjs';
 import { registerIssue41AckRecovery } from './issue41-ack-recovery.mjs';
@@ -1371,7 +1372,7 @@ if (Module.isBuiltin('node:sqlite')) {
         assert.equal(pending(other)?.currentContent, 'pending when stopped');
     });
 
-    for (const finish of ['debounce', 'shutdown', 'reset', 'start']) {
+    for (const finish of ['debounce', 'shutdown', 'reset', 'start', 'lost receipt', 'worker exit']) {
         test(`SESSION-ORDER mandatory coverage pause during a granted Keep: ${finish}`, async () => {
             const { storage, target } = await legacyFixture();
             assert.equal(await tracker.restorePersistedState(), 'restored');
@@ -1381,6 +1382,17 @@ if (Module.isBuiltin('node:sqlite')) {
             const worker = tracker.sessionStore.worker;
             const request = worker.request.bind(worker);
             let closing, head, denyReplacement = false;
+            const lost = finish === 'lost receipt' || finish === 'worker exit';
+            if (finish === 'worker exit') {
+                const drop = reply => {
+                    if (!reply.value?.saved) { return; }
+                    worker.worker.off('message', drop);
+                    head = reply.value.head;
+                    reply.id = -1;
+                    worker.worker.postMessage({ request: { type: 'close' }, id: -1 });
+                };
+                worker.worker.prependListener('message', drop);
+            }
             const listener = tracker.onDidChangeRecordingState(recording => {
                 if (!recording && finish === 'shutdown') { closing = tracker.dispose(true); }
             });
@@ -1391,6 +1403,7 @@ if (Module.isBuiltin('node:sqlite')) {
                     // be observed before the Keep owner receives its result.
                     head = result.head;
                     await waitUntil(() => !tracker.getIsRecording(), 3000);
+                    if (finish === 'lost receipt') { throw new Error('lost Keep receipt'); }
                 }
                 return result;
             };
@@ -1402,10 +1415,16 @@ if (Module.isBuiltin('node:sqlite')) {
                     };
                     emitWatcher('change', Uri.file(path.join(root, '.gitignore')));
                 });
-                assert.ok(succeeded(await tracker.keepAllChangesInFile(target)));
+                assert.equal(succeeded(await tracker.keepAllChangesInFile(target)), !lost);
                 check();
+                if (finish === 'worker exit') {
+                    // Exit and policy discovery finish independently. Keep the
+                    // failing policy in place until its pause has been observed.
+                    assert.match(worker.failure.message, /worker exited/);
+                    await waitUntil(() => !tracker.getIsRecording(), 3000);
+                }
                 assert.equal(tracker.getIsRecording(), false);
-                assert.equal(tracker.getOriginalContent(target), 'pending\n');
+                if (!lost) { assert.equal(tracker.getOriginalContent(target), 'pending\n'); }
                 assert.match(head, /^approved:/);
             } finally {
                 vscode.workspace.findFiles = find;
@@ -1417,7 +1436,10 @@ if (Module.isBuiltin('node:sqlite')) {
             } else {
                 await tracker.persistStateWriteQueue;
                 assert.ok(fs.existsSync(marker));
-                if (finish === 'debounce') {
+                if (lost) {
+                    assert.equal(tracker.sessionStore.blocked, true);
+                    assert.equal(await tracker.flushPendingPersistence(), false);
+                } else if (finish === 'debounce') {
                     await waitUntil(() => !tracker.persistTimer, 3000);
                     await tracker.persistStateWriteQueue;
                     assert.match(tracker.getPersistenceIssue() ?? '', /monitoring policy refresh/i);
@@ -1438,12 +1460,61 @@ if (Module.isBuiltin('node:sqlite')) {
                 }
                 await tracker.dispose();
             }
+            if (lost) { fs.writeFileSync(target, 'unobserved after pause'); }
             const replaced = finish === 'reset' || finish === 'start';
             assert.equal(fs.existsSync(marker), !replaced);
             tracker = new DiffTracker(storage, 'existing');
             assert.equal(await tracker.restorePersistedState(), replaced ? 'restored' : 'blocked');
             assert.equal(tracker.isRecoveryBlocked(), !replaced);
             assert.equal(tracker.getIsRecording(), finish === 'start');
+            if (lost) {
+                assert.equal(pending(target), undefined);
+                assert.equal(disk(target), 'unobserved after pause');
+            }
+        });
+    }
+
+    for (const changed of ['active writer', 'later commit', 'missing lease', 'new lease', 'missing control', 'lost witness', 'cancelled']) {
+        test(`SESSION-ORDER a late coverage marker cannot bypass ${changed}`, async () => {
+            const { storage, target } = await legacyFixture();
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.ok(await tracker.flushPendingPersistence());
+            const store = tracker.sessionStore;
+            const worker = store.worker;
+            const home = path.join(storage.fsPath, 'review-sessions-v1');
+            const lease = path.join(home, 'owner.sqlite');
+            const control = path.join(home, changed === 'lost witness' ? 'activation.json' : 'activated');
+            const fence = path.join(storage.fsPath, 'session-state.unsaved');
+            const savedFence = disk(fence);
+            await worker.close();
+            await waitUntil(() => !!worker.failure, 5000);
+            let other;
+            try {
+                if (changed === 'missing lease' || changed === 'new lease') {
+                    fs.renameSync(lease, lease + '.old');
+                    if (changed === 'new lease') { fs.copyFileSync(lease + '.old', lease); }
+                } else if (changed === 'missing control' || changed === 'lost witness') {
+                    fs.renameSync(control, control + '.old');
+                } else if (changed !== 'cancelled') {
+                    other = new DiffTracker(storage, 'existing');
+                    assert.equal(await other.restorePersistedState(), 'restored');
+                    if (changed === 'later commit') {
+                        assert.ok(succeeded(await other.keepAllChangesInFile(target)));
+                        await other.dispose();
+                    }
+                }
+                let current = true;
+                const attempt = store.retainFailureMarker('pause', () => current);
+                if (changed === 'cancelled') {
+                    current = false;
+                    assert.equal(await attempt, false);
+                } else { await assert.rejects(attempt); }
+                assert.equal(fs.existsSync(path.join(home, 'incomplete')), false);
+                assert.equal(fs.existsSync(lease), changed !== 'missing lease');
+                assert.equal(fs.existsSync(control), changed !== 'missing control' && changed !== 'lost witness');
+                assert.equal(disk(fence), savedFence);
+                if (changed === 'active writer') { assert.ok(succeeded(await other.keepAllChangesInFile(target))); }
+            } finally { await other?.dispose(); }
         });
     }
 
@@ -1570,6 +1641,68 @@ if (Module.isBuiltin('node:sqlite')) {
             assert.equal(pending(target)?.currentContent, 'pending\n');
         });
     }
+
+    test('SESSION-ORDER mandatory coverage pause after the archive worker exits before delivery', async () => {
+        const { storage, target } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.ok(await tracker.flushPendingPersistence());
+        const worker = tracker.sessionStore.worker;
+        const find = vscode.workspace.findFiles;
+        let archived;
+        const drop = reply => {
+            if (typeof reply.value !== 'string' || !reply.value.startsWith('archive:')) { return; }
+            worker.worker.off('message', drop);
+            archived = reply.value;
+            reply.id = -1;
+            vscode.workspace.findFiles = async (pattern, ...args) => {
+                if (pattern.pattern === '**/.gitignore') { throw error('NoPermissions'); }
+                return find(pattern, ...args);
+            };
+            emitWatcher('change', Uri.file(path.join(root, '.gitignore')));
+            worker.worker.postMessage({ request: { type: 'close' }, id: -1 });
+        };
+        worker.worker.prependListener('message', drop);
+        try {
+            assert.equal(await tracker.archiveCurrentSession(), false);
+            assert.match(archived, /^archive:/);
+            assert.match(worker.failure.message, /worker exited/);
+            await waitUntil(() => !tracker.getIsRecording(), 3000);
+            await tracker.persistStateWriteQueue;
+        } finally { vscode.workspace.findFiles = find; }
+        await tracker.dispose();
+        fs.writeFileSync(target, 'after forced pause');
+        tracker = new DiffTracker(storage, 'existing');
+        const opened = await tracker.restorePersistedState();
+        assert.equal(opened, 'blocked');
+        assert.equal(tracker.getIsRecording(), false);
+        assert.equal(fs.existsSync(path.join(storage.fsPath, 'review-sessions-v1', 'incomplete')), true);
+        assert.equal(disk(target), 'after forced pause');
+    });
+
+    test('SESSION-ORDER a previously absent activation witness stays absent after fencing a repaired pair', async () => {
+        const { storage } = await legacyFixture();
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        await tracker.dispose();
+        const home = path.join(storage.fsPath, 'review-sessions-v1');
+        const activation = path.join(home, 'activation.json');
+        const recovery = path.join(sessionDirectory(storage), 'recovery.sqlite');
+        fs.renameSync(activation, activation + '.prior');
+        fs.renameSync(recovery, recovery + '.prior');
+        tracker = new DiffTracker(storage, 'existing');
+        const outcome = await tracker.restorePersistedState();
+        assert.equal(outcome, 'recovered');
+        assert.equal(fs.existsSync(activation), false);
+        const store = tracker.sessionStore;
+        const worker = store.worker;
+        await worker.close();
+        await waitUntil(() => !!worker.failure, 5000);
+        assert.equal(await store.retainFailureMarker('pause', () => true), true);
+        assert.equal(fs.existsSync(activation), false);
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'existing');
+        assert.equal(await tracker.restorePersistedState(), 'blocked');
+        assert.equal(tracker.getIsRecording(), false);
+    });
 
     test('SESSION-ORDER a lost archive receipt blocks writes until a verified reopen', async () => {
         const { storage, target } = await legacyFixture();
@@ -4960,7 +5093,7 @@ for(const symlink of [false,true]) test(`DT-03 ${symlink?'symlink escape':'outsi
         assert.equal((await tracker.readCurrentFileState(p)).kind,'unavailable');
         assert.equal(fs.readFileSync(target,'utf8'),'outside user content'); assert.deepEqual(counters,before);
         assert.equal(tracker.getOriginalContent(p),'review baseline');
-    } finally { fs.rmSync(outside,{recursive:true,force:true}); }
+    } finally { removeFixtureDirectorySync(outside); }
 });
 test('DT-03 applyEdit throws after text mutation retains failed buffer and pending',async()=>{
     const p=file(); seed(p,'baseline','changed'); await scan(p);
@@ -5757,7 +5890,7 @@ for(const eventKind of ['Changed','Created']) test(`DT-08 opaque file replaced b
     await tracker[`onExternalFile${eventKind}`](Uri.file(p));
     await waitUntil(()=>!!pending(p)?.unavailableReason);
     assert.match(pending(p)?.unavailableReason??'',/directory/i);
-    fs.rmSync(p,{recursive:true,force:true});
+    removeFixtureDirectorySync(p);
 });
 test('DT-08 oversized opaque baseline detects same-size same-mtime rewrite',async()=>{
     const p=file('opaque-large-same-mtime.bin');
@@ -6955,6 +7088,251 @@ test('AUDIT-25 opening a genuinely new file after a complete scan cannot accept 
     const p=file(),q=file();fs.writeFileSync(p,'base');listedFiles=[Uri.file(p)];tracker.snapshotInitialized=false;await tracker.initializeWorkspaceSnapshots();
     fs.writeFileSync(q,'new');tracker.onDocumentOpened(document(q));assert.equal(tracker.getOriginalContent(q),'');assert.ok(pending(q));
 });
+async function withCommentWorkspace(policy, slice, run) {
+    const { initializeProject } = require('../out/agentIntegration.js');
+    const { validateAndCanonicalizeScope } = require('../out/monitoringScope.js');
+    const previousFolders = vscode.workspace.workspaceFolders;
+    const previousOwner = vscode.workspace.getWorkspaceFolder;
+    const storage = Uri.file(file('comment-policy-storage'));
+    await tracker.dispose();
+    // Other fixtures use a simulated .git at the shared root. Project setup
+    // verifies every enclosing worktree, so give it a separate real directory.
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'difftracker-comment-policy-'));
+    try {
+        const folders = [{ name: 'outer', uri: Uri.file(project) }];
+        fs.writeFileSync(path.join(project, 'chapter.tex'), 'original text');
+        if (slice) {
+            await initializeProject(project);
+            const nested = path.join(project, slice);
+            fs.mkdirSync(nested, { recursive: true });
+            fs.writeFileSync(path.join(nested, 'notes.md'), 'notes');
+            folders.unshift({ name: 'nested', uri: Uri.file(nested) });
+        }
+        vscode.workspace.workspaceFolders = folders;
+        vscode.workspace.getWorkspaceFolder = uri => folders.find(folder =>
+            uri.fsPath === folder.uri.fsPath || uri.fsPath.startsWith(folder.uri.fsPath + path.sep));
+        tracker = new DiffTracker(storage);
+        if (policy === 'legacy') {
+            tracker.effectiveMonitoringScope = tracker.createLegacyEffectiveScopeForRoots(tracker.getWorkspaceRoots());
+        } else {
+            const checked = validateAndCanonicalizeScope({ mode: policy, includes: [], excludes: [] }, tracker.currentWorkspaceRootIdentities());
+            assert.equal(checked.ok, true);
+            tracker.effectiveMonitoringScope = { kind: 'configured', ...checked.scope };
+        }
+        const start = async () => {
+            assert.ok(tracker.startRecording());
+            await waitUntil(() => tracker.getBaselineState() === 'ready', 5000);
+            assert.ok(tracker.scanCoverage && tracker.scanCoverage === tracker.ignoreFingerprint);
+        };
+        await run({ project, storage, start, initializeProject });
+    } finally {
+        await tracker.dispose();
+        vscode.workspace.workspaceFolders = previousFolders;
+        vscode.workspace.getWorkspaceFolder = previousOwner;
+        removeFixtureDirectorySync(project);
+    }
+}
+
+for (const policy of ['rules', 'legacy']) {
+    for (const kind of ['managed', 'legacy-lock', 'ordinary']) {
+        test(`COMMENT-POLICY ${policy} offline additions after ${kind} ignore event`, () =>
+            withCommentWorkspace(policy, undefined, async ({ project, storage, start, initializeProject }) => {
+                const added = path.join(project, 'offline.txt'), source = path.join(project, 'chapter.tex');
+                listedFiles = [Uri.file(source)];
+                await start();
+                const coverage = tracker.scanCoverage;
+                const ignore = kind === 'legacy-lock'
+                    ? path.join(project, '.vscode/.difftracker/comments/.C12345678.1.locks/.gitignore')
+                    : path.join(project, '.difftracker', '.gitignore');
+                if (kind === 'ordinary') {
+                    fs.mkdirSync(path.dirname(ignore));
+                    fs.writeFileSync(ignore, 'other.txt\n');
+                } else {
+                    await initializeProject(project);
+                    if (kind === 'legacy-lock') {
+                        fs.mkdirSync(path.dirname(ignore), { recursive: true });
+                        fs.writeFileSync(ignore, '*\n');
+                    }
+                }
+                listedIgnores = [Uri.file(ignore)];
+                const revision = tracker.ignoreRefreshVersion;
+                emitWatcher('create', Uri.file(ignore));
+                await tracker.ignoreRefreshPromise;
+                assert.equal(tracker.ignoreFingerprint === coverage, kind !== 'ordinary');
+                if (kind === 'ordinary') { assert.ok(tracker.ignoreRefreshVersion > revision); }
+                assert.ok(await tracker.flushPendingPersistence());
+                await tracker.dispose();
+                fs.writeFileSync(added, 'created offline');
+                listedFiles = [Uri.file(source), Uri.file(added)];
+                tracker = new DiffTracker(storage);
+                assert.equal(await tracker.restorePersistedState(), 'restored');
+                if (kind === 'ordinary') { assert.match(pending(added)?.unavailableReason ?? '', /unknown/i); }
+                else {
+                    assert.equal(tracker.getOriginalContent(added), '');
+                    assert.equal(tracker.baselineExistingFiles.has(added), false);
+                    assert.equal(pending(added)?.currentContent, 'created offline');
+                }
+            }));
+    }
+    for (const change of ['managed only', 'pending refresh', 'ordinary refresh', 'changed and restored']) {
+        test(`COMMENT-POLICY ${policy} project activation during initial scan: ${change}`, () =>
+            withCommentWorkspace(policy, undefined, async ({ project, storage, initializeProject }) => {
+                const source = path.join(project, 'chapter.tex'), added = path.join(project, 'offline.txt');
+                listedFiles = [Uri.file(source)];
+                const read = pause(source, 'read');
+                assert.ok(tracker.startRecording());
+                await read.entered;
+                const fingerprint = tracker.ignoreFingerprint;
+                try {
+                    await initializeProject(project);
+                    const store = path.join(project, '.difftracker');
+                    listedIgnores = [Uri.file(path.join(store, '.gitignore'))];
+                    if (change === 'ordinary refresh') { await tracker.refreshIgnoreMatchers(); }
+                    if (change === 'changed and restored') {
+                        vscodeExcludes['files.exclude'] = { 'unrelated.txt': true };
+                        emitWatcher('create', Uri.file(store));
+                        await tracker.ignoreRefreshPromise;
+                        assert.notEqual(tracker.ignoreFingerprint, fingerprint);
+                        vscodeExcludes['files.exclude'] = {};
+                    }
+                    emitWatcher('create', Uri.file(path.join(store, 'comments')));
+                    emitWatcher('create', Uri.file(path.join(store, 'manifest.json')));
+                    emitWatcher('create', listedIgnores[0]);
+                    if (change !== 'pending refresh') { await tracker.ignoreRefreshPromise; }
+                    assert.equal(tracker.ignoreFingerprint, fingerprint);
+                } finally { read.release(); }
+                await waitUntil(() => tracker.getBaselineState() === 'ready', 5000);
+                assert.ok(await tracker.flushPendingPersistence());
+                await tracker.dispose();
+                fs.writeFileSync(added, 'created offline');
+                listedFiles.push(Uri.file(added));
+                tracker = new DiffTracker(storage);
+                assert.equal(await tracker.restorePersistedState(), 'restored');
+                if (change === 'managed only' || change === 'pending refresh') {
+                    assert.equal(tracker.getOriginalContent(added), '');
+                    assert.equal(pending(added)?.currentContent, 'created offline');
+                } else {
+                    assert.equal(pending(added)?.reviewKind, 'unknown');
+                    assert.equal(tracker.getOriginalContent(added), undefined);
+                }
+            }));
+    }
+
+    test(`COMMENT-POLICY ${policy} reloads ordinary ignores when a nested store loses ownership`, () =>
+        withCommentWorkspace(policy, '.difftracker', async ({ project, start }) => {
+            const nested = path.join(project, '.difftracker');
+            const target = Uri.file(path.join(nested, 'comments/C12345678.json'));
+            const manifest = Uri.file(path.join(nested, 'manifest.json'));
+            const ignore = Uri.file(path.join(nested, '.gitignore'));
+            fs.writeFileSync(target.fsPath, 'comment');
+            listedIgnores = [ignore];
+            await start();
+            assert.equal(tracker.isPathIgnored(target), true);
+            assert.equal(tracker.testIgnorePath(target.fsPath).ignored, true, 'diagnostics and capture agree');
+            fs.writeFileSync(manifest.fsPath, '{}');
+            emitWatcher('change', manifest);
+            await tracker.ignoreRefreshPromise;
+            assert.equal(tracker.isPathIgnored(target), true, 'the existing * rule must now apply');
+            fs.writeFileSync(ignore.fsPath, 'other.txt\n');
+            emitWatcher('change', ignore);
+            await tracker.ignoreRefreshPromise;
+            assert.equal(tracker.isPathIgnored(target), false, 'a coincidental directory is not reserved');
+            assert.equal(tracker.testIgnorePath(target.fsPath).ignored, false);
+        }));
+}
+
+test('COMMENT-POLICY one ordinary review across overlapping roots, Recheck and reload', () =>
+    withCommentWorkspace('wholeWorkspace', '.vscode/.difftracker/comments', async ({ project, storage, start }) => {
+        const { validateAndCanonicalizeScope } = require('../out/monitoringScope.js');
+        const folders = vscode.workspace.workspaceFolders;
+        const alternate = path.join(path.dirname(project), path.basename(project).toUpperCase());
+        const owner = fs.existsSync(alternate) ? alternate : project;
+        const legacy = path.join(owner, '.vscode/.difftracker/comments');
+        fs.writeFileSync(path.join(project, '.difftracker/comments/C12345678.json'), 'comment');
+        const note = path.join(legacy, 'notes.md');
+        const fromOuter = path.join(project, '.vscode/.difftracker/comments/notes.md');
+        folders.splice(0, 1, { name: 'nested', uri: Uri.file(legacy) },
+            { name: 'threads', uri: Uri.file(path.join(owner, '.difftracker/comments')) },
+            { name: 'data', uri: Uri.file(path.join(owner, '.difftracker')) });
+        await tracker.dispose();
+        tracker = new DiffTracker(storage);
+        const scope = validateAndCanonicalizeScope({ mode: 'wholeWorkspace', includes: [], excludes: [] },
+            tracker.currentWorkspaceRootIdentities());
+        assert.ok(scope.ok, JSON.stringify(scope.errors));
+        tracker.effectiveMonitoringScope = { kind: 'configured', ...scope.scope };
+        await start();
+        fs.writeFileSync(fromOuter, 'edited notes');
+        const verify = () => {
+            assert.equal(tracker.getOriginalContent(fromOuter), 'notes');
+            assert.equal(tracker.getOriginalContent(note), 'notes');
+            assert.deepEqual([...tracker.fileSnapshots.keys()].filter(f => path.basename(f) === 'notes.md'), [note]);
+            assert.deepEqual(tracker.getTrackedChanges().map(c => c.filePath), [note]);
+            assert.equal(pending(note)?.currentContent, 'edited notes');
+        };
+        assert.equal((await tracker.recheckObservationCoverage()).status, 'rechecked');
+        verify();
+        assert.ok(await tracker.flushPendingPersistence());
+        await tracker.dispose();
+        tracker = new DiffTracker(storage);
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        verify();
+    }));
+
+for (const slice of ['.difftracker/comments', '.vscode/.difftracker/comments']) {
+    test(`COMMENT-POLICY offline loss of ownership does not prove an addition: ${slice}`, () =>
+        withCommentWorkspace('wholeWorkspace', slice, async ({ project, storage, start }) => {
+            const target = path.join(project, slice, 'C12345678.json');
+            const neighbor = path.join(project, '.vscode/.difftracker/comments/c12345678.json');
+            const ordinary = path.join(project, slice.startsWith('.vscode')
+                ? slice + '/new.txt' : 'docs/.difftracker/new.txt');
+            fs.mkdirSync(path.dirname(ordinary), { recursive: true });
+            fs.writeFileSync(target, 'existing discussion');
+            const variant = path.join(project, '.DIFFTRACKER', 'new.txt');
+            const distinct = !fs.existsSync(path.dirname(variant));
+            if (distinct) { fs.mkdirSync(path.dirname(variant)); }
+            const before = path.join(project, slice, 'C11223344.json');
+            const renamed = path.join(project, slice, 'C11223344.JSON');
+            if (!distinct) { fs.writeFileSync(before, 'older discussion'); }
+            await start();
+            assert.equal(tracker.getOriginalContent(target), undefined);
+            assert.ok(await tracker.flushPendingPersistence());
+            await tracker.dispose();
+            fs.writeFileSync(path.join(project, '.difftracker/manifest.json'), '{}');
+            fs.writeFileSync(ordinary, 'new file');
+            if (distinct) {
+                fs.writeFileSync(variant, 'new file in a distinct directory');
+                fs.mkdirSync(path.dirname(neighbor), { recursive: true });
+                fs.writeFileSync(neighbor, 'new file with a distinct spelling');
+            } else {
+                fs.renameSync(before, renamed);
+            }
+            tracker = new DiffTracker(storage);
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.equal(tracker.getOriginalContent(ordinary), '');
+            assert.equal(pending(ordinary)?.currentContent, 'new file');
+            if (distinct) {
+                assert.equal(tracker.getOriginalContent(variant), '');
+                assert.equal(pending(variant)?.currentContent, 'new file in a distinct directory');
+                assert.equal(tracker.getOriginalContent(neighbor), '');
+                assert.equal(pending(neighbor)?.currentContent, 'new file with a distinct spelling');
+            } else {
+                assert.equal(pending(renamed)?.reviewKind, 'unknown');
+                assert.equal((await tracker.revertBlock(renamed, 0)).status, 'conflict');
+                assert.equal(disk(renamed), 'older discussion');
+            }
+            assert.equal(tracker.isPathIgnored(Uri.file(target)), false);
+            assert.equal(pending(target)?.reviewKind, 'unknown');
+            assert.equal(tracker.getOriginalContent(target), undefined);
+            assert.equal((await tracker.revertBlock(target, 0)).status, 'conflict');
+            assert.equal(disk(target), 'existing discussion');
+            const created = path.join(project, slice, 'C87654321.json');
+            fs.writeFileSync(created, 'observed new file');
+            emitWatcher('create', Uri.file(created));
+            await waitUntil(() => pending(created)?.currentContent === 'observed new file', 5000);
+            assert.equal(tracker.getOriginalContent(created), '', 'a live creation proves its own absence');
+        }));
+}
+
 test('AUDIT-25 unreadable ignore rules cannot establish complete scan coverage',async()=>{
     const p=file(),ignorePath=file('.gitignore');fs.writeFileSync(p,'base');fs.writeFileSync(ignorePath,'*.m');
     listedFiles=[Uri.file(p)];listedIgnores=[Uri.file(ignorePath)];tracker.snapshotInitialized=false;tracker.baselineBuilding=true;
@@ -7014,7 +7392,10 @@ test('IGNORE-RETRY info exclude disappearing after exists check is rediscovered'
     const p=file(),exclude=path.join(root,'.git','info','exclude');fs.mkdirSync(path.dirname(exclude),{recursive:true});fs.writeFileSync(exclude,'*.ignored');fs.writeFileSync(p,'known');listedFiles=[Uri.file(p)];tracker.snapshotInitialized=false;
     const read=fs.readFileSync;let failed=false;fs.readFileSync=function(filePath,...args){if(filePath===exclude&&!failed){failed=true;fs.unlinkSync(exclude);throw error('ENOENT');}return read.call(this,filePath,...args);};
     try{await tracker.initializeWorkspaceSnapshots();assert.equal(failed,true);assert.equal(tracker.getBaselineState(),'ready');assert.equal(tracker.getOriginalContent(p),'known');const fingerprint=tracker.ignoreFingerprint;await tracker.refreshIgnoreMatchers();assert.equal(tracker.ignoreFingerprint,fingerprint);}
-    finally{fs.readFileSync=read;fs.rmSync(path.join(root,'.git'),{recursive:true,force:true});}
+    finally {
+        fs.readFileSync = read;
+        removeFixtureDirectorySync(path.join(root,'.git'));
+    }
 });
 for(const setting of ['files.exclude','files.watcherExclude','search.exclude']) test(`ROUND26 folder-scoped ${setting} excludes only its own workspace root`,async()=>{
     const a=file('root-a'),b=file('root-b');fs.mkdirSync(a);fs.mkdirSync(b);const pa=path.join(a,'generated.txt'),pb=path.join(b,'generated.txt');fs.writeFileSync(pa,'generated');fs.writeFileSync(pb,'source');
@@ -8702,6 +9083,103 @@ test('S4-A Whole Workspace discovery skips generic explicit-include findFiles fa
     }
 });
 
+for (const slice of ['.difftracker', '.difftracker/comments', '.vscode/.difftracker/comments'])
+test('Managed project boundary survives nested workspace root: ' + slice, async () => {
+    const { isManagedProject } = require('../out/agentIntegration.js');
+    const { validateAndCanonicalizeScope, evaluateConfiguredScope } = require('../out/monitoringScope.js');
+    const previousFolders = vscode.workspace.workspaceFolders;
+    const previousGetWorkspaceFolder = vscode.workspace.getWorkspaceFolder;
+    const outer = file('managed-outer');
+    const nested = path.join(outer, slice);
+    const legacy = slice.startsWith('.vscode');
+    const relative = slice === '.difftracker' ? 'comments/C12345678.json' : 'C12345678.json';
+    const target = path.join(nested, relative);
+    const manifest = path.join(outer, '.difftracker/manifest.json');
+    fs.mkdirSync(path.join(outer, '.difftracker/comments'), { recursive: true });
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(target, 'comment');
+    fs.writeFileSync(path.join(nested, 'notes.md'), 'notes');
+    fs.writeFileSync(path.join(outer, 'ordinary.txt'), 'ordinary');
+    const folders = [{ name: 'nested', uri: Uri.file(nested) }, { name: 'outer', uri: Uri.file(outer) }];
+    try {
+        vscode.workspace.workspaceFolders = folders;
+        vscode.workspace.getWorkspaceFolder = uri => folders.find(folder =>
+            uri.fsPath === folder.uri.fsPath || uri.fsPath.startsWith(folder.uri.fsPath + path.sep));
+        await tracker.dispose();
+        tracker = new DiffTracker();
+        tracker.isRecording = true;
+        tracker.externalWatcherEnabled = true;
+        tracker.snapshotInitialized = true;
+        const roots = tracker.currentWorkspaceRootIdentities();
+        const request = { mode: 'rules', includes: [{ scope: 'folder', folder: 'nested', path: relative }], excludes: [] };
+        const included = validateAndCanonicalizeScope(request, roots);
+        assert.equal(included.ok, true);
+        const whole = validateAndCanonicalizeScope({ mode: 'wholeWorkspace', includes: [], excludes: [] }, roots);
+        assert.equal(whole.ok, true);
+        tracker.effectiveMonitoringScope = { kind: 'configured', ...whole.scope };
+        await tracker.refreshIgnoreMatchers();
+        assert.equal(tracker.isPathIgnored(Uri.file(target)), false);
+        fs.writeFileSync(manifest, JSON.stringify({ format: 'difftracker.review-comments', version: 1,
+            id: '01234567-89ab-4cde-8012-3456789abcde' }));
+        assert.equal(isManagedProject(outer), true);
+        const preflight = await tracker.preflightConfiguredMonitoringScope(whole.scope, () => true);
+        assert.equal(preflight.status, 'ready', JSON.stringify(preflight));
+        const files = await tracker.findScopeFilesUnderDirectory(nested);
+        assert.deepEqual({
+            candidates: preflight.candidateFiles,
+            files: files.map(uri => path.basename(uri.fsPath)).sort(),
+            ignored: tracker.isPathIgnored(Uri.file(target)),
+            blocked: !!tracker.validateResourceTarget(target),
+            includeAllowed: validateAndCanonicalizeScope(request, roots).ok,
+            existingInclude: evaluateConfiguredScope(included.scope, 'nested', relative, true).source
+        }, {
+            candidates: legacy ? 2 : 1, files: legacy ? ['notes.md'] : [],
+            ignored: true, blocked: true, includeAllowed: false, existingInclude: 'hardBoundary'
+        });
+        assert.equal(validateAndCanonicalizeScope(request, roots.filter(root => root.name === 'nested')).ok, true,
+            'a managed project outside all open roots cannot claim the nested workspace');
+        assert.equal(evaluateConfiguredScope(whole.scope, 'nested', '', false, true).monitored, legacy);
+        if (legacy) {
+            assert.equal(tracker.validateResourceTarget(path.join(nested, 'notes.md')), undefined);
+            const other = path.join(path.dirname(outer), path.basename(outer).toUpperCase());
+            const alternate = path.join(other, slice);
+            if (alternate !== nested && fs.existsSync(alternate)) {
+                folders[0] = { name: 'nested', uri: Uri.file(alternate) };
+                try {
+                    const note = path.join(nested, 'notes.md');
+                    const alias = path.join(alternate, 'notes.md');
+                    assert.equal(tracker.canonicalTrackingPath(note), tracker.canonicalTrackingPath(alias));
+                    tracker.fileSnapshots.set(note, 'earlier snapshot');
+                    assert.equal(tracker.getOriginalContent(alias), 'earlier snapshot', 'preserve an existing outer key');
+                    tracker.fileSnapshots.delete(note);
+                } finally { folders[0] = { name: 'nested', uri: Uri.file(nested) }; }
+            }
+            if (process.platform !== 'win32' && !fs.existsSync(alternate)) {
+                fs.mkdirSync(other);
+                fs.writeFileSync(path.join(other, 'control.txt'), 'ordinary');
+                fs.symlinkSync(path.join(outer, '.vscode'), path.join(other, '.vscode'), 'dir');
+                folders[1] = { name: 'outer', uri: Uri.file(other) };
+                try {
+                    const linked = path.join(alternate, 'notes.md');
+                    assert.ok(tracker.validateResourceTarget(linked));
+                    assert.equal(tracker.canonicalTrackingPath(linked), linked, 'a linked path cannot borrow another root');
+                } finally { folders[1] = { name: 'outer', uri: Uri.file(outer) }; }
+            }
+            assert.equal(validateAndCanonicalizeScope({ ...request, includes: [
+                { scope: 'folder', folder: 'nested', path: 'notes.md' }
+            ] }, roots).ok, true);
+        } else {
+            assert.deepEqual(await tracker.findScopeFilesUnderDirectory(nested, { remainingEntries: 0 }), [],
+                'a protected workspace seed must be pruned before charging directory entries');
+        }
+        fs.writeFileSync(manifest, '{}');
+        assert.equal(tracker.isPathIgnored(Uri.file(target)), false, 'do not retain stale ownership');
+    } finally {
+        vscode.workspace.workspaceFolders = previousFolders;
+        vscode.workspace.getWorkspaceFolder = previousGetWorkspaceFolder;
+    }
+});
+
 test('S4-A per-folder Whole Workspace scans do not reseed nested roots into the shared work budget',async()=>{
     const previousFolders=vscode.workspace.workspaceFolders;
     const previousGetWorkspaceFolder=vscode.workspace.getWorkspaceFolder;
@@ -9857,6 +10335,200 @@ test('ISSUE-120 generated PDF and gzip empty/prefix stages do not create text ba
     }finally{vscode.extensions=previousExtensions;}
 });
 
+for (const final of ['change', 'duplicate create', 'text', 'mixed', 'dirty', 'large']) {
+    test(`ISSUE-123 fresh generator settles before its first durable write (${final})`, async () => {
+        mixedResourceFixture = false;
+        vscodeExcludes = { onlyRecordReviewableText: true };
+        const folder = file('early-' + final);
+        fs.mkdirSync(folder);
+        const target = path.join(folder, 'generated.no-known-suffix');
+        const uri = Uri.file(target);
+        const storage = Uri.file(path.join(folder, 'session'));
+        tracker.storageUri = storage;
+        await tracker.flushPendingPersistence();
+        fs.writeFileSync(target, 'short textual prefix');
+        const gate = pause(path.join(storage.fsPath, 'session-state.tmp.json'), 'write');
+        const creating = tracker.onExternalFileCreatedEvent(uri);
+        const bytes = Buffer.from([0x50, 0x4b, 3, 4, 0, 255]);
+        let timeout;
+        try {
+            await Promise.race([gate.entered, new Promise((_, reject) => {
+                timeout = setTimeout(() => reject(new Error('Creation write not reached')), 5000);
+            })]);
+            await scan(target);
+            assert.equal(pending(target)?.reviewKind, 'text');
+            assert.equal(tracker.getReviewToken(target), undefined);
+            fs.writeFileSync(target, bytes);
+            if (final === 'large') { fs.truncateSync(target, 65 * 1024 * 1024); }
+            if (final === 'duplicate create') { await tracker.onExternalFileCreatedEvent(uri); }
+            else { await scan(target); }
+            // The last notification has already been delivered. A delayed
+            // publication must observe current bytes and policy, not replay it.
+            if (final === 'text') { fs.writeFileSync(target, 'actual text'); }
+            if (final === 'mixed') {
+                vscodeExcludes.onlyRecordReviewableText = false;
+                configurationChanged({ affectsConfiguration: key => key === 'diffTracker.onlyRecordReviewableText' });
+            }
+            if (final === 'dirty') { document(target).isDirty = true; }
+        } finally { clearTimeout(timeout); gate.release(); await creating; }
+        if (final === 'large') { assert.equal(fs.statSync(target).size, 65 * 1024 * 1024); }
+        else if (final === 'text') { assert.equal(disk(target), 'actual text'); }
+        else { assert.deepEqual(fs.readFileSync(target), bytes); }
+        const expected = { text: 'text', mixed: 'opaque', dirty: 'unknown' }[final];
+        if (expected) {
+            assert.equal(pending(target)?.reviewKind, expected);
+            if (final === 'text') { assert.equal(pending(target)?.currentContent, 'actual text'); }
+            assert.equal(tracker.getOriginalContent(target), '');
+            assert.equal(tracker.mayHaveSuppressedResource(target), false);
+            return;
+        }
+        assert.equal(pending(target), undefined);
+        assert.equal(tracker.getOriginalContent(target), undefined);
+        assert.equal(tracker.largeFileReminders.has(target), false);
+        assert.ok(tracker.mayHaveSuppressedResource(target));
+        assert.equal(await tracker.flushPendingPersistence(), true);
+        for (const name of ['session-state.json', 'session-state.last-good.json']) {
+            const saved = JSON.parse(fs.readFileSync(path.join(storage.fsPath, name), 'utf8'));
+            assert.ok(!saved.fileSnapshots.some(([key]) => key === target));
+            assert.ok(!saved.unresolvedBaselineFiles.some(([key]) => key === target));
+        }
+    });
+}
+
+for (const final of ['binary', 'different unknown']) {
+    test(`ISSUE-123 only the same fresh read race may settle as non-text (${final})`, async () => {
+        mixedResourceFixture = false;
+        vscodeExcludes = { onlyRecordReviewableText: true };
+        const target = file('generator-raced-' + final + '.tmp');
+        fs.writeFileSync(target, 'short textual prefix');
+        await tracker.onExternalFileCreatedEvent(Uri.file(target));
+        const gate = pause(target, 'read');
+        const reading = scan(target);
+        const bytes = Buffer.from([0, 255, 65]);
+        try { await gate.entered; fs.writeFileSync(target, bytes); }
+        finally { gate.release(); await reading; }
+        assert.equal(pending(target)?.reviewKind, 'unknown', 'an unstable read cannot discard a visible review');
+        if (final === 'different unknown') {
+            // Identical diagnostics are not proof of ownership.
+            tracker.markFileUnavailable(target, pending(target).unavailableReason);
+        }
+        await scan(target);
+        assert.deepEqual(fs.readFileSync(target), bytes);
+        const filtered = final === 'binary';
+        assert.equal(tracker.mayHaveSuppressedResource(target), filtered);
+        assert.equal(tracker.getOriginalContent(target), filtered ? undefined : '');
+        assert.equal(!!pending(target), !filtered);
+    });
+}
+
+for (const first of ['create', 'change']) {
+    for (const next of ['read', 'duplicate create']) {
+        test(`ISSUE-123 generator changes before the first async stat (${first}, ${next})`, async () => {
+            mixedResourceFixture = false;
+            vscodeExcludes = { onlyRecordReviewableText: true };
+            const target = file('generator.no-known-suffix'), uri = Uri.file(target);
+            fs.writeFileSync(target, 'short textual prefix');
+            if (first === 'create') { await tracker.onExternalFileCreatedEvent(uri); }
+            else { await scan(target); }
+            assert.equal(pending(target)?.reviewKind, first === 'create' ? 'text' : 'unknown');
+            // The watcher saw the prefix, but both provider stats see the final bytes.
+            const gate = pause(target, 'stat');
+            const reading = scan(target);
+            const bytes = Buffer.from([0x50, 0x4b, 3, 4, 0, 255]);
+            try { await gate.entered; fs.writeFileSync(target, bytes); }
+            finally { gate.release(); await reading; }
+            assert.equal(pending(target)?.reviewKind, 'unknown');
+            assert.equal(tracker.mayHaveSuppressedResource(target), false);
+            if (next === 'duplicate create') { await tracker.onExternalFileCreatedEvent(uri); }
+            else { await scan(target); }
+            assert.equal(pending(target), undefined);
+            assert.equal(tracker.getOriginalContent(target), undefined);
+            assert.ok(tracker.mayHaveSuppressedResource(target));
+            assert.deepEqual(fs.readFileSync(target), bytes);
+        });
+    }
+}
+
+test('ISSUE-123 first commit cannot supersede a newer in-flight read of the generator', async () => {
+    mixedResourceFixture = false;
+    vscodeExcludes = { onlyRecordReviewableText: true };
+    const target = file('generator-latest.tmp');
+    tracker.storageUri = Uri.file(file('generator-latest-storage'));
+    await tracker.flushPendingPersistence();
+    fs.writeFileSync(target, 'prefix');
+    const gate = pause(path.join(tracker.storageUri.fsPath, 'session-state.tmp.json'), 'write');
+    const creating = tracker.onExternalFileCreatedEvent(Uri.file(target));
+    let reading, read;
+    try {
+        await gate.entered;
+        await scan(target);
+        fs.writeFileSync(target, Buffer.from([0, 255, 41]));
+        await tracker.onExternalFileCreatedEvent(Uri.file(target));
+        fs.writeFileSync(target, 'latest contents');
+        read = pause(target, 'read');
+        reading = scan(target);
+        await read.entered;
+        gate.release();
+        await creating;
+        assert.notEqual(pending(target)?.currentContent, 'latest contents', 'only the latest reader may publish');
+    } finally {
+        gate.release();
+        read?.release();
+        await Promise.all([reading, creating]);
+    }
+    assert.equal(pending(target)?.currentContent, 'latest contents');
+    assert.ok(tracker.getReviewToken(target));
+    assert.equal(disk(target), 'latest contents');
+});
+
+for (const phase of ['writing', 'committed']) {
+    test(`ISSUE-123 delayed duplicate prefix cannot recreate a filtered generator (${phase})`, async () => {
+        mixedResourceFixture = false;
+        vscodeExcludes = { onlyRecordReviewableText: true };
+        const target = file('duplicate-prefix-' + phase + '.tmp');
+        const uri = Uri.file(target);
+        tracker.storageUri = Uri.file(file('duplicate-prefix-storage'));
+        await tracker.flushPendingPersistence();
+        fs.writeFileSync(target, 'prefix');
+        const gate = pause(path.join(tracker.storageUri.fsPath, 'session-state.tmp.json'), 'write');
+        const creating = tracker.onExternalFileCreatedEvent(uri);
+        const read = tracker.readFileSnapshot;
+        const delayed = pause(target, 'afterSnapshot');
+        const bytes = Buffer.from([0, 255, 45]);
+        let duplicate;
+        try {
+            await gate.entered;
+            if (phase === 'committed') { gate.release(); await creating; }
+            await scan(target);
+            assert.equal(pending(target)?.reviewKind, 'text');
+            tracker.readFileSnapshot = async function (resource) {
+                const snapshot = await read.call(this, resource);
+                await boundary(resource.fsPath, 'afterSnapshot');
+                return snapshot;
+            };
+            duplicate = tracker.onExternalFileCreatedEvent(uri);
+            await delayed.entered;
+            fs.writeFileSync(target, bytes);
+            await scan(target);
+            gate.release();
+            await creating;
+            assert.equal(pending(target), undefined);
+        } finally {
+            gate.release();
+            delayed.release();
+            await Promise.all([creating, duplicate]);
+            tracker.readFileSnapshot = read;
+        }
+        assert.deepEqual(fs.readFileSync(target), bytes);
+        assert.equal(tracker.getOriginalContent(target), undefined);
+        assert.ok(tracker.mayHaveSuppressedResource(target));
+        assert.equal(pending(target), undefined, 'a delayed prefix cannot publish after a newer stable observation');
+        assert.equal(await tracker.flushPendingPersistence(), true);
+        const saved = JSON.parse(fs.readFileSync(path.join(tracker.storageUri.fsPath, 'session-state.json'), 'utf8'));
+        assert.ok(!saved.unresolvedBaselineFiles.some(([key]) => key === target));
+    });
+}
+
 test('ISSUE-123 fresh text-only generated resources are reclassified when stable non-text appears',async()=>{
     mixedResourceFixture=false;
     vscodeExcludes={onlyRecordReviewableText:true};
@@ -10265,6 +10937,90 @@ test('ISSUE-66 sidebar confirms once, clears existing opaque and stable Unknown,
     assert.equal(pending(binary)?.reviewKind,'unknown'); assert.equal(tracker.getOriginalContent(binary),undefined);
 });
 
+test('ISSUE-66 duplicate binary observation keeps the sidebar confirmation valid', async () => {
+    const target = file('report.pdf');
+    fs.writeFileSync(target, Buffer.from([0, 1]));
+    listedFiles = [Uri.file(target)];
+    assert.equal(await tracker.resetBaselineToCurrentState(), true);
+    const current = Buffer.from([0, 2, 3]);
+    fs.writeFileSync(target, current);
+    await scan(target);
+    assert.equal(pending(target)?.reviewKind, 'opaque');
+    await withRealTextSettingToggle(async ({ toggle, choose, prompts, reports }) => {
+        choose(async (_title, _options, retire) => {
+            await scan(target); // A second notification for the same write.
+            return retire;
+        });
+        await toggle();
+        assert.equal(prompts.length, 1);
+        assert.ok(reports.some(message => message.includes('Stopped tracking 1 item')), reports.join('\n'));
+    });
+    assert.equal(pending(target), undefined);
+    assert.deepEqual(fs.readFileSync(target), current);
+});
+
+test('ISSUE-66 a duplicate change after binary creation does not invalidate cleanup', async () => {
+    const target = file('new.pdf'), bytes = Buffer.from([0, 1, 2]);
+    fs.writeFileSync(target, bytes);
+    await tracker.onExternalFileCreated(Uri.file(target));
+    const { candidates } = await tracker.previewUnsupportedReviewCleanup();
+    assert.equal(candidates.length, 1);
+    vscodeExcludes.onlyRecordReviewableText = true;
+    const updates = [];
+    const listener = tracker.onDidTrackChanges(event => updates.push(...event.changedFiles));
+    try { await scan(target); }
+    finally { listener.dispose(); }
+    assert.deepEqual(updates, [], 'the same file observation should not refresh the review');
+    const result = await tracker.retireUnsupportedReviews(candidates);
+    assert.equal(result.succeeded, 1, JSON.stringify(result.results));
+    assert.equal(pending(target), undefined);
+    assert.deepEqual(fs.readFileSync(target), bytes);
+});
+
+test('ISSUE-66 duplicate observation during preview still lists the pending binary', async () => {
+    const target = file('baseline.txt');
+    seed(target, 'original text', Buffer.from([65, 0, 66]));
+    await scan(target);
+    const reading = pause(target, 'read');
+    const preview = tracker.previewUnsupportedReviewCleanup();
+    try { await reading.entered; await scan(target); }
+    finally { reading.release(); }
+    const { candidates, unverified } = await preview;
+    assert.deepEqual(candidates.map(item => item.filePath), [target]);
+    assert.equal(unverified, 0);
+    assert.equal(tracker.getOriginalContent(target), 'original text');
+});
+
+for (const change of ['rewrite', 'identical replacement', 'lost and restored evidence']) {
+    test(`ISSUE-66 stale binary confirmation cannot discard a review after ${change}`, async () => {
+        const target = file('pending.bin'), initial = Buffer.from([0, 1, 2]);
+        seed(target, 'original text', initial);
+        await scan(target);
+        const { candidates } = await tracker.previewUnsupportedReviewCleanup();
+        assert.equal(candidates.length, 1);
+        vscodeExcludes.onlyRecordReviewableText = true;
+        if (change === 'rewrite') {
+            fs.writeFileSync(target, Buffer.from([0, 3, 4]));
+        } else if (change === 'identical replacement') {
+            const replacement = file('replacement.bin');
+            fs.writeFileSync(replacement, initial);
+            fs.renameSync(replacement, target);
+        } else {
+            faults.set(target, { read: error('NoPermissions') });
+            await scan(target);
+            assert.equal(pending(target)?.reviewKind, 'unknown');
+            faults.delete(target);
+        }
+        await scan(target);
+        assert.notStrictEqual(pending(target), candidates[0].review, 'the old review must be invalidated');
+        const result = await tracker.retireUnsupportedReviews(candidates);
+        assert.equal(result.results[0].status, 'conflict');
+        assert.equal(pending(target)?.reviewKind, 'opaque');
+        assert.equal(tracker.getOriginalContent(target), 'original text');
+        assert.deepEqual(fs.readFileSync(target), change === 'rewrite' ? Buffer.from([0, 3, 4]) : initial);
+    });
+}
+
 for (const decision of ['cancel','keep','changed','setting changed']) {
     test(`ISSUE-66 sidebar safely handles ${decision} while confirming`,async()=>{
         const p=file('prior-review'); fs.writeFileSync(p,Buffer.from([0,1]));
@@ -10428,6 +11184,66 @@ for(const action of ['keepBlock','revertBlock']) for(const oneBlock of [false,tr
     assert.notEqual((await tracker.undoWebviewBlock(receipt)).status,'success','exact receipt cannot be replayed');
     assert.equal(disk(p),afterDisk);
 });
+
+for (const event of ['notification', 'delayed read']) {
+    for (const state of ['unchanged', 'other file', 'other file and external write',
+        'external write', 'new editor version', 'new baseline']) {
+        test(`ISSUE-114 late Revert save ${event} after Webview Undo: ${state}`, async () => {
+            const target = file('undo.txt'), baseline = 'a\nseparator\nb\n', edited = 'A\nseparator\nB\n';
+            seed(target, baseline, edited);
+            await scan(target);
+            const result = await tracker.revertBlock(target, tracker.getChangeBlocks(target)[0].blockId, tracker.getReviewToken(target));
+            assert.equal(result.status, 'success', result.reason);
+            const saved = disk(target), doc = document(target);
+            assert.equal(saved, 'a\nseparator\nB\n');
+            const apply = vscode.workspace.applyEdit;
+            vscode.workspace.applyEdit = async edit => {
+                const applied = await apply(edit);
+                if (applied) { tracker.onDocumentChanged({ document: doc }); }
+                return applied;
+            };
+            const receipt = webviewUndoReceipt(result, 'revertBlock');
+            try { assert.equal((await tracker.undoWebviewBlock(receipt)).status, 'success'); }
+            finally { vscode.workspace.applyEdit = apply; }
+            assert.equal(doc.isDirty, true);
+            assert.equal(tracker.getChangeBlocks(target).length, 2);
+            const before = tracker.getReviewToken(target);
+            if (state.startsWith('other file')) {
+                const other = file('other.txt');
+                seed(other, baseline, edited);
+                await scan(other);
+                const next = await tracker.revertBlock(other, tracker.getChangeBlocks(other)[0].blockId,
+                    tracker.getReviewToken(other));
+                assert.equal(next.status, 'success', next.reason);
+                assert.deepEqual(tracker.getReviewToken(target), before);
+            }
+            const external = state.endsWith('external write');
+            if (external) { fs.writeFileSync(target, saved.replace('a', 'x')); }
+            if (state === 'new editor version') { doc.version++; }
+            if (state === 'new baseline') { tracker.fileSnapshots.set(target, 'different baseline'); }
+            if (event === 'notification') { await tracker.onExternalFileChanged(Uri.file(target)); }
+            else { await scan(target); }
+            if (state === 'unchanged' || state === 'other file') {
+                assert.deepEqual(tracker.getReviewToken(target), before);
+                assert.equal(tracker.getChangeBlocks(target).length, 2);
+                assert.equal(pending(target)?.currentContent, edited);
+                assert.equal((await tracker.undoWebviewBlock(receipt)).status, 'conflict');
+            } else {
+                assert.equal(pending(target)?.reviewKind, 'unknown');
+                assert.equal(tracker.getReviewToken(target), undefined);
+                if (external) {
+                    await waitUntil(() => !tracker.documentChangeTimers.has(target), 5000);
+                    assert.equal(pending(target)?.reviewKind, 'unknown', 'an older editor event cannot clear the conflict');
+                }
+            }
+            assert.equal(doc.isDirty, true);
+            assert.equal(doc.getText(), edited);
+            assert.equal(disk(target), external ? saved.replace('a', 'x') : saved);
+            assert.ok(tracker.revertHistory.some(record => record.id === receipt.revertRecordId));
+        });
+    }
+}
+
 for(const action of ['keepBlock','revertBlock']) test(`ISSUE-114 Ctrl+Z refuses a different latest file or newer review`,async()=>{
     const p=file('first.txt'),q=file('second.txt');
     for(const f of [p,q]){seed(f,'base\n','current\n');await scan(f);}
@@ -10571,7 +11387,7 @@ for(const {name,run} of tests) {
     }
     finally { await tracker.dispose(); }
 }
-fs.rmSync(root,{recursive:true,force:true});
+removeFixtureDirectorySync(root);
 if (symlinkSkips) { console.log(`Symlink permission skips: ${symlinkSkips}`); }
 console.log(`${tests.length-failures-symlinkSkips}/${tests.length} ${process.env.DT_LEGACY_MANUAL==='1'?'historical authorship-inference diagnostics':process.env.DT_KNOWN_P0==='1'?'known-P0 conservative safety probes':'production tracker regressions'} passed (mocked VS Code boundary; not Extension Host).`);
 process.exitCode = failures || (symlinkSkips && process.env.DT_TEST_FILTER) ? 1 : 0;

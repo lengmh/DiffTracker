@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { cp } from 'node:fs/promises';
+import { removeFixtureDirectorySync } from '../fixture-cleanup.cjs';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from 'node:net';
@@ -287,6 +288,11 @@ try {
     writeFileSync(primarySettingsPath, JSON.stringify({
         'files.watcherExclude': { 's4d-whole-workspace/watcher-excluded/**': true }
     }), { flag: 'wx' });
+    // Both sides of the recursive watcher contract must already exist when
+    // the workspace is watched. Do not test a live directory registration race.
+    mkdirSync(path.join(secondRoot, 'excluded-tree'));
+    mkdirSync(path.join(secondRoot, 'visible-tree'));
+    writeFileSync(path.join(secondRoot, 'visible-tree', 'control.txt'), 'visible baseline\n', { flag: 'wx' });
     const prepare = {
         ...hostOptions,
         extensionTestsEnv: { ...hostOptions.extensionTestsEnv, DIFF_TRACKER_HOST_PHASE: 'prepare' }
@@ -362,6 +368,9 @@ try {
     console.error('Code Diff Tracker Extension Host tests failed.', error);
     process.exitCode = 1;
 } finally {
-    try { rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
-    catch (error) { console.warn(`Unable to remove host-test workspace ${tempRoot}:`, error); }
+    try { removeFixtureDirectorySync(tempRoot, { nonWindowsRetries: 5 }); }
+    catch (error) {
+        console.warn(`Unable to remove host-test workspace ${tempRoot}:`, error);
+        if (process.platform === 'win32') { process.exitCode = 1; }
+    }
 }

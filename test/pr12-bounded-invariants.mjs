@@ -15,6 +15,7 @@ import { registerRecheckObservationCoverage } from './recheck-observation-covera
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import { createHash } from 'node:crypto';
 import { evaluateConfiguredScope, validateAndCanonicalizeScope } from '../out/monitoringScope.js';
 import { withLookups } from './pr11-final-scope-regressions.mjs';
@@ -56,8 +57,8 @@ export function registerPR12BoundedInvariants(h) {
                 // Later tests use the harness root as their workspace. Do not
                 // make them traverse every previous scoped test's snapshots and
                 // large synthetic trees against a production work budget.
-                fs.rmSync(dir,{recursive:true,force:true});
-                fs.rmSync(storage,{recursive:true,force:true});
+                removeFixtureDirectorySync(dir);
+                removeFixtureDirectorySync(storage);
             }
         }
     }

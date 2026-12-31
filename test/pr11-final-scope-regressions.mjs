@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import { evaluateConfiguredScope, validateAndCanonicalizeScope, detectScopeExpansion } from '../out/monitoringScope.js';
 
 // Model only filesystem lookup, not the production scope/matching algorithm.
@@ -187,7 +188,7 @@ export function registerFinalScopeRegressions(h) {
             await h.getTracker().dispose();
             vscode.workspace.workspaceFolders = previousFolders;
             vscode.workspace.getWorkspaceFolder = previousGetWorkspaceFolder;
-            fs.rmSync(isolatedRoot, { recursive: true, force: true });
+            removeFixtureDirectorySync(isolatedRoot);
         }
     });
 

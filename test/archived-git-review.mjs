@@ -21,7 +21,7 @@ export function registerArchivedGitReview(h) {
 
     async function fixture(run, { compatible = true, unknown = false, configured = false, stoppedArchive = false,
         ignoredBaseline = false, ignorePolicyFile = '.gitignore', blindDirectory = false, ignoredDirectory = false,
-        backend = 'json' } = {}) {
+        backend = 'json', whole = false } = {}) {
         await getTracker().dispose();
         const previousFolders = vscode.workspace.workspaceFolders;
         const previousGetFolder = vscode.workspace.getWorkspaceFolder;
@@ -70,7 +70,7 @@ export function registerArchivedGitReview(h) {
         try {
             assert.equal(await tracker.resetBaselineToCurrentState(), true, tracker.getPersistenceIssue());
             if (configured) {
-                const requested = validateAndCanonicalizeScope({ mode: blindDirectory ? 'wholeWorkspace' : 'rules', includes: [], excludes: [] }, tracker.effectiveMonitoringScope.roots);
+                const requested = validateAndCanonicalizeScope({ mode: blindDirectory || whole ? 'wholeWorkspace' : 'rules', includes: [], excludes: [] }, tracker.effectiveMonitoringScope.roots);
                 assert.equal(requested.ok, true);
                 const applied = await tracker.applyConfiguredMonitoringScope(requested.scope, false, () => true);
                 assert.equal(applied.status, 'applied', applied.reason);
@@ -289,6 +289,40 @@ export function registerArchivedGitReview(h) {
                 assert.equal(fs.existsSync(path.join(ctx.storage, PRIMARY)), false);
                 assert.equal(fs.existsSync(path.join(ctx.storage, INTENT)), false);
             }, { backend: 'sqlite', configured: true, stoppedArchive }));
+        }
+        for (const stopped of [true, false]) {
+            test(`SESSION-SQLITE forced pause after an unchanged archive rollback, stopped=${stopped}`, () => fixture(async ctx => {
+                const { tracker, target } = ctx;
+                fs.writeFileSync(target, tracker.getOriginalContent(target));
+                await tracker.readFileAndUpdate(target, Uri.file(target));
+                assert.equal(tracker.getTrackedChanges().length, 0);
+                if (stopped) { tracker.stopRecording(); }
+                assert.ok(await tracker.flushPendingPersistence());
+                const before = tracker.sessionStore.head;
+                const workspace = tree(ctx.workspace);
+                const preview = await ready(tracker);
+                const gate = pause(target, 'read');
+                const operation = tracker.restoreArchivedGitReview(preview.token);
+                try {
+                    await Promise.race([gate.entered, operation.then(result => {
+                        throw new Error(`Restore ended before reconciliation: ${JSON.stringify(result)}`);
+                    })]);
+                    setVsCodeExcludes({ 'search.exclude': { 'irrelevant/**': true } });
+                    fireConfigurationChanged('search.exclude');
+                } finally { gate.release(); }
+                const result = await operation;
+                const marker = path.join(ctx.storage, 'review-sessions-v1', 'incomplete');
+                assert.equal(result.status, 'failed', result.reason);
+                assert.equal(tracker.isRecoveryBlocked(), true);
+                assert.equal(tracker.getIsRecording(), false);
+                assert.equal(tracker.sessionStore.head, before, 'unchanged rollback must not need a new commit');
+                assert.equal(fs.existsSync(marker), true);
+                assert.deepEqual(tree(ctx.workspace), workspace);
+                assert.equal(await ctx.restart(), 'blocked');
+                assert.equal(ctx.currentTracker().getIsRecording(), false);
+                assert.equal(fs.existsSync(marker), true);
+                assert.deepEqual(tree(ctx.workspace), workspace);
+            }, { backend: 'sqlite', configured: true, whole: true }));
         }
         test('SESSION-SQLITE rejected archive authorization rolls back without consuming the saved archive', () => fixture(async ctx => {
             const { tracker } = ctx;

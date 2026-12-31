@@ -79,6 +79,47 @@ exports.observeWorkspace = vscode => {
     } };
 };
 
+// Only summarize failed fixture rows. A method entry is not proof of success;
+// a missing entry is inconclusive if the bounded tracer dropped any records.
+exports.summarizeS4d = (rows, trace) => {
+    const dispatch = 'dispatchExternalEvent';
+    const dispatchedPaths = new Set(trace.events.filter(e => e.method === dispatch).map(e => e.path));
+    const failures = rows.filter(row => row.mismatches.length).map(row => {
+        const events = trace.events.filter(e => e.path === row.path);
+        const count = method => events.filter(e => e.method === method).length;
+        const dispatched = events.filter(e => e.method === dispatch);
+        const snapshots = events.filter(e => e.method === 'readFileSnapshot');
+        const outcomes = kind => snapshots.filter(e => e.snapshotKind === kind).length;
+        const { cohort, kind, operation, mismatches, disk, expected, observed } = row;
+        const expectedHash = kind === 'text' ? expected.currentText?.fingerprint : expected.currentFingerprint;
+        // The pre-mutation command exposes text only. No pending row means
+        // there is no review baseline to compare, not a successful match.
+        const textBeforeWriteMatches = kind === 'text' && operation !== 'create'
+            ? row.baselineOriginalBeforeMutation?.fingerprint === expected.originalText.fingerprint : null;
+        const reviewBaselineMatches = !observed ? null : observed.reviewKind === kind &&
+            observed.baselineExists === expected.baselineExists && (kind === 'text'
+                ? observed.originalText?.fingerprint === expected.originalText.fingerprint
+                : observed.baselineFingerprint === expected.baselineFingerprint && observed.baselineSize === expected.baselineSize);
+        const diskMatches = operation === 'delete' ? disk.exists === false :
+            disk.contentReadComplete === true && typeof expectedHash === 'string' && disk.fingerprint === expectedHash;
+        return {
+            cohort, kind, operation, mismatches, textBeforeWriteMatches, reviewBaselineMatches, diskMatches,
+            dispatchedCreates: dispatched.filter(e => e.kind === 'create').length,
+            dispatchedChanges: dispatched.filter(e => e.kind === 'change').length,
+            dispatchedDeletes: dispatched.filter(e => e.kind === 'delete').length,
+            staleDispatches: dispatched.filter(e => e.callbackEpoch !== e.epoch).length,
+            readCalls: count('readFileAndUpdate'), snapshots: snapshots.length,
+            settledSnapshots: snapshots.filter(e => e.snapshotKind !== undefined).length,
+            textSnapshots: outcomes('text'), missingSnapshots: outcomes('missing'),
+            unavailableSnapshots: outcomes('unavailable'), rejectedSnapshots: outcomes('rejected'),
+            updateCalls: count('updateTrackedDiff'), setCalls: count('setTrackedChange'),
+            storedReviews: events.filter(e => e.stored).length, deleteCalls: count('deleteTrackedChange'),
+            removedReviews: events.filter(e => e.removed).length
+        };
+    });
+    return { dispatchedPaths: dispatchedPaths.size, dropped: trace.dropped, rows: failures };
+};
+
 // Raw workbench logs can contain paths, arguments and settings. They never go
 // to public output/artifacts: reconstruct only counts and fixed enum metadata.
 exports.createLogCollector = ({ workspaceFile, roots, emit = console.log }) => {
@@ -95,6 +136,12 @@ exports.createLogCollector = ({ workspaceFile, roots, emit = console.log }) => {
     const keys = new Set(['source', 'startedAt', 'events', 'dropped', 'ms', 'kind', 'current', 'added', 'removed',
         'frames', 'file', 'line', 'observationCount', 'readyObservationCount', 'matchingObservationCount',
         'rows', 'cohort', 'operation', 'mismatches',
+        'dispatchedPaths', 'textBeforeWriteMatches', 'reviewBaselineMatches', 'diskMatches',
+        'dispatchedCreates', 'dispatchedChanges', 'dispatchedDeletes',
+        'staleDispatches', 'readCalls', 'snapshots', 'settledSnapshots', 'textSnapshots', 'missingSnapshots',
+        'unavailableSnapshots', 'rejectedSnapshots', 'updateCalls', 'setCalls', 'storedReviews', 'deleteCalls', 'removedReviews',
+        'excludedCreates', 'excludedChanges', 'controlCreates', 'controlChanges',
+        'beforeWrite', 'afterWrite', 'onDisk', 'folder', 'effective',
         'disk', 'status', 'bytes', 'declaredRoots', 'expectedRoots', 'physical', 'error']);
     const enums = new Set(['extension-host-disk', 'start', 'finish', 'folders', 'file-notification',
         'assertion', 'wait-timeout', 'deadline', 'error', ...suiteFiles,
@@ -133,7 +180,7 @@ exports.createLogCollector = ({ workspaceFile, roots, emit = console.log }) => {
             } catch { increment('git-branch-observation-decode-error'); }
             return;
         }
-        const own = channel === 'stdout' && /HOST-WORKSPACE-(?:OBSERVATION|FAILURE|S4D) /.exec(line);
+        const own = channel === 'stdout' && /HOST-WORKSPACE-(?:OBSERVATION|FAILURE|S4D|WATCH) /.exec(line);
         if (own) {
             try { emit(own[0].trimEnd(), JSON.stringify(safe(JSON.parse(line.slice(own.index + own[0].length))))); }
             catch { increment('observation-decode-error'); }

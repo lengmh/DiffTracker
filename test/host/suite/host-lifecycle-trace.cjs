@@ -14,7 +14,7 @@ function canonical(value) {
 }
 const digest = value => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
 
-// Only the opt-in, single-folder stopped Save uses this probe. The fixture
+// Only opt-in, single-folder settings comparisons use this probe. The fixture
 // contains strict JSON. Neither our disk read nor the editor buffer tells us
 // what bytes the workbench's configuration loader read.
 exports.observeSettingsWrite = (vscode, file, began) => {
@@ -187,14 +187,14 @@ exports.createHostLifecycleTrace = function(vscode, root, files, limit = 192) {
             expected = digest(value);
             settingsProbe?.begin(key, before, value);
         },
-        observeStoppedSave() {
+        observeSettingsPublication() {
             if (process.env.DIFF_TRACKER_HOST_TRACE_PUBLICATION === '1') {
                 settingsProbe = exports.observeSettingsWrite(vscode, path.join(root, '.vscode', 'settings.json'), began);
             }
         },
-        finishStoppedSave() {
+        finishSettingsPublication(label = 'HOST-SETTINGS-PUBLICATION') {
             if (!settingsProbe) { return; }
-            console.log('HOST-SETTINGS-PUBLICATION', JSON.stringify(settingsProbe.finish()));
+            console.log(label, JSON.stringify(settingsProbe.finish()));
             settingsProbe = undefined;
         },
         observeApi(config, ...args) {

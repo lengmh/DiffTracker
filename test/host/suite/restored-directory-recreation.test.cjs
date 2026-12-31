@@ -2,6 +2,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
+const { removeFixtureDirectory } = require('../../fixture-cleanup.cjs');
 const {createHash}=require('node:crypto');
 const vscode=require('vscode');
 const {DiffTracker}=require('../../../out/diffTracker.js');
@@ -123,8 +124,9 @@ module.exports=async function restoredDirectoryRecreationHost(workspace){
             }
             console.log(`PASS HOST-RESTORE-RECREATE retry=${retry} saved=${saveDuringRetirement} real reconstruction reconciles known review and preserves historical Unknown; rechecks=${recheckCalls}; childCreates=${notifications.filter(item=>item.name==='unproven.txt'&&item.kind==='create').length}`);
         }finally{
-            created.dispose();saved.dispose();await tracker.dispose();await fs.promises.rm(root,{recursive:true,force:true});
-            await fs.promises.rm(storage.fsPath,{recursive:true,force:true});
+            created.dispose();saved.dispose();await tracker.dispose();
+            await removeFixtureDirectory(root);
+            await removeFixtureDirectory(storage.fsPath);
         }
     }
     for(const operation of ['keep','restore'])for(const retry of [false,true]){
@@ -222,10 +224,12 @@ module.exports=async function restoredDirectoryRecreationHost(workspace){
             }
             console.log(`PASS HOST-INTENT-PROVENANCE operation=${operation} retry=${retry} real parent-only notification preserves Unknown and block Revert leaves buffer/disk unchanged`);
         }finally{
-            await tracker.dispose();await fs.promises.rm(root,{recursive:true,force:true});
-            await fs.promises.rm(stage,{recursive:true,force:true});await fs.promises.rm(ignored,{recursive:true,force:true});
-            await fs.promises.rm(transition,{recursive:true,force:true});
-            await fs.promises.rm(storage.fsPath,{recursive:true,force:true});
+            await tracker.dispose();
+            await removeFixtureDirectory(root);
+            await removeFixtureDirectory(stage);
+            await removeFixtureDirectory(ignored);
+            await removeFixtureDirectory(transition);
+            await removeFixtureDirectory(storage.fsPath);
         }
     }
 

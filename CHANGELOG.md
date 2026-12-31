@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.0.0
+
+### Review changes
+
+- In a focused Webview, select a block with **Alt+↑ / Alt+↓**, then press **Alt+Y** to keep it or **Alt+N** to revert it (use **Option** on macOS). Enable `diffTracker.autoRevealNextChange` to select the next block after a successful review. The panel reuses unchanged diffs instead of redrawing them on every status update.
+- **Ctrl+Z** (**⌘Z** on macOS) undoes the last single-block review in the same Webview. Undoing a Keep restores the review baseline. Undoing a Revert puts the previous text back in the source editor; save it to update the file on disk. A late notification from that same save no longer makes the restored review briefly appear unknown.
+- Hover over a change in the source editor to see removed and added lines together in a theme-colored diff. More native view and command labels are available in Simplified Chinese.
+
+### Project comments and agents
+
+- Comments stay private by default. Use **Comments → Manage Agent Integration…** to enable `.difftracker/` for one workspace folder. Moving existing discussions and adding instructions to `AGENTS.md` each require a separate decision. Project comments contain paths and source excerpts; Git ignore rules do not prevent local tools from reading them.
+- Ask an agent for a proposal, discuss it inline, then review the result separately. **Confirm Proposal** records your decision; it does not start an agent or edit the source. Ask the agent to proceed in its own session. Thanks to @HR-Leo for the project comment workflow in #116, integrated in #126.
+
+### Recording and recovery
+
+- **Manage Monitoring Scope** shows the current step, elapsed time and available file counts. Coverage warnings offer actions to check or rebuild monitoring without clearing current reviews. If a file event interrupts the final check, the gap stays visible for another check. Save errors are still reported as failures.
+- The recorder now excludes project comments even when their storage folder is also open as a workspace root. Enabling project comments no longer invalidates the scan used to recognize unrelated files created while VS Code was closed.
+- In text-only mode, newly generated non-text files and short-lived placeholders are less likely to leave false pending entries. Existing reviews and genuinely unknown originals stay protected.
+- When you switch to text-only recording, duplicate notifications for an unchanged binary file no longer cancel your choice to stop tracking it. If the file changes or is replaced, its review stays pending.
+- SQLite now preserves a mandatory pause across a lost save confirmation or an archive rollback that leaves the session unchanged. If the extension cannot verify that it still owns the store, it reports the failure rather than writing over another window’s session.
+- If **Undo Last Revert** restores files but cannot confirm the history update, it reports the file results separately. Reload and check the saved state before retrying.
+
+### Upgrading
+
+- **JSON remains the default.** To use per-file SQLite storage, close other windows on the same workspace, enable `diffTracker.useSQLiteStorage` on the extension host and reload. Each database reuses identical text within the workspace. Both copies must confirm each file, so small saves and batch reviews can still be slower on storage with long sync delays.
+- Turning the setting off stops new migrations; it does not convert existing databases back to JSON. Older builds cannot read newer SQLite progress. After a successful restart, **Clean Up Legacy Review Data…** lets you review and optionally remove verified old copies.
+
+### 中文
+
+- 在聚焦的 Webview 中按 **Alt+↑ / Alt+↓** 选择变更块，按 **Alt+Y** 保留、**Alt+N** 撤销（macOS 使用 **Option**）。开启 `diffTracker.autoRevealNextChange` 后，处理成功会自动选中下一块。状态更新时，内容未变的差异不再重复绘制。
+- 在同一 Webview 中按 **Ctrl+Z**（macOS 为 **⌘Z**）可撤回上一次单块审阅。撤回保留只恢复审阅基线；撤回撤销会把原文放回源码编辑器，保存后才写入磁盘。上一次撤销的保存通知延迟到达时，已恢复的差异不再短暂变成未知状态。
+- 在源码编辑器中悬停可同时预览删除行和新增行，着色随主题变化。补齐部分原生视图和命令的简体中文显示。
+- 批注默认保存在私有存储中。通过 **批注 → 管理 Agent 集成…** 为单个工作区文件夹启用 `.difftracker/`。迁移已有讨论、向 `AGENTS.md` 添加指令需分别确认。项目批注含路径和源码片段，即使 Git 已忽略，本地工具仍能读取。
+- 可先与 Agent 讨论提案，再单独审阅执行结果。**确认提案** 只记录决定，不会启动 Agent 或改动源码。请在 Agent 会话中明确要求执行。感谢 @HR-Leo 在 #116 中贡献项目批注功能，由 #126 接续集成。
+- **管理监控范围** 显示当前阶段、耗时和可用的文件计数。可从告警直接检查或重建监听覆盖，不清除待审内容。文件变化打断最终核验时保留缺口，稍后可重查；真正的保存错误仍报告失败。
+- 把项目和批注目录同时作为工作区根打开时，录制仍排除受管批注。启用项目批注不再使无关文件的扫描记录失效，重启后仍可识别离线新增文件。
+- 仅记录可审阅文本时，减少新生成的非文本文件和短暂占位文件造成的误报。保留已有待审项和确实缺失原始内容的记录。
+- 切换到仅记录可审阅文本时，同一二进制文件的重复通知不再使“停止跟踪”的确认失效。确认期间文件被改写或替换，仍会保留待审项。
+- 如果监听覆盖无法保存而被迫暂停，SQLite 现在会在保存回执丢失或归档回滚未改变会话时保留暂停标记。如果无法确认当前窗口仍有写入权，扩展会报告失败，不会覆盖其他窗口的会话。
+- **恢复上次撤销** 已改回文件但未能确认历史记录时，分别报告文件结果和历史保存状态。请重新加载并核对后再决定是否重试。
+- **默认仍使用 JSON。** 如需用 SQLite 按文件保存，请先关闭打开同一工作区的其他窗口，在扩展宿主所在设备上启用 `diffTracker.useSQLiteStorage`，再重载窗口。每个库在工作区内复用相同正文。每个文件都要等两份副本确认，磁盘同步很慢时，小量保存和批量审阅仍可能较慢。
+- 关闭设置只会停止新迁移，不会把已有数据库转回 JSON。旧版本无法读取迁移后的新进度。重启并成功恢复后，可用 **清理旧版审阅数据…** 预览并按需删除已核验的旧副本。
+
 ## 0.9.1
 
 ### Review changes

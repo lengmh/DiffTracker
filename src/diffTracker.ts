@@ -25,7 +25,7 @@ import { fileURLToPath } from 'url';
 import ignore, { Ignore } from 'ignore';
 import { canKeepAcrossGitBranches, compareGitContexts, GitContextSnapshot } from './gitContext';
 import { asciiCaseFold, detectLocalPathCaseSensitivity, PathIdentityWorkBudget, resolveRelativePathIdentity, sameExistingDirectoryEntry } from './utils/pathIdentity';
-import { cachedExclusionDirectoryCaseSensitivity, CanonicalMonitoringScope, configuredScopeExplicitlyExcludesPath, configuredScopeExplicitlyExcludesSubtree, createLegacyEffectiveScope, detectScopeExpansion, EffectiveMonitoringScope, evaluateConfiguredScope, isHardUnmonitorableRelativePath, validateAndCanonicalizeScope, WorkspaceRootIdentity } from './monitoringScope';
+import { cachedExclusionDirectoryCaseSensitivity, CanonicalMonitoringScope, configuredScopeExplicitlyExcludesPath, configuredScopeExplicitlyExcludesSubtree, createLegacyEffectiveScope, detectScopeExpansion, EffectiveMonitoringScope, evaluateConfiguredScope, isCommentStorageCandidate, isHardUnmonitorableRelativePath, isInOuterCommentStorage, sameCommentDirectory, validateAndCanonicalizeScope, WorkspaceRootIdentity } from './monitoringScope';
 
 export type { ReviewKind } from './sessionState';
 
@@ -387,6 +387,7 @@ interface FreshTextOnlyAdmission {
     current: () => boolean;
     exactCreation: boolean;
     unknown?: UnknownReviewToken;
+    racedReview?: UnknownReviewToken;
     deferredAfter?: BaselineTransaction;
 }
 
@@ -399,6 +400,7 @@ interface RuntimeCreationPublication {
     batch?: DirectoryCreationBatch;
     preserveUnresolved?: boolean;
     textAdmission?: FreshTextOnlyAdmission;
+    recheckAfterCommit?: boolean;
 }
 
 interface DirectoryCreationBatch {
@@ -1039,6 +1041,9 @@ export class DiffTracker {
     private pendingWriteFiles = new Set<string>();
     private activeWriteFiles = new Set<string>();
     private activeReviewedEdit?: ReviewedEdit;
+    private readonly webviewUndoBuffers = new WeakMap<vscode.TextDocument, {
+        version: number; epoch: number; scopeRevision: string; recordId: string;
+    }>();
     private fileSnapshots = new Map<string, string>();
     private baselineExistingFiles = new Set<string>();
     private unresolvedBaselineFiles: Map<string, string> = new UnresolvedBaselineMap();
@@ -1053,6 +1058,13 @@ export class DiffTracker {
     private readonly largeReminderInstances = new WeakMap<LargeFileReminderState, number>();
     private nextLargeReminderInstance = 1;
     private trackedChanges = new Map<string, FileDiff>();
+    private readonly opaqueObservations = new WeakMap<FileDiff, {
+        identity: fs.BigIntStats;
+        baseline?: OpaqueBaselineState;
+        classification: string;
+        epoch: number;
+        scopeRevision: string;
+    }>();
     // A file can produce two Unknown reviews within one millisecond. A local
     // instance sequence keeps their review tokens distinct without invalidating
     // other files' tokens or persisting transient UI identities.
@@ -1093,6 +1105,7 @@ export class DiffTracker {
     private importedDirectoryResumePromise?: Promise<void>;
     private ignoreMatchers = new Map<string, Ignore>();
     private ignoreRefreshVersion = 0;
+    private lastOrdinaryIgnoreRefresh = 0;
     private publishedIgnoreVersion?: number;
     private ignoreRefreshPromise: Promise<void> = Promise.resolve();
     private ignoreFingerprint?: string;
@@ -3265,6 +3278,29 @@ export class DiffTracker {
         });
     }
 
+    // Project-local ignore rules only protect the managed comment store.
+    // They cannot invalidate evidence of absence for an unrelated file.
+    private isCommentStoragePolicy(uri: vscode.Uri): boolean {
+        const folder = vscode.workspace.getWorkspaceFolder(uri);
+        if (uri.scheme !== 'file' || folder?.uri.scheme !== 'file') { return false; }
+        const relative = this.toPosixPath(path.relative(folder.uri.fsPath, uri.fsPath));
+        if (this.inOuterCommentStorage(folder, relative)) { return true; }
+        return isCommentStorageCandidate(relative) &&
+            isHardUnmonitorableRelativePath(relative, this.workspaceRootIdentityForFolder(folder));
+    }
+
+    private isCommentOwnershipEvent(uri: vscode.Uri, kind: StartupEvent['kind']): boolean {
+        if (uri.scheme !== 'file') { return false; }
+        const name = asciiCaseFold(path.basename(uri.fsPath));
+        if (name !== 'manifest.json' && (kind === 'change' || (name !== 'comments' && name !== '.difftracker'))) {
+            return false;
+        }
+        const directory = name === '.difftracker' ? uri.fsPath : path.dirname(uri.fsPath);
+        if (asciiCaseFold(path.basename(directory)) !== '.difftracker') { return false; }
+        const project = path.dirname(directory);
+        return this.getSupportedWorkspaceFolders().some(folder => sameCommentDirectory(folder.uri.fsPath, project));
+    }
+
     private dispatchExternalEvent(uri: vscode.Uri, kind: 'change' | 'create' | 'delete', epoch: number, reconcileDirectory = false): void {
         if (!this.isCurrentEpoch(epoch)) { return; }
         if (uri.scheme === 'file') { uri = vscode.Uri.file(this.canonicalTrackingPath(uri.fsPath)); }
@@ -3276,13 +3312,17 @@ export class DiffTracker {
             this.canonicalTrackingPath(path.join(folder.uri.fsPath, '.git', 'info', 'exclude')) === uri.fsPath)) {
             this.archiveRestorePolicyChanged = true;
         }
-        if (path.basename(uri.fsPath) === '.gitignore') {
+        if (path.basename(uri.fsPath) === '.gitignore' && !this.isCommentStoragePolicy(uri)) {
             if (this.archiveRestoreTask) { this.archiveRestorePolicyChanged = true; }
             if (this.ordinaryIgnorePolicyAffectsCoverage()) {
                 this.scanCoverage = undefined;
                 this.schedulePersistState();
             }
             this.refreshIgnoreMatchersAfterLivePolicyChange();
+        } else if (this.ordinaryIgnorePolicyAffectsCoverage() && this.isCommentOwnershipEvent(uri, kind)) {
+            // A previously hidden .gitignore may now govern ordinary files.
+            // Only a real change in the rebuilt fingerprint retires coverage.
+            this.refreshIgnoreMatchersAfterLivePolicyChange('commentOwnership');
         }
         if (this.deferMissingDirectoryRetirementEvent(uri,kind)) { return; }
         if (this.restoringEpoch === epoch) {
@@ -4732,6 +4772,14 @@ export class DiffTracker {
             .sort((left, right) => left.uri.localeCompare(right.uri) || left.name.localeCompare(right.name));
     }
 
+    private inOuterCommentStorage(
+        folder: vscode.WorkspaceFolder, relative: string, ownership: 'managed' | 'possible' = 'managed',
+        identityBudget?: PathIdentityWorkBudget
+    ): boolean {
+        return isInOuterCommentStorage(folder.uri.fsPath, relative,
+            () => this.getSupportedWorkspaceFolders().map(root => root.uri.fsPath), ownership, identityBudget);
+    }
+
     private workspaceRootIdentityForFolder(folder: vscode.WorkspaceFolder): WorkspaceRootIdentity {
         return {
             name: folder.name,
@@ -5061,10 +5109,17 @@ export class DiffTracker {
         }
         // A listener can close the host synchronously on the pause signal.
         const marker = this.sessionStore.incremental ? this.retainPersistenceFailureMarker(message) : undefined;
+        const pause = this.sqliteCoveragePause;
         this._onDidChangeRecordingState.fire(false);
         this._onDidChangeBaselineState.fire('building');
-        await (marker ?? this.retainPersistenceFailureMarker(message));
-        this.reportPersistenceIssue(message, error);
+        const retained = await (marker ?? this.retainPersistenceFailureMarker(message));
+        if (pause && this.sqliteCoveragePause === pause && !retained) {
+            this.recoveryBlocked = true;
+            this.recoveryRequiresReload = true;
+            this.reportPersistenceIssue('Failed to retain the mandatory coverage failure marker.', error);
+        } else if (!pause || this.sqliteCoveragePause === pause) {
+            this.reportPersistenceIssue(message, error);
+        }
         this.emitTrackChangesEvent({ fullRefresh: true, baselineChanged: true });
     }
 
@@ -5257,16 +5312,55 @@ export class DiffTracker {
         return matched;
     }
 
+    private hasEstablishedTrackingKey(filePath: string): boolean {
+        return this.fileSnapshots.has(filePath) || this.opaqueBaselineFiles.has(filePath) ||
+            this.unresolvedBaselineFiles.has(filePath) || this.largeFileReminders.has(filePath);
+    }
+
+    // A nested comment folder may be opened under another spelling. Keep
+    // ordinary neighbors on one key without reassigning a restored baseline.
+    private commentWorkspaceAlias(
+        filePath: string, owner: vscode.WorkspaceFolder, identityBudget?: PathIdentityWorkBudget
+    ): string {
+        if (!/[\\/]\.difftracker[\\/]/i.test(filePath)) { return filePath; }
+        let length = owner.uri.fsPath.length;
+        let result = filePath;
+        for (const folder of this.getSupportedWorkspaceFolders()) {
+            const root = folder.uri.fsPath;
+            if (filePath[root.length] !== path.sep) { continue; }
+            const prefix = filePath.slice(0, root.length);
+            if (prefix === root || asciiCaseFold(prefix) !== asciiCaseFold(root)) { continue; }
+            const alias = root + filePath.slice(root.length);
+            const known = this.hasEstablishedTrackingKey(alias);
+            if (!known && root.length <= length) { continue; }
+            // Never bypass a link or a hard boundary by changing the root first.
+            if (!sameCommentDirectory(prefix, root) || this.validateResourceTarget(filePath, identityBudget) ||
+                this.validateResourceTarget(alias, identityBudget)) { continue; }
+            if (known) { return alias; }
+            result = alias;
+            length = root.length;
+        }
+        return result;
+    }
+
     private canonicalTrackingPath(
         filePath: string,
         preserveStoredKey = false,
         identityBudget?: PathIdentityWorkBudget
     ): string {
         // Already-established keys are stable for the life of their baseline.
-        if (!preserveStoredKey && (this.fileSnapshots.has(filePath) || this.opaqueBaselineFiles.has(filePath) ||
-            this.unresolvedBaselineFiles.has(filePath) || this.largeFileReminders.has(filePath))) { return filePath; }
-        const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath));
+        if (!preserveStoredKey && this.hasEstablishedTrackingKey(filePath)) { return filePath; }
+        let folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath));
         if (!folder || folder.uri.scheme !== 'file') { return filePath; }
+        if (!preserveStoredKey) {
+            const alias = this.commentWorkspaceAlias(filePath, folder, identityBudget);
+            if (alias !== filePath) {
+                if (this.hasEstablishedTrackingKey(alias)) { return alias; }
+                folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(alias));
+                if (!folder || folder.uri.scheme !== 'file') { return filePath; }
+                filePath = alias;
+            }
+        }
         const identity = this.workspaceRootIdentityForFolder(folder);
         if (typeof identity.caseSensitive !== 'boolean') { return filePath; }
         const relative = path.relative(folder.uri.fsPath, filePath);
@@ -5843,9 +5937,10 @@ export class DiffTracker {
                 continue;
             }
             this.checkIgnoreDiscovery(ignoreBudget);
-            if (relativeDirectory && isHardUnmonitorableRelativePath(
-                relativeDirectory, rootIdentity, true, ignoreBudget.identityBudget
-            )) {
+            if (this.inOuterCommentStorage(folder, relativeDirectory) ||
+                (relativeDirectory && isHardUnmonitorableRelativePath(
+                    relativeDirectory, rootIdentity, true, ignoreBudget.identityBudget
+                ))) {
                 this.checkIgnoreDiscovery(ignoreBudget);
                 result.skippedHardBoundaries++;
                 continue;
@@ -6257,6 +6352,7 @@ export class DiffTracker {
                 continue;
             }
             this.assertPathIdentityBudget(identityBudget);
+            if (this.inOuterCommentStorage(folder, relativeDirectory)) { continue; }
             if (relativeDirectory) {
                 const hardBoundary = isHardUnmonitorableRelativePath(
                     relativeDirectory,
@@ -7905,6 +8001,7 @@ export class DiffTracker {
     }
 
     private onDidSaveDocument(doc: vscode.TextDocument): void {
+        this.webviewUndoBuffers.delete(doc);
         const uri=doc.uri.scheme==='file' ? vscode.Uri.file(this.canonicalTrackingPath(doc.uri.fsPath)) : doc.uri;
         if (uri.scheme === 'file') { this.pendingSnapshotReads.delete(uri.fsPath); }
         if (this.deferArchiveRestoreEvent(uri, 'change')) { return; }
@@ -8095,9 +8192,9 @@ export class DiffTracker {
         });
     }
 
-    private refreshIgnoreMatchersAfterLivePolicyChange(): void {
+    private refreshIgnoreMatchersAfterLivePolicyChange(source: 'ordinary' | 'commentOwnership' = 'ordinary'): void {
         const epoch = this.sessionEpoch;
-        void this.refreshIgnoreMatchers().catch(error => {
+        void this.refreshIgnoreMatchers(undefined, source).catch(error => {
             // Invalidation means this refresh no longer owns policy publication
             // (for example, an enclosing scope transaction was superseded).
             // That path must roll back through its own transaction, not pause an
@@ -8118,8 +8215,12 @@ export class DiffTracker {
         });
     }
 
-    private async refreshIgnoreMatchers(identityEvidence?: PathIdentityWorkBudget): Promise<void> {
-        let latest = this.loadIgnoreMatchers(++this.ignoreRefreshVersion, identityEvidence);
+    private async refreshIgnoreMatchers(
+        identityEvidence?: PathIdentityWorkBudget, source: 'ordinary' | 'commentOwnership' = 'ordinary'
+    ): Promise<void> {
+        const version = ++this.ignoreRefreshVersion;
+        if (source === 'ordinary') { this.lastOrdinaryIgnoreRefresh = version; }
+        let latest = this.loadIgnoreMatchers(version, identityEvidence);
         this.ignoreRefreshPromise = latest;
         while (true) {
             try {
@@ -8287,6 +8388,7 @@ export class DiffTracker {
                 const relative = this.toPosixPath(path.relative(folder.uri.fsPath, uri.fsPath));
                 const identity = this.workspaceRootIdentityForFolder(folder);
                 if (typeof identity.caseSensitive !== 'boolean') { continue; }
+                if (this.inOuterCommentStorage(folder, relative)) { continue; }
                 if (!isHardUnmonitorableRelativePath(relative, identity)) { const canonical = this.canonicalTrackingPath(uri.fsPath); candidates.set(canonical, vscode.Uri.file(canonical)); }
             }
         };
@@ -9116,6 +9218,7 @@ export class DiffTracker {
                 .map(key => scoped.get(key, {}))));
         }
 
+        if (this.inOuterCommentStorage(folder, '')) { return ig; }
         if (configured) {
             const epoch = this.sessionEpoch;
             return this.readConfiguredIgnoreMatcher(folder, ig, evidence, configured,
@@ -9421,7 +9524,7 @@ export class DiffTracker {
         return vscode.workspace.findFiles(
             new vscode.RelativePattern(folder, '**/.gitignore'),
             new vscode.RelativePattern(folder, '**/.git/**')
-        ).then(files => files.filter(uri => uri.scheme === 'file'));
+        ).then(files => files.filter(uri => uri.scheme === 'file' && !this.isCommentStoragePolicy(uri)));
     }
 
     private addGitignorePatterns(ig: Ignore, content: string, prefix: string) {
@@ -9475,6 +9578,11 @@ export class DiffTracker {
             return { ignored: false, reason: 'Ignore rules not initialized yet' };
         }
 
+        if (this.effectiveMonitoringScope.kind === 'legacyV3' &&
+            (this.inOuterCommentStorage(targetFolder, relPath) ||
+                isHardUnmonitorableRelativePath(relPath, this.workspaceRootIdentityForFolder(targetFolder)))) {
+            return { ignored: true, reason: 'Matched an unmonitorable DiffTracker hard boundary' };
+        }
         const ordinaryIgnored = matcher.ignores(relPath);
         if (this.effectiveMonitoringScope.kind === 'configured') {
             const decision = evaluateConfiguredScope(
@@ -9522,6 +9630,7 @@ export class DiffTracker {
         const hardBoundaryPath = this.toPosixPath(path.relative(folder.uri.fsPath, uri.fsPath));
         const rootIdentity = this.workspaceRootIdentityForFolder(folder);
         if (typeof rootIdentity.caseSensitive !== 'boolean') { return true; }
+        if (this.inOuterCommentStorage(folder, hardBoundaryPath, 'managed', identityBudget)) { return true; }
         let hardBoundaryDirectory = directory;
         if (!hardBoundaryDirectory &&
             !isHardUnmonitorableRelativePath(hardBoundaryPath, rootIdentity, false, identityBudget) &&
@@ -9645,6 +9754,7 @@ export class DiffTracker {
                 const identity = this.workspaceRootIdentityForFolder(folder);
                 const relative = this.toPosixPath(path.relative(folder.uri.fsPath, filePath));
                 if (typeof identity.caseSensitive === 'boolean' &&
+                    !this.inOuterCommentStorage(folder, relative) &&
                     !isHardUnmonitorableRelativePath(relative, identity)) {
                     // Ordinary policy does not acknowledge or discard review.
                     // Retention permits only this resource's verification, not
@@ -9743,7 +9853,8 @@ export class DiffTracker {
         if (!this.isCurrentEpoch(epoch)) { return; }
 
         const scanFingerprint = this.ignoreFingerprint;
-        const scanIgnoreVersion = this.ignoreRefreshVersion;
+        const scanIgnoreVersion = this.lastOrdinaryIgnoreRefresh;
+        const scanPolicyRevision = this.ignorePolicyRevision;
         const wholeWorkspacePreparationBudget =
             this.effectiveMonitoringScope.kind === 'configured' &&
             this.effectiveMonitoringScope.mode === 'wholeWorkspace'
@@ -9915,7 +10026,15 @@ export class DiffTracker {
             // same durable budget before the baseline can cross the Ready barrier.
             this.synchronizeCandidateUnresolvedBudget(wholeWorkspacePersistenceBudget);
         }
-        this.scanCoverage = scanIgnoreVersion === this.ignoreRefreshVersion ? scanFingerprint : undefined;
+        // An ownership notification alone need not invalidate unrelated files.
+        // Ordinary refreshes and even transient changes of policy still do.
+        if (scanIgnoreVersion === this.lastOrdinaryIgnoreRefresh && this.publishedIgnoreVersion !== this.ignoreRefreshVersion) {
+            await this.ignoreRefreshPromise;
+            if (!this.isCurrentEpoch(epoch)) { return; }
+        }
+        this.scanCoverage = scanIgnoreVersion === this.lastOrdinaryIgnoreRefresh &&
+            scanPolicyRevision === this.ignorePolicyRevision && this.publishedIgnoreVersion === this.ignoreRefreshVersion
+            ? scanFingerprint : undefined;
         await this.completeBaseline(epoch, transaction, wholeWorkspacePersistenceBudget);
     }
 
@@ -10358,7 +10477,7 @@ export class DiffTracker {
         return reason === 'Binary content is unsupported' || reason === 'Binary baseline content is unsupported';
     }
 
-    private markFileUnavailable(filePath: string, reason: string): void {
+    private markFileUnavailable(filePath: string, reason: string, freshReadRace?: FreshTextOnlyAdmission): void {
         filePath = this.canonicalTrackingPath(filePath);
         if (reason === readRaceReason && this.onlyRecordReviewableText() &&
             !this.hasCapturedBaseline(filePath) && !this.trackedChanges.has(filePath) &&
@@ -10405,6 +10524,7 @@ export class DiffTracker {
             reviewReason: effectiveReason,
             changes: previous?.changes ?? [], timestamp: new Date(), unavailableReason: effectiveReason
         });
+        if (freshReadRace) { freshReadRace.racedReview = this.getUnknownReviewToken(filePath); }
         this.emitTrackChangesEvent({ changedFiles: [filePath] });
     }
 
@@ -10531,21 +10651,43 @@ export class DiffTracker {
         filePath: string, state: CurrentFileState, identity?: fs.BigIntStats
     ): boolean {
         const admission = this.freshTextOnlyAdmissions.get(filePath);
-        if (!admission || (!this.isLargeFileState(state) && !this.isStableUnsupportedState(state) &&
+        let readRace = state.kind === 'unavailable' && state.reason === readRaceReason;
+        if (!admission || (!readRace && !this.isLargeFileState(state) && !this.isStableUnsupportedState(state) &&
             state.kind !== 'missing')) { return false; }
-        if (this.runtimeCreationPublications.has(filePath) || !this.canRetireFreshAdmission(filePath, admission, true)) { return false; }
+        if (!this.canRetireFreshAdmission(filePath, admission, true)) { return false; }
         // Never classify from a stale read, including same-size/same-mtime
         // replacements. Missing is eligible only for a fresh exact Unknown,
         // not for a normal durably accepted absent-file sentinel.
         if (state.kind === 'missing') {
             if (!admission.unknown || !this.confirmFreshAdmissionMissing(filePath, admission)) { return false; }
-        } else if (!identity || !this.sameStableObservedFileIdentity(filePath, identity)) { return false; }
+        } else if (!readRace && (!identity || !this.sameStableObservedFileIdentity(filePath, identity))) {
+            // Both provider stats may see the final bytes if the generator
+            // wrote after our identity probe but before the first async stat.
+            // Keep the fresh review uncertain until an independent stable read.
+            readRace = true;
+        }
         const review = this.trackedChanges.get(filePath);
         if (admission.unknown) {
             if (this.hasCapturedBaseline(filePath) || !this.matchesUnknownReview(admission.unknown)) { return false; }
         } else if (this.fileSnapshots.get(filePath) !== '' || this.unresolvedBaselineFiles.has(filePath) ||
-            (review && (review.reviewKind !== 'text' || review.baselineExists !== false || review.originalContent !== ''))) {
+            (review && !this.matchesUnknownReview(admission.racedReview) &&
+                (review.reviewKind !== 'text' || review.baselineExists !== false || review.originalContent !== ''))) {
             return false;
+        }
+        const publication = this.runtimeCreationPublications.get(filePath);
+        if (publication) {
+            // The provisional sentinel cannot be removed or acted on. Let its
+            // owner reread after commit instead of stranding an opaque review.
+            if (!admission.exactCreation || publication.batch || publication.preserveUnresolved ||
+                publication.textAdmission !== admission || !publication.current()) { return false; }
+            publication.recheckAfterCommit = true;
+            return true;
+        }
+        if (readRace) {
+            // An unstable read is never evidence for removal. Only this exact
+            // Unknown may be retired by a later, independently stable read.
+            if (!admission.unknown) { this.markFileUnavailable(filePath, readRaceReason, admission); }
+            return true;
         }
         if (this.baselineTransaction) {
             // Never mutate a different user's in-flight baseline transaction.
@@ -10744,7 +10886,19 @@ export class DiffTracker {
         const previous = this.trackedChanges.get(filePath);
         const hadLineChanges = this.lineChanges.has(filePath);
 
-        this.setTrackedChange(filePath, {
+        // A duplicate observation must not invalidate the review shown in a cleanup prompt.
+        // Create and change events may describe the same addition differently:
+        // compare the observed classification, not the wording of the notification.
+        const stable = this.isStableUnsupportedState(state) && !!state.fingerprint;
+        const observed = previous && this.opaqueObservations.get(previous);
+        if (stable && previous && observed && observed.epoch === this.sessionEpoch &&
+            observed.scopeRevision === this.effectiveMonitoringScope.scopeRevision &&
+            observed.baseline === opaqueBaseline && previous.baselineExists === baselineExists &&
+            previous.originalContent === (textBaseline ?? '') && observed.classification === state.reason &&
+            this.currentStateMatchesOpaqueReview(previous, state) &&
+            this.sameStableObservedFileIdentity(filePath, observed.identity)) { return; }
+
+        const review: FileDiff = {
             filePath,
             fileName: displayFileName(filePath),
             originalContent: textBaseline ?? '',
@@ -10769,7 +10923,17 @@ export class DiffTracker {
                     : undefined,
             changes: [],
             timestamp: new Date()
-        });
+        };
+        if (stable) {
+            const identity = this.captureStableObservedFileIdentity(filePath);
+            if (identity) {
+                this.opaqueObservations.set(review, {
+                    identity, baseline: opaqueBaseline, classification: state.reason,
+                    epoch: this.sessionEpoch, scopeRevision: this.effectiveMonitoringScope.scopeRevision
+                });
+            }
+        }
+        this.setTrackedChange(filePath, review);
         this.lineChanges.delete(filePath);
         this.inlineViews.delete(filePath);
         this.invalidateChangeBlocksCache(filePath);
@@ -10938,7 +11102,16 @@ export class DiffTracker {
     }
 
     private hasUnprovenDirectoryObservation(filePath: string): boolean {
-        const owner=this.owningWorkspaceFolderForTraversal(filePath)?.uri.toString();
+        // A project manifest can disappear offline. The ordinary ignore
+        // fingerprint cannot prove absence inside a previously hidden store.
+        // An actual file creation remains independent evidence.
+        const folder = this.owningWorkspaceFolderForTraversal(filePath);
+        if (folder && /[\\/]\.difftracker[\\/]/i.test(filePath)) {
+            const relative = this.toPosixPath(path.relative(folder.uri.fsPath, filePath));
+            if (isCommentStorageCandidate(relative, folder.uri.fsPath) ||
+                this.inOuterCommentStorage(folder, relative, 'possible')) { return true; }
+        }
+        const owner = folder?.uri.toString();
         for (let current = filePath; ; current = path.dirname(current)) {
             const event = this.restoreEvents.get(current);
             if (event && this.queuedEventNeedsObservation(event)) { return true; }
@@ -11506,6 +11679,29 @@ export class DiffTracker {
         return job.done;
     }
 
+    // A Revert save can be reported after Webview Undo has restored the
+    // editor but deliberately left the disk unchanged. No time-based grace:
+    // require the exact Undo, review, dirty document and current disk bytes.
+    private matchesUndoneRevert(filePath: string, document: vscode.TextDocument, observed?: CurrentFileState): boolean {
+        const undo = this.webviewUndoBuffers.get(document);
+        if (!undo) { return false; }
+        // Another file's Revert does not change this already restored buffer.
+        // The Undo action itself still requires the latest global receipt.
+        const record = [...this.revertHistory].reverse().find(entry => entry.items.some(item => item.filePath === filePath));
+        const item = record?.items[0];
+        const review = this.getReviewToken(filePath);
+        if (this.isCurrentEpoch(undo.epoch) && undo.scopeRevision === this.effectiveMonitoringScope.scopeRevision &&
+            !document.isClosed && document.version === undo.version && record?.id === undo.recordId &&
+            item?.filePath === filePath && review && review.baselineRevision === item.baselineRevision &&
+            review.currentRevision === this.revision(item.before.content, true) && document.getText() === item.before.content &&
+            (!observed || (observed.kind === 'text' && observed.content === item.after.content)) &&
+            this.diskIdentityStillCurrent(filePath, { kind: 'text', content: item.after.content, mode: item.after.mode })) {
+            return true;
+        }
+        this.webviewUndoBuffers.delete(document);
+        return false;
+    }
+
     private async onExternalFileChanged(uri: vscode.Uri): Promise<void> {
         if (uri.scheme === 'file') { uri = vscode.Uri.file(this.canonicalTrackingPath(uri.fsPath)); }
         const epoch = this.sessionEpoch;
@@ -11556,6 +11752,7 @@ export class DiffTracker {
                     edit.version + 1 === doc.version && edit.next === doc.getText() && this.matchesReview(edit.review) &&
                     (this.diskIdentityStillCurrent(filePath, { kind: 'text', content: edit.next }) ||
                         this.diskIdentityStillCurrent(filePath, { kind: 'text', content: edit.content }))) { return; }
+                if (this.matchesUndoneRevert(filePath, doc)) { return; }
                 this.markFileUnavailable(filePath, 'External change while editor has unsaved content; reconcile disk and buffer before review');
                 return;
             }
@@ -12181,6 +12378,15 @@ export class DiffTracker {
                 }
                 return;
             }
+            // A second create for the same fresh absence sentinel is a read,
+            // not new absence proof. Order it with changes and post-commit
+            // reads so a delayed prefix cannot resurrect a filtered generator.
+            if (!scanEvent && !observeStopped && !directoryObservation && !persistenceBudget &&
+                this.fileSnapshots.get(filePath) === '' && !this.baselineExistingFiles.has(filePath) &&
+                this.freshTextOnlyAdmissions.get(filePath)?.exactCreation) {
+                await this.readFileAndUpdate(filePath, uri, creationIsCurrent);
+                return;
+            }
             const creationIsUnproven = () => scanEvent || (directoryObservation && !this.hasObservedCreation(filePath) &&
                 !this.hasCapturedBaseline(filePath) && !this.largeFileReminders.has(filePath));
             const retainUnprovenCreation = () => {
@@ -12340,6 +12546,15 @@ export class DiffTracker {
                 } else if (!(publication
                     ? await this.completeRuntimeCreationPublication(publication,epoch,observeStopped)
                     : await this.completeRuntimeBaseline(epoch, observeStopped))) {
+                    return;
+                } else if (publication?.recheckAfterCommit && publication.committed) {
+                    // A duplicate create may have replaced activeCreations. The
+                    // committed publication still owns its exact creation proof.
+                    const current = () => this.isRecording && this.fileSnapshots === publication.snapshots &&
+                        !this.runtimeCreationPublications.has(filePath) && !publication.revoked && publication.current();
+                    if (!this.pendingSnapshotReads.has(filePath)) {
+                        await this.readFileAndUpdate(filePath, uri, current);
+                    }
                     return;
                 } else if (state.kind === 'unavailable' &&
                     state.reason === readRaceReason) {
@@ -12599,6 +12814,7 @@ export class DiffTracker {
         // Its disk snapshot must not erase the newer unsaved review.
         const document = vscode.workspace.textDocuments.find(doc => doc.uri.scheme === 'file' && this.canonicalTrackingPath(doc.uri.fsPath) === filePath);
         if (document?.isDirty && !this.activeWriteFiles.has(filePath)) {
+            if (this.matchesUndoneRevert(filePath, document, state)) { return; }
             this.markFileUnavailable(filePath, 'Disk notification while editor has unsaved content; reconcile disk and buffer before review');
             return;
         }
@@ -13687,7 +13903,7 @@ export class DiffTracker {
         let target: fs.Stats | undefined;
         try { target = fs.lstatSync(filePath); }
         catch (error) { if (!isFileNotFound(error)) { return 'Cannot verify the resource workspace boundary; action blocked'; } }
-        if (isHardUnmonitorableRelativePath(
+        if (this.inOuterCommentStorage(folder, relativePath, 'managed', identityBudget) || isHardUnmonitorableRelativePath(
             relativePath,
             rootIdentity,
             target?.isDirectory() ?? false,
@@ -14434,7 +14650,7 @@ export class DiffTracker {
     }
 
     private async applyUndoItem(item: PersistedRevertItem, epoch: number,
-        bufferRecovery?: {stillCurrent:()=>boolean}): Promise<ActionResult> {
+        bufferRecovery?: { recordId: string; stillCurrent: () => boolean }): Promise<ActionResult> {
         const isCurrent = () => this.isCurrentEpoch(epoch) && (!bufferRecovery || bufferRecovery.stillCurrent());
         if (!isCurrent()) {
             return this.actionResult(item.filePath, 'cancelled', 'Session changed before recovery');
@@ -14536,6 +14752,16 @@ export class DiffTracker {
                         'Session, baseline or action target changed during recovery; buffer changed and recovery retained',true);
                 }
                 this.pendingWriteFiles.delete(item.filePath);
+                if (document.isDirty) {
+                    // Publish this exact version now. Its delayed editor event
+                    // must not clear a subsequent genuine disk conflict.
+                    const timer = this.documentChangeTimers.get(item.filePath);
+                    if (timer) { clearTimeout(timer); this.documentChangeTimers.delete(item.filePath); }
+                    this.webviewUndoBuffers.set(document, {
+                        version: document.version, epoch, scopeRevision: this.effectiveMonitoringScope.scopeRevision,
+                        recordId: bufferRecovery.recordId
+                    });
+                }
                 this.updateTrackedDiff(item.filePath,item.before.content,{currentExists:true});
                 return {...this.actionResult(item.filePath,'success',undefined,true),bufferNeedsSave:document.isDirty};
             }
@@ -14600,8 +14826,10 @@ export class DiffTracker {
                 this.revision(item.after.content,true)!==token.currentRevision){return conflict();}
             // Leave the recovery evidence available, just like native editor
             // undo before an explicit save. Never consume other records/items.
-            return this.applyUndoItem(item,token.epoch,{stillCurrent:()=>current()&&
-                this.revertHistory[this.revertHistory.length-1]===record});
+            return this.applyUndoItem(item, token.epoch, {
+                recordId: record.id,
+                stillCurrent: () => current() && this.revertHistory[this.revertHistory.length - 1] === record
+            });
         });
     }
 

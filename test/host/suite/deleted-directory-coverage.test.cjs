@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { removeFixtureDirectory } = require('../../fixture-cleanup.cjs');
 const vscode = require('vscode');
 const {DiffTracker} = require('../../../out/diffTracker.js');
 const {validateAndCanonicalizeScope} = require('../../../out/monitoringScope.js');
@@ -160,11 +161,15 @@ module.exports = async function deletedDirectoryCoverageHost(workspace) {
             assert.equal(batch.activeDirectDirectoryWatcherCount(batch.sessionEpoch),7);
             for(const directory of roots){assert.equal(batch.getOriginalContent(path.join(directory,'review.txt')),'batch baseline');}
             console.log('PASS HOST-DELETED-COVERAGE seven concurrent native deletions retire every identity without losing review');
-        } finally {await batch.dispose();fs.rmSync(batchStorage,{recursive:true,force:true});}
+        } finally {
+            await batch.dispose();
+            await removeFixtureDirectory(batchStorage);
+        }
 
     } finally {
         await tracker.dispose();
         await fs.promises.rm(sibling,{force:true});
-        await fs.promises.rm(container,{recursive:true,force:true}); await fs.promises.rm(storage,{recursive:true,force:true});
+        await removeFixtureDirectory(container);
+        await removeFixtureDirectory(storage);
     }
 };

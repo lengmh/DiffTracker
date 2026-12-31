@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
-import { SessionMigration, type LegacyImport } from './sessionMigration';
+import { SessionMigration, type CoverageOwner, type LegacyImport } from './sessionMigration';
 import { storeDirectory } from './sessionFiles';
 import { monotonicMs, recoveryDelay, recoveryQuietMs, RecoveryTimer, RecoveryTurn } from './sessionRecovery';
 import { hasSqlite, regularFile } from './sqliteDatabase';
@@ -9,8 +9,10 @@ import type { SessionDelta, SqliteSession } from './sqliteSession';
 import type { SessionLimits } from './sessionProjection';
 
 export type StorageRequest =
-    | { type: 'open' | 'load' | 'readArchive' | 'archive' | 'discard' | 'close' }
+    | { type: 'open' | 'load' | 'readArchive' | 'discard' | 'close' }
+    | { type: 'archive'; operation: string }
     | { type: 'markFailure' | 'clearFailure' | 'offer' | 'preview' | 'previewRepair' }
+    | { type: 'markAfterExit'; owner: CoverageOwner; heads: string[] }
     | { type: 'migrate'; input: LegacyImport }
     | { type: 'save'; delta: SessionDelta; parent: string; retainFailure: boolean }
     | { type: 'cleanup' | 'repairControl'; token: string };
@@ -78,9 +80,9 @@ const timer = new RecoveryTimer(() => {
                 return {
                     parent: next.request.parent,
                     delta: next.request.delta,
-                    authorize: gate => {
+                    authorize: (gate, operation) => {
                         storage.checkActive();
-                        return !regularFile(storage.failure) && authorize(next.id, gate);
+                        return !regularFile(storage.failure) && authorize(next.id, gate, operation);
                     }
                 };
             });
@@ -115,9 +117,9 @@ function schedule(): void {
 
 /** Wait only on the writer thread. A stalled or dead extension host cannot
  * authorize a transaction by timing out. Each request gets a fresh cell. */
-function authorize(id: number, cell: Int32Array = new Int32Array(new SharedArrayBuffer(4))): boolean {
+function authorize(id: number, cell: Int32Array = new Int32Array(new SharedArrayBuffer(4)), operation?: string): boolean {
     const expiresAt = monotonicMs() + 60_000;
-    port.postMessage({ id, ready: cell, expiresAt });
+    port.postMessage({ id, ready: cell, expiresAt, operation });
     Atomics.wait(cell, 0, 0, Math.max(0, expiresAt - monotonicMs()));
     return Atomics.compareExchange(cell, 0, 0, -1) === 1;
 }
@@ -129,6 +131,9 @@ async function execute(request: StorageRequest, id: number): Promise<unknown> {
         await storage?.close();
         return;
     }
+    // A failed background operation blocks business writes, not the marker
+    // that prevents an unsafe restart. markFailure checks the active lease.
+    if (request.type === 'markFailure') { return storage.markFailure(); }
     if (maintenanceFailure) { throw maintenanceFailure; }
     if (request.type === 'offer' && !storage.canOffer()) { return false; }
     if (active && ['discard', 'preview', 'offer', 'cleanup'].includes(request.type)) {
@@ -154,24 +159,26 @@ async function execute(request: StorageRequest, id: number): Promise<unknown> {
         case 'load': {
             const session = storage.session;
             return { saved: await session.readActive(), recovered: storage.recovered, head: session.head,
-                incomplete: !!regularFile(storage.failure) };
+                incomplete: !!regularFile(storage.failure), owner: storage.coverageOwner };
         }
-        case 'markFailure': return storage.markFailure();
+        case 'markAfterExit':
+            if (storage) { throw new Error('A marker-only request requires a fresh worker'); }
+            return SessionMigration.markAfterExit(root, limits, request.owner, request.heads, () => authorize(id));
         case 'clearFailure': return storage.clearFailure();
         case 'save': {
             const session = storage.session;
             if (request.parent !== session.head) { throw new Error('Stale review publication'); }
             if (request.retainFailure) { storage.markFailure(request.parent); }
-            const saved = await session.publish(request.delta, gate => {
+            const saved = await session.publish(request.delta, (gate, operation) => {
                 storage.checkActive();
-                return authorize(id, gate);
+                return authorize(id, gate, operation);
             });
             if (saved && !request.retainFailure && regularFile(storage.failure)) { storage.clearFailure(); }
             return { saved, head: session.head };
         }
         case 'archive': {
             const session = storage.session;
-            await session.archiveActive(() => storage.checkActive());
+            await session.archiveActive(() => storage.checkActive(), request.operation);
             return session.head;
         }
         case 'readArchive': return storage.session.readActiveArchive();

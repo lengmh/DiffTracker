@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import { spawnSync } from 'node:child_process';
 
 // Abrupt child exits exercise actual session files. The shared harness mocks
@@ -148,8 +149,10 @@ export function registerScopeSingleActionCrashes(h, fixture, scopeFor, withContr
                 await h.getTracker().dispose();
                 vscode.workspace.workspaceFolders = folders; vscode.workspace.getWorkspaceFolder = getFolder;
                 if (manifest?.harnessRoot && path.dirname(manifest.harnessRoot) === os.tmpdir() &&
-                    path.basename(manifest.harnessRoot).startsWith('difftracker-safety-')) { fs.rmSync(manifest.harnessRoot, {recursive:true,force:true}); }
-                fs.rmSync(artifacts, {recursive:true,force:true});
+                    path.basename(manifest.harnessRoot).startsWith('difftracker-safety-')) {
+                    removeFixtureDirectorySync(manifest.harnessRoot);
+                }
+                removeFixtureDirectorySync(artifacts);
             }
         }));
     }

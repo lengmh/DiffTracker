@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { removeFixtureDirectory } = require('../../fixture-cleanup.cjs');
 const vscode = require('vscode');
 const { DiffTracker } = require('../../../out/diffTracker.js');
 const { symlinkSkipReason } = require('../../symlink-probe.cjs');
@@ -288,6 +289,6 @@ module.exports = async function auditHost(workspace) {
         console.log('PASS HOST-AUDIT stopped clear survives tracker disposal and restore');
     } finally {
         releaseRead?.(); participant?.dispose(); await tracker?.dispose();
-        fs.rmSync(storage, { recursive: true, force: true });
+        await removeFixtureDirectory(storage);
     }
 };

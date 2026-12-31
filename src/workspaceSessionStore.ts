@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -5,7 +6,7 @@ import { Worker } from 'node:worker_threads';
 import { JsonSessionStore, type SessionStoreContext, type WriteOptions } from './jsonSessionStore';
 import type { SessionHeader } from './sessionChanges';
 import { fencePrefix, hasSwitchTrace, names, storeDirectory } from './sessionFiles';
-import type { CleanupPreview, CleanupResult, LegacyImport, RepairPreview } from './sessionMigration';
+import type { CleanupPreview, CleanupResult, CoverageOwner, LegacyImport, RepairPreview } from './sessionMigration';
 import { SessionProjection, type SessionRows } from './sessionProjection';
 import { monotonicMs } from './sessionRecovery';
 import type { StorageRequest } from './sessionWorker';
@@ -24,13 +25,15 @@ class StorageWorker {
     private readonly requests = new Map<number, PendingRequest>();
     private sequence = 0;
     private failure?: Error;
+    private readonly exited: Promise<void>;
+    private grantedHead?: string;
 
-    public constructor(root: string, context: SessionStoreContext) {
+    public constructor(private readonly root: string, private readonly context: SessionStoreContext) {
         this.worker = new Worker(path.join(__dirname, 'sessionWorker.js'), {
             workerData: { root, limits: context.limits() }, execArgv: []
         });
-        this.worker.on('message', ({ id, ready, expiresAt, value, error }: {
-            id: number; ready?: Int32Array; expiresAt?: number; value?: unknown; error?: string
+        this.worker.on('message', ({ id, ready, expiresAt, operation, value, error }: {
+            id: number; ready?: Int32Array; expiresAt?: number; operation?: string; value?: unknown; error?: string
         }) => {
             const pending = this.requests.get(id);
             if (ready) {
@@ -44,7 +47,8 @@ class StorageWorker {
                 catch (cause) {
                     if (pending) { pending.error = cause instanceof Error ? cause : new Error('Review check failed'); }
                 }
-                Atomics.compareExchange(ready, 0, 0, approved ? 1 : -1);
+                const previous = Atomics.compareExchange(ready, 0, 0, approved ? 1 : -1);
+                if (previous === 0 && approved && operation) { this.grantedHead = operation; }
                 Atomics.notify(ready, 0);
                 return;
             }
@@ -54,22 +58,43 @@ class StorageWorker {
             else { pending.resolve(value); }
         });
         const fail = (error: Error) => {
-            this.failure = error;
+            this.failure ??= error;
             for (const request of this.requests.values()) { request.reject(error); }
             this.requests.clear();
         };
         this.worker.on('error', fail);
-        this.worker.on('exit', () => fail(new Error('Review storage worker exited')));
+        this.exited = new Promise(resolve => this.worker.once('exit', () => {
+            fail(new Error('Review storage worker exited'));
+            resolve();
+        }));
     }
 
     public request<T>(request: StorageRequest, authorize?: () => boolean): Promise<T> {
         if (this.failure) { return Promise.reject(this.failure); }
+        if (request.type === 'save' || request.type === 'archive' || request.type === 'discard') {
+            // Archive uses an ownership check rather than a host decision gate.
+            this.grantedHead = request.type === 'archive' ? request.operation : undefined;
+        }
         const id = ++this.sequence;
         return new Promise<T>((resolve, reject) => {
             this.requests.set(id, { resolve: value => resolve(value as T), reject, authorize });
             try { this.worker.postMessage({ request, id }); }
             catch (error) { this.requests.delete(id); reject(error); }
         });
+    }
+
+    public async retainPause(owner: CoverageOwner, head: string, current: () => boolean): Promise<void> {
+        try { return await this.request({ type: 'markFailure' }); }
+        catch (error) {
+            // Never retry an ownership rejection from a live worker.
+            if (!this.failure || error !== this.failure) { throw error; }
+            await this.exited;
+            if (!current()) { return; }
+            const guard = new StorageWorker(this.root, this.context);
+            const heads = this.grantedHead ? [head, this.grantedHead] : [head];
+            try { await guard.request({ type: 'markAfterExit', owner, heads }, current); }
+            finally { await guard.close(); }
+        }
     }
 
     public async close(): Promise<void> {
@@ -83,6 +108,7 @@ export class WorkspaceSessionStore extends JsonSessionStore {
     private worker?: StorageWorker;
     private projection?: SessionProjection;
     private head?: string;
+    private coverageOwner?: CoverageOwner;
     private unavailable = false;
     private unsupported = false;
     public get incremental(): boolean { return !!this.projection; }
@@ -146,6 +172,7 @@ export class WorkspaceSessionStore extends JsonSessionStore {
         this.worker = undefined;
         this.projection = undefined;
         this.head = undefined;
+        this.coverageOwner = undefined;
         await worker?.close();
     }
 
@@ -153,9 +180,10 @@ export class WorkspaceSessionStore extends JsonSessionStore {
         if (this.unavailable) { throw new Error('Review storage is unavailable'); }
         if (!this.incremental) { return super.load(); }
         const result = await this.worker!.request<{
-            saved?: SavedSession; head: string; incomplete: boolean; recovered: boolean
+            saved?: SavedSession; head: string; incomplete: boolean; recovered: boolean; owner: CoverageOwner
         }>({ type: 'load' });
         const { saved, recovered, incomplete, head } = result;
+        this.coverageOwner = result.owner;
         this.head = head;
         if (incomplete) { return { kind: 'blocked', reason: 'The previous session could not be saved completely; preserve it before rebuilding.' }; }
         this.projection = new SessionProjection(saved?.edits, saved?.header);
@@ -250,7 +278,7 @@ export class WorkspaceSessionStore extends JsonSessionStore {
     public override async archiveCurrent(): Promise<void> {
         if (!this.incremental) { return super.archiveCurrent(); }
         try {
-            this.head = await this.worker!.request<string>({ type: 'archive' });
+            this.head = await this.worker!.request<string>({ type: 'archive', operation: `archive:${randomUUID()}` });
         } catch (error) {
             // The archive might already be the parent. Do not send even an
             // empty save against the old head until both copies are reopened.
@@ -264,11 +292,16 @@ export class WorkspaceSessionStore extends JsonSessionStore {
         await this.worker!.request({ type: 'clearFailure' });
     }
     public override async retainFailureMarker(message: string, current: () => boolean): Promise<boolean> {
-        if (this.unavailable) { return false; }
-        if (!this.incremental) { return super.retainFailureMarker(message, current); }
-        if (!current()) { return false; }
-        await this.worker!.request({ type: 'markFailure' });
-        return current();
+        if (!this.incremental) {
+            return !this.unavailable && super.retainFailureMarker(message, current);
+        }
+        // A lost publication receipt invalidates the projection, not the
+        // writer's authority to fence this store against automatic recovery.
+        if (!current() || !this.coverageOwner || !this.head) { return false; }
+        const worker = this.worker!;
+        const active = () => worker === this.worker && current();
+        await worker.retainPause(this.coverageOwner, this.head, active);
+        return active();
     }
     public override async readIntent(kind: 'keep' | 'restore'): ReturnType<JsonSessionStore['readIntent']> {
         return this.incremental ? { kind: 'absent' } : super.readIntent(kind);

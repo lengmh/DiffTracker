@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import Module, { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { removeFixtureDirectorySync } from './fixture-cleanup.cjs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -78,7 +79,7 @@ async function withFixture(run) {
             set inherited(value) { inherited = value; },
             set isRecording(value) { isRecording = value; }
         });
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    } finally { removeFixtureDirectorySync(root); }
 }
 
 test('S4 fixture preparation verifies preseeded folder settings without a live configuration write', async () => {
@@ -166,8 +167,10 @@ test('S4 settings are seeded after Native exits and restores its files, before t
     const separateCoverage = process.platform === 'win32' || process.platform === 'linux';
     // Load the unchanged launcher with only its external runTests boundary
     // replaced. No VS Code process starts, and no source text is rewritten.
+    // Encoding the large boundary three times can exceed Windows' process
+    // argument limit before the fixture starts. Keep its nested URL compact.
     const asModule = source => `data:text/javascript,${encodeURIComponent(source)}`;
-    const hostBoundary = asModule(`
+    const hostBoundary = 'data:text/javascript;base64,' + Buffer.from(`
         import assert from 'node:assert/strict';
         import fs from 'node:fs';
         import path from 'node:path';
@@ -294,6 +297,10 @@ test('S4 settings are seeded after Native exits and restores its files, before t
                 const secondSettings = JSON.parse(fs.readFileSync(
                     path.join(env.DIFF_TRACKER_HOST_SECOND_ROOT, '.vscode', 'settings.json'), 'utf8'));
                 assert.equal(secondSettings['files.watcherExclude']['s4d-whole-workspace/watcher-excluded/**'], undefined);
+                assert.equal(secondSettings['files.watcherExclude']['excluded-tree/**'], true);
+                assert.deepEqual(fs.readdirSync(path.join(env.DIFF_TRACKER_HOST_SECOND_ROOT, 'excluded-tree')), []);
+                assert.equal(fs.readFileSync(path.join(env.DIFF_TRACKER_HOST_SECOND_ROOT, 'visible-tree', 'control.txt'),
+                    'utf8'), 'visible baseline\\n');
                 fs.mkdirSync(storage, { recursive: true });
                 fs.mkdirSync(path.dirname(offlineFile), { recursive: true });
                 fs.writeFileSync(offlineFile, 'restart baseline');
@@ -307,7 +314,7 @@ test('S4 settings are seeded after Native exits and restores its files, before t
             }
             console.log('FIXTURE-PHASE ' + phase);
         }
-    `);
+    `).toString('base64');
     const loader = asModule(`
         export async function resolve(specifier, context, nextResolve) {
             return specifier === '@vscode/test-electron'
