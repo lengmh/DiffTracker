@@ -120,12 +120,47 @@ read and writer records. Recovering those historical facts from the final
 configuration is impossible. Keep the refusal and require a fresh reviewed
 action. Any change to how the settings are committed needs separate review.
 
+## Single-folder Apply Saved Request
+
+For manually staged requests the fixture requires a matching configuration
+notification, fresh Workspace readback, identical on-disk value and no dirty
+settings document. The saved exclusions remain in noncanonical order so the
+confirmed action still exercises the controller's own rewrite. In the observed
+run `HOST-SAVED-REQUEST-PUBLICATION` has a separate event budget from the
+first stopped Save. On refusal the test records outstanding calls and readback
+at return and after passive observation. Late success never changes the result.
+
+## Multi-root Host fixtures and diagnostics
+
+The `prepare` fixture makes real Workspace updates. Before another fixture
+write it checks the API result, matching configuration notification (unless
+unchanged), fresh Workspace readback and a 250 ms quiet interval. This only
+separates test setup writes. A change in root membership after setup starts
+fails the fixture even if both roots return. The quiet interval is not an
+ownership check and does not apply to the product's Save and Apply logic.
+
 For failures in the traced `prepare` process, `HOST-WORKSPACE-FAILURE` retains
 the error category and up to four allowlisted suite file names and line numbers,
 including callers of shared wait helpers. `HOST-WORKSPACE-S4D` reports the
 observation counts and failed checks by fixture group, type and operation
-separately from the potentially oversized raw trace. The original exception
-still fails the process. A last successful checkpoint alone does not identify
-the next failed assertion or link that failure to #90.
+separately from the potentially oversized raw trace. For each failed row it
+compares the pre-write text, review baseline and disk state, and counts
+dispatches, read outcomes, updates, stores and removals. The pre-write text
+comparison is `null` for creates and opaque files. A missing review row has
+no comparable baseline (`null`). An unavailable snapshot is not a rejected read;
+opaque files can legitimately return an unavailable text snapshot. A missing
+method entry does not identify a native event loss, especially if the bounded
+trace dropped records. The original exception still fails the process.
 
-`DIFF_TRACKER_HOST_TRACE_PUBLICATION=1` now enables bounded, test-only API/file/folder diagnostics in a separate minimum-Host comparison. The original uninstrumented acceptance run is retained, followed by one fresh observed run; a successful comparison cannot replace an earlier failure. The probe records timestamps, byte lengths, hashes and synthetic fixture values, never workspace-file contents. It does not change API results, delay notifications, retry writes or skip the native acceptance assertions. The next failed trace is needed to compare the failing write intervals; determining the exact workbench read may require separate upstream instrumentation. Neither eventual restored folders nor passing local controls authorize silently clearing the workspace-change guard.
+`HOST-WORKSPACE-WATCH` reports the disk, folder and effective exclusions
+before and after the write. The excluded probe must remain silent **and** a
+visible sibling in the same root must receive its own write. Neither probe
+delivers events to the 18-file Whole Workspace acceptance scenario.
+
+`DIFF_TRACKER_HOST_TRACE_PUBLICATION=1` enables a separate minimum-Host
+comparison. `HOST-SCOPE-PUBLICATION` records timestamps, setting names and
+targets, folder counts, byte lengths and hashes, not folder names, setting
+values or file contents. The observer does not change API results, delay
+notifications, retry writes or skip native assertions. A successful comparison
+cannot replace a failed acceptance run. Determining what the workbench read
+may still require separate upstream instrumentation.

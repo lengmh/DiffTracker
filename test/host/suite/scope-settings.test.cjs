@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { isDeepStrictEqual } = require('node:util');
 const vscode = require('vscode');
 
 module.exports = async function scopeSettingsCheckpoint() {
@@ -75,26 +76,37 @@ module.exports = async function scopeSettingsCheckpoint() {
         const keys = ['monitoringScope','watchInclude','watchExclude'].filter(key=>event.affectsConfiguration(`diffTracker.${key}`));
         if (keys.length) { trace.push({stage,kind:'notification',keys}); }
     });
-    const roundTrip = async value => {
-        const expected = JSON.stringify(value);
+    // Only manual fixture edits use this barrier. Never delay, reorder or
+    // retry the controller's own settings writes or its confirmation.
+    const roundTrip = async (key,value) => {
+        const config = vscode.workspace.getConfiguration('diffTracker');
+        const before = Object.fromEntries(['monitoringScope','watchInclude','watchExclude']
+            .map(name => [name,config.inspect(name).workspaceValue]));
+        const matches = () => isDeepStrictEqual(
+            vscode.workspace.getConfiguration('diffTracker').inspect(key).workspaceValue,value);
+        lifecycle.setExpected({...before,[key]:value},before,key);
         let timer;
         let listener;
         const publication = new Promise(resolve => {
             timer=setTimeout(()=>resolve(new Error('Real configuration notification did not publish the written value')),5000);
             listener=vscode.workspace.onDidChangeConfiguration(event=>{
-                if (event.affectsConfiguration('diffTracker.watchInclude') &&
-                    JSON.stringify(vscode.workspace.getConfiguration('diffTracker').inspect('watchInclude').workspaceValue)===expected) {
+                if (event.affectsConfiguration(`diffTracker.${key}`) && matches()) {
                     trace.push({stage,kind:'matching-readback'});
                     resolve();
                 }
             });
         });
         try {
-            await vscode.workspace.getConfiguration('diffTracker').update('watchInclude',value,vscode.ConfigurationTarget.Workspace);
-            trace.push({stage,kind:'update-response',matches:JSON.stringify(
-                vscode.workspace.getConfiguration('diffTracker').inspect('watchInclude').workspaceValue)===expected});
+            await lifecycle.observeApi(config,key,value,vscode.ConfigurationTarget.Workspace);
+            trace.push({stage,kind:'update-response',matches:matches()});
             const error=await publication;
             if(error){throw error;}
+            assert.ok(matches(), `Manual ${key} did not persist in Workspace configuration`);
+            const file = uri('.vscode/settings.json').fsPath;
+            const settings = JSON.parse(fs.readFileSync(file,'utf8'));
+            assert.ok(isDeepStrictEqual(settings[`diffTracker.${key}`],value), `Manual ${key} differs on disk`);
+            assert.ok(!vscode.workspace.textDocuments.some(doc => doc.uri.fsPath === file && doc.isDirty),
+                'Manual settings edit left a dirty document');
         } finally { clearTimeout(timer);listener.dispose(); }
     };
     try {
@@ -103,7 +115,7 @@ module.exports = async function scopeSettingsCheckpoint() {
             'the single-folder fixture must exercise unset-to-empty settings');
         stage='stopped-save';
         trace.push({stage,kind:'sources-before',...configurationSources()});
-        lifecycle.observeStoppedSave();
+        lifecycle.observeSettingsPublication();
         let first;
         try {
             first = await vscode.commands.executeCommand('diffTracker._testSaveAndApplyScope',{
@@ -117,7 +129,7 @@ module.exports = async function scopeSettingsCheckpoint() {
                 await lifecycle.observeAfterFailure();
                 console.error('HOST-LIFECYCLE settings failure:',JSON.stringify(lifecycle.dump()));
             }
-        } finally { lifecycle.finishStoppedSave(); }
+        } finally { lifecycle.finishSettingsPublication(); }
         assert.equal(first.status,'applied',JSON.stringify({first,trace}));
         assert.equal(first.scopeCommitted,true);
         assert.equal((await state()).isRecording,false,'saving exclusions must not start recording');
@@ -125,9 +137,9 @@ module.exports = async function scopeSettingsCheckpoint() {
             {scope:'all',pattern:'/.vscode/'},{scope:'all',pattern:'/generated-cache/'},{scope:'all',pattern:'/prior-cache/'}
         ]);
         stage='real-api-include';
-        await roundTrip([{scope:'all',path:'watched.txt'}]);
+        await roundTrip('watchInclude',[{scope:'all',path:'watched.txt'}]);
         stage='real-api-withdraw';
-        await roundTrip([]);
+        await roundTrip('watchInclude',[]);
         const settled = await scopeStatus();
         assert.equal(settled.requested.scope.scopeRevision,settled.effective.scopeRevision);
 
@@ -171,8 +183,11 @@ module.exports = async function scopeSettingsCheckpoint() {
         editor.dispose();
 
         stage='apply-saved-request';
+        // Keep the noncanonical order: Apply must still publish the sorted
+        // exclusions. The earlier stopped-Save trace has its own event budget.
+        lifecycle.observeSettingsPublication();
         const savedExcludes=[...quickStatus.effective.excludes,{scope:'all',pattern:'/saved-cache/'}];
-        await vscode.workspace.getConfiguration('diffTracker').update('watchExclude',savedExcludes,vscode.ConfigurationTarget.Workspace);
+        await roundTrip('watchExclude',savedExcludes);
         const savedConfirmation=await vscode.commands.executeCommand('diffTracker._testApplyMonitoringScope');
         assert.equal(savedConfirmation.status,'needsDiscardConfirmation',JSON.stringify({savedConfirmation,trace}));
         assert.deepEqual(savedConfirmation.affectedReviewPaths,[uri('saved-cache/existing.txt').fsPath]);
@@ -184,13 +199,24 @@ module.exports = async function scopeSettingsCheckpoint() {
         // primitive which deliberately rejects unowned concurrent file events.
         const savedRequest=(await scopeStatus()).rawRequested;
         const appliedSaved=await vscode.commands.executeCommand('diffTracker._testSaveAndApplyScope',savedRequest);
+        if (appliedSaved.status !== 'applied') {
+            // Even without the opt-in trace, distinguish an outstanding API
+            // call from a returned call with no matching publication.
+            const receipt = () => {
+                const {pendingApis,expectedVisible,documents} = lifecycle.dump();
+                return {pendingApis,expectedVisible,documents};
+            };
+            const atReturn = receipt();
+            await lifecycle.observeAfterFailure();
+            console.error('HOST-SAVED-REQUEST-FAILURE',JSON.stringify({atReturn,later:receipt()}));
+        }
+        lifecycle.finishSettingsPublication('HOST-SAVED-REQUEST-PUBLICATION');
         assert.equal(appliedSaved.status,'applied',JSON.stringify({appliedSaved,trace}));
         const appliedStatus=await scopeStatus();
         assert.equal(appliedStatus.requested.scope.scopeRevision,appliedStatus.effective.scopeRevision);
 
         stage='restore-saved-request';
-        await vscode.workspace.getConfiguration('diffTracker').update('watchExclude',
-            [...savedExcludes,{scope:'all',pattern:'/temporary-draft/'}],vscode.ConfigurationTarget.Workspace);
+        await roundTrip('watchExclude',[...savedExcludes,{scope:'all',pattern:'/temporary-draft/'}]);
         const restored=await vscode.commands.executeCommand('diffTracker._testRestoreEffectiveScope');
         assert.equal(restored.status,'restored',JSON.stringify({restored,trace}));
         const restoredStatus=await scopeStatus();
@@ -212,6 +238,8 @@ module.exports = async function scopeSettingsCheckpoint() {
         }
         console.log('HOST-LIFECYCLE settings success:',JSON.stringify(lifecycle.dump()));
         console.log(`PASS HOST-EXCLUDES real configuration with excluded settings: Save and Apply, shortcut, Apply Saved Request, Restore and continued observation: ${JSON.stringify({vscodeVersion:vscode.version,trace})}`);
-    } finally { lifecycle.dispose();observe.dispose();for(const [method,original] of wrapped){DiffTracker.prototype[method]=original;}
+    } finally {
+        lifecycle.finishSettingsPublication('HOST-SAVED-REQUEST-PUBLICATION');
+        lifecycle.dispose();observe.dispose();for(const [method,original] of wrapped){DiffTracker.prototype[method]=original;}
         MonitoringScopeController.prototype.updateOwnedScopeSetting=updateSetting; }
 };

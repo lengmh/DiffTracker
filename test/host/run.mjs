@@ -287,6 +287,11 @@ try {
     writeFileSync(primarySettingsPath, JSON.stringify({
         'files.watcherExclude': { 's4d-whole-workspace/watcher-excluded/**': true }
     }), { flag: 'wx' });
+    // Both sides of the recursive watcher contract must already exist when
+    // the workspace is watched. Do not test a live directory registration race.
+    mkdirSync(path.join(secondRoot, 'excluded-tree'));
+    mkdirSync(path.join(secondRoot, 'visible-tree'));
+    writeFileSync(path.join(secondRoot, 'visible-tree', 'control.txt'), 'visible baseline\n', { flag: 'wx' });
     const prepare = {
         ...hostOptions,
         extensionTestsEnv: { ...hostOptions.extensionTestsEnv, DIFF_TRACKER_HOST_PHASE: 'prepare' }

@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const vscode = require('vscode');
+const { observeScopePublication, workspaceFixtureSettings } = require('../scope-publication-probe.cjs');
 
 const workspacePath = process.env.DIFF_TRACKER_HOST_WORKSPACE;
 const secondRoot = process.env.DIFF_TRACKER_HOST_SECOND_ROOT;
@@ -129,12 +130,13 @@ async function verifyBranchSwitch() {
 
 module.exports = async function runExtensionHostScenario() {
         assert.ok(workspacePath, 'host workspace environment is required');
-        const publication=require('../scope-publication-probe.cjs').observeScopePublication(vscode);
+        const publication = observeScopePublication(vscode);
         const workspaceObservation=require('../workspace-trace.cjs').observeWorkspace(vscode);
+        let fixtureSettings, workspaceTrace;
         try {
         const folderNames=folders=>folders.map(folder=>({name:folder.name,scheme:folder.uri.scheme}));
         const initialWorkspaceFolders=folderNames(vscode.workspace.workspaceFolders??[]),workspaceContextEvents=[];
-        const workspaceTrace=vscode.workspace.onDidChangeWorkspaceFolders(event=>{
+        workspaceTrace=vscode.workspace.onDidChangeWorkspaceFolders(event=>{
             if(workspaceContextEvents.length<16){workspaceContextEvents.push({
                 added:folderNames(event.added),removed:folderNames(event.removed),current:folderNames(vscode.workspace.workspaceFolders??[])
             });}
@@ -204,7 +206,8 @@ module.exports = async function runExtensionHostScenario() {
             undefined,
             'ordinary excluded path must not already have a baseline'
         );
-        const scopeConfig = publication.configuration('diffTracker');
+        fixtureSettings = workspaceFixtureSettings(vscode, publication);
+        const scopeConfig = fixtureSettings.configuration('diffTracker');
         await scopeConfig.update('watchInclude', [privateInclude],
             vscode.ConfigurationTarget.Workspace);
         const includeApply = await vscode.commands.executeCommand('diffTracker._testApplyMonitoringScope', {
@@ -220,7 +223,7 @@ module.exports = async function runExtensionHostScenario() {
 
         // Unsupported watcher coverage still fails closed. S4-B may establish
         // direct coverage when an explicit directory include supplies a bound.
-        const filesConfig = publication.configuration('files');
+        const filesConfig = fixtureSettings.configuration('files');
         const previousWatcherExclude = filesConfig.inspect('watcherExclude')?.workspaceValue;
 
         // The Start command must project the backend's actual post-start state.
@@ -283,7 +286,7 @@ module.exports = async function runExtensionHostScenario() {
             descendantWatcherApply = await vscode.commands.executeCommand('diffTracker._testApplyMonitoringScope', {
                 grantConsent: true
             });
-        } finally { DiffTracker.prototype.performConfiguredMonitoringScopeApply = performScopeApply;workspaceTrace.dispose();publication.finish(); }
+        } finally { DiffTracker.prototype.performConfiguredMonitoringScopeApply = performScopeApply; }
         assert.equal(descendantWatcherApply.status, 'applied', JSON.stringify({outcome:descendantWatcherApply,scopePreparationDiagnostic}));
 
         await scopeConfig.update('watchInclude', [privateInclude],
@@ -502,33 +505,55 @@ module.exports = async function runExtensionHostScenario() {
             async () => (await state()).baselineState === 'ready' && !(await pending('existing.txt')));
         console.log('PASS HOST-S3 pending explicit exclusion preserves a conservative evidence gap');
 
-        // Stable watcher contract used by S0/W1 planning:
-        // recursive RelativePattern watchers inherit files.watcherExclude, while
-        // a non-recursive RelativePattern can subscribe to otherwise excluded
-        // direct children. The latter is observable supplemental coverage; it
-        // does not prove that a separate recursive/default watcher took over.
+        // A silent recursive watcher is meaningful only if a matching watcher
+        // on a visible sibling in the same root actually receives its event.
         assert.ok(secondRoot, 'second host workspace root is required');
-        const excludedTree = path.join(secondRoot, 'excluded-tree');
-        fs.mkdirSync(excludedTree, { recursive: true });
-
-        const recursiveEvents = [];
-        const recursiveWatcher = vscode.workspace.createFileSystemWatcher(
-            new vscode.RelativePattern(excludedTree, '**/*')
-        );
-        recursiveWatcher.onDidCreate(event => recursiveEvents.push(event.fsPath));
-        recursiveWatcher.onDidChange(event => recursiveEvents.push(event.fsPath));
+        const excludedTree = vscode.Uri.file(path.join(secondRoot, 'excluded-tree')).fsPath;
+        const visibleTree = vscode.Uri.file(path.join(secondRoot, 'visible-tree')).fsPath;
+        const recursiveProbe = path.join(excludedTree, 'recursive-probe.txt');
+        const control = path.join(visibleTree, 'control.txt');
+        const exclusion = 'excluded-tree/**';
+        const settings = path.join(secondRoot, '.vscode', 'settings.json');
+        const events = { excludedCreates: 0, excludedChanges: 0, controlCreates: 0, controlChanges: 0 };
+        const checkExclusion = phase => {
+            const config = vscode.workspace.getConfiguration('files', vscode.Uri.file(recursiveProbe));
+            const disk = JSON.parse(fs.readFileSync(settings, 'utf8'));
+            events[phase] = {
+                onDisk: disk['files.watcherExclude']?.[exclusion] === true,
+                folder: config.inspect('watcherExclude')?.workspaceFolderValue?.[exclusion] === true,
+                effective: config.get('watcherExclude', {})[exclusion] === true
+            };
+            assert.ok(events[phase].onDisk, 'second-root disk exclusion');
+            assert.ok(events[phase].folder, 'folder exclusion');
+            assert.ok(events[phase].effective, 'effective exclusion');
+        };
+        assert.ok(fs.statSync(excludedTree).isDirectory());
+        assert.equal(fs.existsSync(recursiveProbe), false);
+        assert.equal(fs.readFileSync(control, 'utf8'), 'visible baseline\n');
+        const recursiveWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(excludedTree, '**/*'));
+        const visibleWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(visibleTree, '**/*'));
+        recursiveWatcher.onDidCreate(event => { if (event.fsPath === recursiveProbe) { events.excludedCreates++; } });
+        recursiveWatcher.onDidChange(event => { if (event.fsPath === recursiveProbe) { events.excludedChanges++; } });
+        visibleWatcher.onDidCreate(event => { if (event.fsPath === control) { events.controlCreates++; } });
+        visibleWatcher.onDidChange(event => { if (event.fsPath === control) { events.controlChanges++; } });
         try {
             await delay(750);
-            const recursiveProbe = path.join(excludedTree, 'recursive-probe.txt');
+            checkExclusion('beforeWrite');
+            assert.equal(events.controlCreates + events.controlChanges, 0, 'control must start quiet');
             fs.writeFileSync(recursiveProbe, 'recursive excluded probe\n');
+            // A same-byte write exercises the same root without adding a
+            // pending review to the exact-count mixed Accept scenario below.
+            fs.writeFileSync(control, 'visible baseline\n');
             await delay(1000);
-            assert.equal(
-                recursiveEvents.some(filePath => filePath === recursiveProbe),
-                false,
-                'recursive RelativePattern must not silently bypass files.watcherExclude'
-            );
+            checkExclusion('afterWrite');
+            assert.equal(fs.readFileSync(recursiveProbe, 'utf8'), 'recursive excluded probe\n');
+            assert.equal(events.excludedCreates + events.excludedChanges, 0,
+                'recursive RelativePattern must not silently bypass files.watcherExclude');
+            assert.ok(events.controlCreates + events.controlChanges > 0, 'same-root visible recursive watcher must receive the write');
         } finally {
             recursiveWatcher.dispose();
+            visibleWatcher.dispose();
+            console.log('HOST-WORKSPACE-WATCH', JSON.stringify(events));
         }
 
         // Run #203 proved that a simple non-recursive VS Code RelativePattern
@@ -1084,8 +1109,14 @@ module.exports = async function runExtensionHostScenario() {
             vscode.ConfigurationTarget.Workspace);
         await scopeConfig.update('watchInclude', [privateInclude],
             vscode.ConfigurationTarget.Workspace);
+        await fixtureSettings.assertSettled();
         assert.equal((await state()).isRecording,false);
         assert.deepEqual(filesConfig.inspect('watcherExclude')?.workspaceValue,previousWatcherExclude);
         assert.deepEqual(scopeConfig.inspect('watchInclude')?.workspaceValue,[privateInclude]);
-        } finally {workspaceObservation.finish();publication.finish();}
+        } finally {
+            fixtureSettings?.dispose();
+            workspaceTrace?.dispose();
+            workspaceObservation.finish();
+            publication.finish();
+        }
 };

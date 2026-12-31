@@ -81,6 +81,10 @@ module.exports = async function monitoringNotificationsCheckpoint() {
                 current.trackedChanges.some(change=>change.filePath===uri.fsPath&&change.currentContent==='local change\n');
         });
         for(const [intent,label] of [['check','Check Observation Coverage'],['rebuild','Rebuild Observation Coverage']]){
+            // Manage, Check and its success notice can exhaust the workbench's
+            // three-toast / 800 ms window. Clear All does not reset that budget.
+            // Separate the next fixture before checking readiness and showing it.
+            if (intent === 'rebuild') { await delay(950); }
             // The real previous command must have settled and the new
             // recovery action must be available before presenting its notice.
             const readiness=()=>({

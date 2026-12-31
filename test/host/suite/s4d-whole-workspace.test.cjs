@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const vscode = require('vscode');
+const { summarizeS4d } = require('../workspace-trace.cjs');
 
 // Test-only, bounded tracing. Return each production method's exact result;
 // never await, synthesize events, rescan, or change tracker state here.
@@ -14,16 +15,18 @@ function traceFixtureObservation(fixtures) {
     let dropped = 0;
     const originals = new Map();
     for (const name of ['dispatchExternalEvent', 'onExternalFileChanged', 'onExternalFileCreated',
-        'onExternalFileDeleted', 'readFileAndUpdate', 'updateTrackedDiff', 'setTrackedChange', 'deleteTrackedChange']) {
+        'onExternalFileDeleted', 'readFileAndUpdate', 'readFileSnapshot', 'updateTrackedDiff',
+        'setTrackedChange', 'deleteTrackedChange']) {
         const original = prototype[name];
         originals.set(name, original);
         prototype[name] = function (...args) {
             const filePath = typeof args[0] === 'string' ? args[0] : args[0]?.fsPath;
+            let event;
             if (paths.has(filePath)) {
                 if (events.length < 512) {
                     const content = name === 'updateTrackedDiff' ? args[1]
                         : name === 'setTrackedChange' ? args[1]?.currentContent : undefined;
-                    events.push({ at: Date.now(), path: paths.get(filePath), method: name,
+                    event = { at: Date.now(), path: paths.get(filePath), method: name,
                         kind: name === 'dispatchExternalEvent' ? args[1] : undefined,
                         callbackEpoch: name === 'dispatchExternalEvent' ? args[2] : undefined,
                         epoch: this.sessionEpoch, recording: this.isRecording,
@@ -31,12 +34,24 @@ function traceFixtureObservation(fixtures) {
                         baselineBuilding: this.baselineBuilding, snapshotInitialized: this.snapshotInitialized,
                         scopeApplyPreflight: this.scopeApplyPreflight,
                         pendingWrite: this.pendingWriteFiles.has(filePath),
+                        hadReview: name === 'deleteTrackedChange' ? this.trackedChanges.has(filePath) : undefined,
                         existingReviewKind: this.trackedChanges.get(filePath)?.reviewKind,
                         contentFingerprint: typeof content === 'string'
-                            ? createHash('sha256').update(content).digest('hex') : undefined });
+                            ? createHash('sha256').update(content).digest('hex') : undefined };
+                    events.push(event);
                 } else { dropped++; }
             }
-            return original.apply(this, args);
+            const result = original.apply(this, args);
+            if (event && name === 'readFileSnapshot') {
+                // Observe completion on the original promise. Never await it or
+                // substitute the result consumed by the production reader.
+                result.then(snapshot => { event.snapshotKind = snapshot.kind; }, () => { event.snapshotKind = 'rejected'; });
+            } else if (event && name === 'setTrackedChange') {
+                event.stored = this.trackedChanges.get(filePath) === args[1];
+            } else if (event && name === 'deleteTrackedChange') {
+                event.removed = event.hadReview && !this.trackedChanges.has(filePath);
+            }
+            return result;
         };
     }
     return { events, get dropped() { return dropped; }, dispose() {
@@ -108,8 +123,8 @@ module.exports = async function prepareWholeWorkspaceProof({
         ? { utf8Bytes: Buffer.byteLength(value), fingerprint: fingerprint(Buffer.from(value)) }
         : null;
     const changeEvidence = change => change ? {
-        filePath: change.filePath, reviewKind: change.reviewKind,
-        reviewReason: change.reviewReason, unavailableReason: change.unavailableReason,
+        reviewKind: change.reviewKind,
+        hasReviewReason: !!change.reviewReason, unavailable: !!change.unavailableReason,
         baselineExists: change.baselineExists, currentExists: change.currentExists,
         isDeleted: change.isDeleted,
         originalText: textEvidence(change.originalContent), currentText: textEvidence(change.currentContent),
@@ -118,11 +133,11 @@ module.exports = async function prepareWholeWorkspaceProof({
     } : null;
     const contextEvidence = current => current ? {
         isRecording: current.isRecording, baselineState: current.baselineState,
-        effectiveMonitoringScope: current.effectiveMonitoringScope,
+        scopeMode: current.effectiveMonitoringScope?.mode,
         policyFingerprint: current.policyFingerprint, coverageGeneration: current.coverageGeneration,
-        gitPauses: current.gitPauses, unknownReviewPaths: current.unknownReviewPaths,
-        retainedReviewPaths: current.retainedReviewPaths,
-        coverageGaps: current.coverageGaps, subtreeCoverageGaps: current.subtreeCoverageGaps,
+        gitPauseCount: current.gitPauses?.length, unknownReviewCount: current.unknownReviewPaths?.length,
+        retainedReviewCount: current.retainedReviewPaths?.length,
+        coverageGapCount: current.coverageGaps?.length, subtreeGapCount: current.subtreeCoverageGaps?.length,
         trackedChangeCount: current.trackedChanges.length,
         reviewTokenCount: current.reviewTokens.length, opaqueReviewTokenCount: current.opaqueReviewTokens.length
     } : null;
@@ -155,7 +170,7 @@ module.exports = async function prepareWholeWorkspaceProof({
                 contentReadComplete: stable && bytesRead === before.size && bytesRead <= readLimit };
         } catch (error) {
             return { ...evidence, exists: error.code === 'ENOENT' ? false : evidence?.exists ?? null,
-                error: { code: error.code, message: error.message } };
+                error: { code: error.code } };
         } finally {
             if (descriptor !== undefined) {
                 try { fs.closeSync(descriptor); } catch { /* Diagnostics cannot replace the original failure. */ }
@@ -281,14 +296,12 @@ module.exports = async function prepareWholeWorkspaceProof({
                             disk: diskEvidence(fixture.filePath)
                         };
                     });
-                    // The full trace can exceed the collector's line limit.
-                    if (process.env.DIFF_TRACKER_HOST_TRACE_WORKSPACE === '1') {
-                        console.log('HOST-WORKSPACE-S4D', JSON.stringify({
-                            observationCount, readyObservationCount, matchingObservationCount,
-                            rows: rows.filter(row => row.mismatches.length).map(({ cohort, kind, operation, mismatches }) =>
-                                ({ cohort, kind, operation, mismatches }))
-                        }));
-                    }
+                    // Emit the bounded summary first: a full trace can exceed the
+                    // collector's line limit. The original failed wait still fails.
+                    console.log('HOST-WORKSPACE-S4D', JSON.stringify({
+                        observationCount, readyObservationCount, matchingObservationCount,
+                        ...summarizeS4d(rows, trace)
+                    }));
                     console.error('S4-D observation failure evidence:', JSON.stringify({
                         runtime: { vscode: vscode.version, platform: process.platform, node: process.version },
                         observation: { startedAt: observationStartedAt, lastObservedAt, failedAt: Date.now(),
@@ -296,13 +309,11 @@ module.exports = async function prepareWholeWorkspaceProof({
                             firstMatchingObservationAt, lastMatchingObservationAt },
                         baseline: contextEvidence(baseline), lastObserved: contextEvidence(current), rows,
                         unrelatedPendingCount: unrelated.length,
-                        unrelatedPending: unrelated.slice(0, 64).map(changeEvidence),
-                        unrelatedPendingTruncated: unrelated.length > 64,
                         events: trace.events, droppedEvents: trace.dropped,
-                        limitation: 'Bounded fixture-only method-entry tracing; no synthetic events, rescans, or native backend instrumentation.'
+                        limitation: 'Bounded fixture-only tracing; no synthetic events, rescans, or native backend instrumentation.'
                     }));
-                } catch (diagnosticError) {
-                    console.error('S4-D observation diagnostic failed:', diagnosticError);
+                } catch {
+                    console.error('S4-D observation diagnostic failed');
                 }
                 throw error;
             } finally {
@@ -356,19 +367,9 @@ module.exports = async function prepareWholeWorkspaceProof({
                 // Passive evidence only: preserve the original timeout and never
                 // retry Clear or turn a safely retained unknown into a pass.
                 console.error('S4-D post-Clear last observed state:', JSON.stringify(lastCleanupState && {
-                    isRecording: lastCleanupState.isRecording,
-                    baselineState: lastCleanupState.baselineState,
-                    effectiveMonitoringScope: lastCleanupState.effectiveMonitoringScope,
-                    trackedChanges: lastCleanupState.trackedChanges.map(change => ({
-                        filePath: change.filePath, reviewKind: change.reviewKind,
-                        reviewReason: change.reviewReason, unavailableReason: change.unavailableReason,
-                        baselineExists: change.baselineExists, currentExists: change.currentExists
-                    })),
-                    unknownReviewPaths: lastCleanupState.unknownReviewPaths,
-                    coverageGaps: lastCleanupState.coverageGaps,
-                    subtreeCoverageGaps: lastCleanupState.subtreeCoverageGaps,
-                    reviewTokenCount: lastCleanupState.reviewTokens.length,
-                    opaqueReviewTokenCount: lastCleanupState.opaqueReviewTokens.length
+                    ...contextEvidence(lastCleanupState),
+                    pendingFixtures: fixtures.filter(fixture => lastCleanupState.trackedChanges
+                        .some(change => change.filePath === fixture.filePath)).map(fixture => fixture.relativePath)
                 }));
                 throw error;
             }
