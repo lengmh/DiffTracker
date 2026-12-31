@@ -10933,6 +10933,90 @@ test('ISSUE-66 sidebar confirms once, clears existing opaque and stable Unknown,
     assert.equal(pending(binary)?.reviewKind,'unknown'); assert.equal(tracker.getOriginalContent(binary),undefined);
 });
 
+test('ISSUE-66 duplicate binary observation keeps the sidebar confirmation valid', async () => {
+    const target = file('report.pdf');
+    fs.writeFileSync(target, Buffer.from([0, 1]));
+    listedFiles = [Uri.file(target)];
+    assert.equal(await tracker.resetBaselineToCurrentState(), true);
+    const current = Buffer.from([0, 2, 3]);
+    fs.writeFileSync(target, current);
+    await scan(target);
+    assert.equal(pending(target)?.reviewKind, 'opaque');
+    await withRealTextSettingToggle(async ({ toggle, choose, prompts, reports }) => {
+        choose(async (_title, _options, retire) => {
+            await scan(target); // A second notification for the same write.
+            return retire;
+        });
+        await toggle();
+        assert.equal(prompts.length, 1);
+        assert.ok(reports.some(message => message.includes('Stopped tracking 1 item')), reports.join('\n'));
+    });
+    assert.equal(pending(target), undefined);
+    assert.deepEqual(fs.readFileSync(target), current);
+});
+
+test('ISSUE-66 a duplicate change after binary creation does not invalidate cleanup', async () => {
+    const target = file('new.pdf'), bytes = Buffer.from([0, 1, 2]);
+    fs.writeFileSync(target, bytes);
+    await tracker.onExternalFileCreated(Uri.file(target));
+    const { candidates } = await tracker.previewUnsupportedReviewCleanup();
+    assert.equal(candidates.length, 1);
+    vscodeExcludes.onlyRecordReviewableText = true;
+    const updates = [];
+    const listener = tracker.onDidTrackChanges(event => updates.push(...event.changedFiles));
+    try { await scan(target); }
+    finally { listener.dispose(); }
+    assert.deepEqual(updates, [], 'the same file observation should not refresh the review');
+    const result = await tracker.retireUnsupportedReviews(candidates);
+    assert.equal(result.succeeded, 1, JSON.stringify(result.results));
+    assert.equal(pending(target), undefined);
+    assert.deepEqual(fs.readFileSync(target), bytes);
+});
+
+test('ISSUE-66 duplicate observation during preview still lists the pending binary', async () => {
+    const target = file('baseline.txt');
+    seed(target, 'original text', Buffer.from([65, 0, 66]));
+    await scan(target);
+    const reading = pause(target, 'read');
+    const preview = tracker.previewUnsupportedReviewCleanup();
+    try { await reading.entered; await scan(target); }
+    finally { reading.release(); }
+    const { candidates, unverified } = await preview;
+    assert.deepEqual(candidates.map(item => item.filePath), [target]);
+    assert.equal(unverified, 0);
+    assert.equal(tracker.getOriginalContent(target), 'original text');
+});
+
+for (const change of ['rewrite', 'identical replacement', 'lost and restored evidence']) {
+    test(`ISSUE-66 stale binary confirmation cannot discard a review after ${change}`, async () => {
+        const target = file('pending.bin'), initial = Buffer.from([0, 1, 2]);
+        seed(target, 'original text', initial);
+        await scan(target);
+        const { candidates } = await tracker.previewUnsupportedReviewCleanup();
+        assert.equal(candidates.length, 1);
+        vscodeExcludes.onlyRecordReviewableText = true;
+        if (change === 'rewrite') {
+            fs.writeFileSync(target, Buffer.from([0, 3, 4]));
+        } else if (change === 'identical replacement') {
+            const replacement = file('replacement.bin');
+            fs.writeFileSync(replacement, initial);
+            fs.renameSync(replacement, target);
+        } else {
+            faults.set(target, { read: error('NoPermissions') });
+            await scan(target);
+            assert.equal(pending(target)?.reviewKind, 'unknown');
+            faults.delete(target);
+        }
+        await scan(target);
+        assert.notStrictEqual(pending(target), candidates[0].review, 'the old review must be invalidated');
+        const result = await tracker.retireUnsupportedReviews(candidates);
+        assert.equal(result.results[0].status, 'conflict');
+        assert.equal(pending(target)?.reviewKind, 'opaque');
+        assert.equal(tracker.getOriginalContent(target), 'original text');
+        assert.deepEqual(fs.readFileSync(target), change === 'rewrite' ? Buffer.from([0, 3, 4]) : initial);
+    });
+}
+
 for (const decision of ['cancel','keep','changed','setting changed']) {
     test(`ISSUE-66 sidebar safely handles ${decision} while confirming`,async()=>{
         const p=file('prior-review'); fs.writeFileSync(p,Buffer.from([0,1]));

@@ -18,6 +18,7 @@
 - **Manage Monitoring Scope** shows the current step, elapsed time and available file counts. Coverage warnings offer actions to check or rebuild monitoring without clearing current reviews. If a file event interrupts the final check, the gap stays visible for another check. Save errors are still reported as failures.
 - The recorder now excludes project comments even when their storage folder is also open as a workspace root. Enabling project comments no longer invalidates the scan used to recognize unrelated files created while VS Code was closed.
 - In text-only mode, newly generated non-text files and short-lived placeholders are less likely to leave false pending entries. Existing reviews and genuinely unknown originals stay protected.
+- When you switch to text-only recording, duplicate notifications for an unchanged binary file no longer cancel your choice to stop tracking it. If the file changes or is replaced, its review stays pending.
 - SQLite now preserves a mandatory pause across a lost save confirmation or an archive rollback that leaves the session unchanged. If the extension cannot verify that it still owns the store, it reports the failure rather than writing over another window’s session.
 - If **Undo Last Revert** restores files but cannot confirm the history update, it reports the file results separately. Reload and check the saved state before retrying.
 
@@ -36,6 +37,7 @@
 - **管理监控范围** 显示当前阶段、耗时和可用的文件计数。可从告警直接检查或重建监听覆盖，不清除待审内容。文件变化打断最终核验时保留缺口，稍后可重查；真正的保存错误仍报告失败。
 - 把项目和批注目录同时作为工作区根打开时，录制仍排除受管批注。启用项目批注不再使无关文件的扫描记录失效，重启后仍可识别离线新增文件。
 - 仅记录可审阅文本时，减少新生成的非文本文件和短暂占位文件造成的误报。保留已有待审项和确实缺失原始内容的记录。
+- 切换到仅记录可审阅文本时，同一二进制文件的重复通知不再使“停止跟踪”的确认失效。确认期间文件被改写或替换，仍会保留待审项。
 - 如果监听覆盖无法保存而被迫暂停，SQLite 现在会在保存回执丢失或归档回滚未改变会话时保留暂停标记。如果无法确认当前窗口仍有写入权，扩展会报告失败，不会覆盖其他窗口的会话。
 - **恢复上次撤销** 已改回文件但未能确认历史记录时，分别报告文件结果和历史保存状态。请重新加载并核对后再决定是否重试。
 - **默认仍使用 JSON。** 如需用 SQLite 按文件保存，请先关闭打开同一工作区的其他窗口，在扩展宿主所在设备上启用 `diffTracker.useSQLiteStorage`，再重载窗口。每个库在工作区内复用相同正文。每个文件都要等两份副本确认，磁盘同步很慢时，小量保存和批量审阅仍可能较慢。

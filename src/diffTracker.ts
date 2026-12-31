@@ -1058,6 +1058,13 @@ export class DiffTracker {
     private readonly largeReminderInstances = new WeakMap<LargeFileReminderState, number>();
     private nextLargeReminderInstance = 1;
     private trackedChanges = new Map<string, FileDiff>();
+    private readonly opaqueObservations = new WeakMap<FileDiff, {
+        identity: fs.BigIntStats;
+        baseline?: OpaqueBaselineState;
+        classification: string;
+        epoch: number;
+        scopeRevision: string;
+    }>();
     // A file can produce two Unknown reviews within one millisecond. A local
     // instance sequence keeps their review tokens distinct without invalidating
     // other files' tokens or persisting transient UI identities.
@@ -10879,7 +10886,19 @@ export class DiffTracker {
         const previous = this.trackedChanges.get(filePath);
         const hadLineChanges = this.lineChanges.has(filePath);
 
-        this.setTrackedChange(filePath, {
+        // A duplicate observation must not invalidate the review shown in a cleanup prompt.
+        // Create and change events may describe the same addition differently:
+        // compare the observed classification, not the wording of the notification.
+        const stable = this.isStableUnsupportedState(state) && !!state.fingerprint;
+        const observed = previous && this.opaqueObservations.get(previous);
+        if (stable && previous && observed && observed.epoch === this.sessionEpoch &&
+            observed.scopeRevision === this.effectiveMonitoringScope.scopeRevision &&
+            observed.baseline === opaqueBaseline && previous.baselineExists === baselineExists &&
+            previous.originalContent === (textBaseline ?? '') && observed.classification === state.reason &&
+            this.currentStateMatchesOpaqueReview(previous, state) &&
+            this.sameStableObservedFileIdentity(filePath, observed.identity)) { return; }
+
+        const review: FileDiff = {
             filePath,
             fileName: displayFileName(filePath),
             originalContent: textBaseline ?? '',
@@ -10904,7 +10923,17 @@ export class DiffTracker {
                     : undefined,
             changes: [],
             timestamp: new Date()
-        });
+        };
+        if (stable) {
+            const identity = this.captureStableObservedFileIdentity(filePath);
+            if (identity) {
+                this.opaqueObservations.set(review, {
+                    identity, baseline: opaqueBaseline, classification: state.reason,
+                    epoch: this.sessionEpoch, scopeRevision: this.effectiveMonitoringScope.scopeRevision
+                });
+            }
+        }
+        this.setTrackedChange(filePath, review);
         this.lineChanges.delete(filePath);
         this.inlineViews.delete(filePath);
         this.invalidateChangeBlocksCache(filePath);
