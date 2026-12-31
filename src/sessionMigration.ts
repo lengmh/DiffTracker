@@ -59,6 +59,11 @@ export interface CleanupPreview {
     retained: string[];
 }
 export interface CleanupResult { removed: string[]; retained: string[] }
+export type CleanupAvailability = 'none' | 'restart' | 'preview';
+export type StorageProgress =
+    | { phase: 'inventory' | 'initialize' | 'archive' | 'session' | 'verify' | 'activate' }
+    | { phase: 'handoff' | 'cleanup'; completed: number; total: number };
+export type StorageReporter = (progress: StorageProgress) => void;
 type OpenMode = 'legacy' | 'import' | 'active';
 
 function requireSafe(value: unknown): asserts value {
@@ -330,8 +335,8 @@ export class SessionMigration {
     }
 
     public open(): OpenMode;
-    public open(parallel: true): OpenMode | Promise<OpenMode>;
-    public open(parallel = false): OpenMode | Promise<OpenMode> {
+    public open(parallel: true, report?: StorageReporter): OpenMode | Promise<OpenMode>;
+    public open(parallel = false, report?: StorageReporter): OpenMode | Promise<OpenMode> {
         this.checkOwner();
         const active = regularFile(this.current);
         const switching = regularFile(this.pending);
@@ -344,6 +349,7 @@ export class SessionMigration {
                 return 'legacy';
             }
             if (intents.some(name => regularFile(path.join(this.root, name)))) { return 'legacy'; }
+            report?.({ phase: 'inventory' });
             this.initial = this.inventory();
             return 'import';
         }
@@ -360,14 +366,15 @@ export class SessionMigration {
         if (parallel && active && !regularFile(this.failure)) {
             return SqliteSession.openActive(directory, this.identity).then(db => this.finishOpen(db, false));
         }
-        return this.finishOpen(new SqliteSession(directory, this.identity, false, !!active), !!switching);
+        if (switching) { report?.({ phase: 'verify' }); }
+        return this.finishOpen(new SqliteSession(directory, this.identity, false, !!active), !!switching, report);
     }
 
-    private finishOpen(db: SqliteSession, switching: boolean): 'active' {
+    private finishOpen(db: SqliteSession, switching: boolean, report?: StorageReporter): 'active' {
         this.db = db;
         if (switching) {
             this.db.read();
-            this.finishHandoff();
+            this.finishHandoff(report);
         }
         this.checkActive();
         // Before the archive decision, both databases still contain the
@@ -432,7 +439,8 @@ export class SessionMigration {
         return { raw, manifest };
     }
 
-    public migrate(input: LegacyImport): void {
+    public migrate(input: LegacyImport, report?: StorageReporter): void {
+        report?.({ phase: 'initialize' });
         requireSafe(this.initial && !this.db && !regularFile(this.current) && !regularFile(this.pending) &&
             !regularFile(this.activated) && !regularFile(this.activation) && isDeepStrictEqual(this.initial, this.inventory()));
         const source = input.session?.recovered ? names.lastGood : names.primary;
@@ -454,6 +462,7 @@ export class SessionMigration {
             const archiveSteps = input.archive ? 2 : 0;
             requireSafe(seq <= archiveSteps + Number(!!input.session));
             if (input.archive) {
+                report?.({ phase: 'archive' });
                 const archive = input.archive.state;
                 const operation = archive.version === 4 ? 'archive4' : 'archive5';
                 if (!seq) {
@@ -468,6 +477,7 @@ export class SessionMigration {
                 } else if (seq === 2) { requireSafe(prior?.op.startsWith('clear:') && !prior.header); }
             }
             if (input.session) {
+                report?.({ phase: 'session' });
                 const state = input.session.state;
                 const version = JSON.parse(readSmall(path.join(this.root, source), this.limits.maxPersistedBytes)
                     .replace(/^\uFEFF/, '')).version;
@@ -483,6 +493,7 @@ export class SessionMigration {
         } finally { candidate.close(); }
         // No activation or source change until both closed databases reopen
         // independently and the existing parser agrees with the source.
+        report?.({ phase: 'verify' });
         this.db = new SqliteSession(folder, identity, false, false, 'handoff');
         equivalent(this.db.read(), input.session?.state, this.limits);
         equivalent(this.db.readArchive(), input.archive?.state, this.limits);
@@ -493,7 +504,7 @@ export class SessionMigration {
         syncDirectory(this.home);
         this.manifest = manifest;
         this.identity = identity;
-        this.finishHandoff();
+        this.finishHandoff(report);
         this.checkActive();
     }
 
@@ -507,7 +518,7 @@ export class SessionMigration {
         return legacy;
     }
 
-    private finishHandoff(): void {
+    private finishHandoff(report?: StorageReporter): void {
         this.checkOwner();
         const legacy = this.legacyDirectory();
         const fence = fencePrefix + this.identity;
@@ -522,14 +533,20 @@ export class SessionMigration {
             syncDirectory(this.root);
         }
         requireSafe(readSmall(this.fence) === fence);
-        for (const expected of this.manifest!.files) {
+        const files = this.manifest!.files;
+        if (files.length) { report?.({ phase: 'handoff', completed: 0, total: files.length }); }
+        for (const [index, expected] of files.entries()) {
             const source = fingerprint(this.root, expected.name);
             const backup = fingerprint(legacy, expected.name);
-            if (backup) { requireSafe(!source && isDeepStrictEqual(backup, expected)); continue; }
-            requireSafe(isDeepStrictEqual(source, expected));
-            fs.renameSync(path.join(this.root, expected.name), path.join(legacy, expected.name));
-            requireSafe(isDeepStrictEqual(fingerprint(legacy, expected.name), expected));
+            if (backup) { requireSafe(!source && isDeepStrictEqual(backup, expected)); }
+            else {
+                requireSafe(isDeepStrictEqual(source, expected));
+                fs.renameSync(path.join(this.root, expected.name), path.join(legacy, expected.name));
+                requireSafe(isDeepStrictEqual(fingerprint(legacy, expected.name), expected));
+            }
+            report?.({ phase: 'handoff', completed: index + 1, total: files.length });
         }
+        report?.({ phase: 'activate' });
         syncDirectory(legacy);
         syncDirectory(this.root);
         this.checkLegacyClosed();
@@ -741,6 +758,15 @@ export class SessionMigration {
         return { files, retained, token: digest(JSON.stringify([this.identity, session.head, files, retained])) };
     }
 
+    // A display hint only. Never consume the one-time offer or run a full
+    // database/legacy fingerprint verification just to render a settings row.
+    public get cleanupAvailability(): CleanupAvailability {
+        if (!this.manifest?.files.length) { return 'none'; }
+        if (!this.verifiedRestart) { return 'restart'; }
+        const legacy = path.join(this.home, this.manifest.directory, 'legacy');
+        return this.manifest.files.some(file => fs.existsSync(path.join(legacy, file.name))) ? 'preview' : 'none';
+    }
+
     public canOffer(): boolean {
         return this.verifiedRestart && !!this.manifest?.files.length && !regularFile(path.join(this.home, 'cleanup-offered'));
     }
@@ -752,12 +778,12 @@ export class SessionMigration {
         return true;
     }
 
-    public cleanup(token: string, authorize: () => boolean): CleanupResult {
+    public cleanup(token: string, authorize: () => boolean, report?: StorageReporter): CleanupResult {
         const preview = this.preview();
         requireSafe(preview && preview.token === token && authorize());
         const removed: string[] = [];
         const retained = [...preview.retained];
-        for (const { name } of preview.files) {
+        for (const [index, { name }] of preview.files.entries()) {
             try {
                 this.checkActive();
                 requireSafe(!regularFile(this.failure));
@@ -767,6 +793,7 @@ export class SessionMigration {
                 fs.unlinkSync(path.join(directory, name));
                 removed.push(name);
             } catch { retained.push(name); }
+            report?.({ phase: 'cleanup', completed: index + 1, total: preview.files.length });
         }
         return { removed, retained };
     }

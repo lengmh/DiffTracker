@@ -19,6 +19,7 @@ import { createInlineDiffUri } from './utils/inlineDiffUri';
 import { GitContextEvent, GitContextMonitor, GitContextSnapshot } from './gitContext';
 import { MonitoringScopeController } from './monitoringScopeController';
 import { MonitoringNotifications } from './monitoringNotifications';
+import { ReviewStorage } from './reviewStorage';
 import { NativeReviewAdapter } from './nativeReviewAdapter';
 
 let diffTracker: DiffTracker;
@@ -98,7 +99,9 @@ export async function activate(context: vscode.ExtensionContext) {
     // immediately before committing a new review baseline.
     diffTracker.setGitContextProvider(() => gitContextMonitor?.isReady()
         ? gitContextMonitor.getVerifiedSnapshots() : undefined);
-    const restoreOutcome = await diffTracker.restorePersistedState();
+    const reviewStorage = new ReviewStorage(diffTracker, monitoringScopeController);
+    context.subscriptions.push(reviewStorage);
+    const restoreOutcome = await reviewStorage.trackRestore(report => diffTracker.restorePersistedState(report));
     if (diffTracker.isSqliteUnavailable()) {
         void vscode.window.showWarningMessage(t('SQLite is unavailable in this extension host. Unmigrated review data will continue to use JSON.'));
     }
@@ -108,7 +111,7 @@ export async function activate(context: vscode.ExtensionContext) {
     originalContentProvider = new OriginalContentProvider(diffTracker);
     inlineContentProvider = new InlineContentProvider(diffTracker);
     codeLensProvider = new DiffCodeLensProvider(diffTracker, decorationManager);
-    settingsTreeDataProvider = new SettingsTreeDataProvider(diffTracker);
+    settingsTreeDataProvider = new SettingsTreeDataProvider(diffTracker, reviewStorage);
     // A fresh workspace with no legacy Global rules can safely adopt the default
     // Rules scope before recording starts. Restored V1/V2/V3 sessions remain in
     // compatibility mode until the user explicitly migrates/applies them.
@@ -550,23 +553,36 @@ export async function activate(context: vscode.ExtensionContext) {
         })
     );
 
-    let cleanupInProgress = false;
     context.subscriptions.push(
         vscode.commands.registerCommand('diffTracker.cleanupLegacyReviewData', async () => {
-            if (cleanupInProgress || savedSessionRecoveryAction) { return false; }
-            cleanupInProgress = true;
+            const blocked = t('Cleanup requires a successful restart with both review databases verified and no pending recovery or scope changes.');
+            if (diffTracker.getReviewStorageStatus().backend === 'offline') {
+                void vscode.window.showWarningMessage(reviewStorage.snapshot().detail);
+                return false;
+            }
+            if (savedSessionRecoveryAction || monitoringScopeController.hasActiveScopeAction()) {
+                void vscode.window.showInformationMessage(blocked);
+                return false;
+            }
+            if (!reviewStorage.beginCleanup()) { return false; }
+            let summary = t('Cleanup could not be confirmed. Open the preview again to check the remaining files.');
             try {
                 const { sessionEpoch } = diffTracker.getMonitoringLifecycleStatus();
+                const version = monitoringScopeController.getRequestVersion();
+                const current = () => !savedSessionRecoveryAction && !monitoringScopeController.hasActiveScopeAction()
+                    && monitoringScopeController.getRequestVersion() === version;
                 const preview = await diffTracker.previewLegacyCleanup();
-                if (!preview || monitoringScopeController.hasActiveScopeAction()) {
-                    void vscode.window.showInformationMessage(t('Cleanup requires a successful restart with both review databases verified and no pending recovery or scope changes.'));
+                if (!preview || !current()) {
+                    summary = blocked;
+                    void vscode.window.showInformationMessage(summary);
                     return false;
                 }
                 const kept = preview.retained.length
                     ? tr`These copies will be kept because they could not be verified as migrated: ${preview.retained.join(', ')}`
                     : '';
                 if (!preview.files.length) {
-                    void vscode.window.showInformationMessage(kept || t('There are no legacy review copies to clean up in this workspace.'));
+                    summary = kept || t('There are no legacy review copies to clean up in this workspace.');
+                    void vscode.window.showInformationMessage(summary);
                     return false;
                 }
                 const bytes = preview.files.reduce((total, item) => total + item.bytes, 0);
@@ -577,16 +593,22 @@ export async function activate(context: vscode.ExtensionContext) {
                     t('Deleting these files removes the listed rollback copies for older versions. Current reviews, Undo, archives, comments and workspace files are preserved.')
                 ].filter(Boolean).join('\n\n');
                 const remove = t('Delete Listed Copies');
+                reviewStorage.awaitConfirmation();
                 const choice = await vscode.window.showWarningMessage(
                     t('Clean up legacy review data for this workspace?'),
                     { modal: true, detail }, t('Keep All Copies'), remove
                 );
-                if (choice !== remove) { return false; }
-                if (savedSessionRecoveryAction || monitoringScopeController.hasActiveScopeAction()) {
-                    throw new Error('Review action in progress');
+                if (choice !== remove) {
+                    summary = t('Cleanup canceled. All copies were kept.');
+                    return false;
                 }
-                const result = await diffTracker.cleanupLegacyCopies(preview.token, sessionEpoch);
-                const summary = tr`Deleted ${result.removed.length} legacy copies. Kept ${result.retained.length}.`;
+                if (!current()) { throw new Error('Review action in progress'); }
+                reviewStorage.reportCleanup({ phase: 'cleanup', completed: 0, total: preview.files.length });
+                const result = await diffTracker.cleanupLegacyCopies(preview.token, sessionEpoch, current, reviewStorage.reportCleanup);
+                const removedBytes = preview.files.reduce((sum, file) =>
+                    result.removed.includes(file.name) ? sum + file.bytes : sum, 0);
+                summary = tr`Deleted ${result.removed.length} legacy copies. Kept ${result.retained.length}.`
+                    + ' ' + tr`Removed file size: ${removedBytes.toLocaleString()} bytes.`;
                 if (result.retained.length) {
                     void vscode.window.showWarningMessage(
                         [summary, result.retained.join('\n'), t('Open the cleanup preview again to check the remaining files.')].join('\n')
@@ -594,9 +616,12 @@ export async function activate(context: vscode.ExtensionContext) {
                 } else { void vscode.window.showInformationMessage(summary); }
                 return result;
             } catch {
-                void vscode.window.showWarningMessage(t('Cleanup could not be confirmed. Open the preview again to check the remaining files.'));
+                if (diffTracker.getReviewStorageStatus().backend === 'offline') {
+                    summary = t('Cleanup could not be confirmed. Reload the window to check the remaining copies.');
+                }
+                void vscode.window.showWarningMessage(summary);
                 return false;
-            } finally { cleanupInProgress = false; }
+            } finally { reviewStorage.finishCleanup(summary); }
         }),
         vscode.commands.registerCommand('diffTracker.retrySavedSessionRecovery', async () => {
             if (savedSessionRecoveryAction) { return {status:'conflict',reason:'A saved review recovery action is already in progress.'}; }
@@ -628,7 +653,8 @@ export async function activate(context: vscode.ExtensionContext) {
                         return { status: 'conflict' };
                     }
                 }
-                const outcome = await diffTracker.retrySavedSessionRecovery(preview && { ...preview, current });
+                const outcome = await reviewStorage.trackRestore(report =>
+                    diffTracker.retrySavedSessionRecovery(preview && { ...preview, current }, report));
                 if (['restored','recovered','incomplete'].includes(outcome.status) && gitContextMonitor?.isReady()) {
                     diffTracker.reconcileRestoredGitContexts(gitContextMonitor.getSnapshots());
                 }
@@ -1496,7 +1522,7 @@ export async function activate(context: vscode.ExtensionContext) {
             );
             return undefined;
         }
-        return WatchExcludePanel.createOrShow(context.extensionUri, diffTracker, monitoringScopeController);
+        return WatchExcludePanel.createOrShow(context.extensionUri, diffTracker, monitoringScopeController, reviewStorage);
     };
 
     const excludeFromChanges = async (target: string, directory: boolean, requireCoverage: boolean) => {

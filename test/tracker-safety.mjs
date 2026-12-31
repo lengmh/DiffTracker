@@ -1017,6 +1017,41 @@ if (Module.isBuiltin('node:sqlite')) {
         });
     }
 
+    test('ISSUE-130 storage reports the active workspace, not the device preference or a same-host restart', async () => {
+        const { storage } = await legacyFixture();
+        await tracker.dispose();
+        for (const [mode, backend, cleanup] of [
+            ['existing', 'json', 'none'], ['sqlite', 'sqlite', 'restart'], ['existing', 'sqlite', 'restart']
+        ]) {
+            tracker = new DiffTracker(storage, mode);
+            assert.equal(await tracker.restorePersistedState(), 'restored');
+            assert.deepEqual(tracker.getReviewStorageStatus(), { backend, cleanup });
+            await tracker.dispose();
+        }
+    });
+
+    test('ISSUE-130 migration reports real import, verification and handoff counts only on the switching launch', async () => {
+        const { storage, target } = await legacyFixture();
+        const updates = [];
+        const result = await tracker.restorePersistedState(update => {
+            updates.push(update);
+            if (update.phase === 'archive') { throw new Error('UI closed'); }
+        });
+        assert.equal(result, 'restored');
+        assert.equal(tracker.getOriginalContent(target), 'original\n');
+        const phases = updates.map(update => update.phase);
+        assert.ok(phases.includes('archive') && phases.includes('session'), phases.join());
+        assert.ok(phases.indexOf('verify') > phases.indexOf('session'));
+        assert.ok(phases.indexOf('activate') > phases.indexOf('verify'));
+        assert.deepEqual(updates.filter(update => update.phase === 'handoff' && update.completed)
+            .map(update => [update.completed, update.total]), [[1, 3], [2, 3], [3, 3]]);
+        await tracker.dispose();
+        tracker = new DiffTracker(storage, 'sqlite');
+        const reopened = [];
+        assert.equal(await tracker.restorePersistedState(update => reopened.push(update)), 'restored');
+        assert.deepEqual(reopened, [], 'ordinary SQLite recovery is not a new JSON migration');
+    });
+
     test('SESSION-SQLITE disabling new migrations preserves JSON until opt-in and never reopens a stale copy', async () => {
         const { storage, target, primary } = await legacyFixture();
         await tracker.dispose();
@@ -2241,6 +2276,62 @@ if (Module.isBuiltin('node:sqlite')) {
             assert.equal(pending(target)?.currentContent, 'pending\n');
         });
     }
+
+    async function restartWithLegacyCopies() {
+        const fixture = await legacyFixture();
+        const { storage, primary, archive } = fixture;
+        inStorageProcess(storage, `
+            assert.equal(store.open(), 'import');
+            store.migrate(${JSON.stringify(legacyImport(primary, archive))});
+        `);
+        assert.equal(await tracker.restorePersistedState(), 'restored');
+        assert.deepEqual(tracker.getReviewStorageStatus(), { backend: 'sqlite', cleanup: 'preview' });
+        return fixture;
+    }
+
+    test('ISSUE-130 open storage views regain cleanup after Undo settles', async () => {
+        const { target } = await restartWithLegacyCopies();
+        assert.ok(succeeded(await tracker.revertFile(target)));
+        const published = [];
+        const subscription = tracker.onDidChangeLifecycleState(() => published.push(tracker.getReviewStorageStatus().cleanup));
+        try {
+            assert.equal((await tracker.undoLastRevert()).succeeded, 1);
+            assert.equal(published.at(-1), 'preview', 'the final published state must not leave both views busy');
+            assert.equal(tracker.getOriginalContent(target), 'original\n');
+        } finally { subscription.dispose(); }
+    });
+
+    test('ISSUE-130 a lost storage worker disables cleanup until the workspace is reopened', async () => {
+        await restartWithLegacyCopies();
+        const published = [];
+        const subscription = tracker.onDidChangeLifecycleState(() => published.push(tracker.getReviewStorageStatus()));
+        try {
+            // Lose the real worker at the process boundary while a view is open.
+            await tracker.sessionStore.worker.worker.terminate();
+            assert.deepEqual(tracker.getReviewStorageStatus(), { backend: 'offline', cleanup: 'none' });
+            assert.deepEqual(published.at(-1), { backend: 'offline', cleanup: 'none' });
+            assert.equal(await tracker.previewLegacyCleanup(), undefined);
+        } finally { subscription.dispose(); }
+    });
+
+    test('ISSUE-130 cleanup after a host restart reports the verified copies and respects late scope changes', async () => {
+        const { target } = await restartWithLegacyCopies();
+        const { sessionEpoch } = tracker.getMonitoringLifecycleStatus();
+        const preview = await tracker.previewLegacyCleanup();
+        assert.equal(preview.files.length, 3);
+        const updates = [];
+        await assert.rejects(tracker.cleanupLegacyCopies(preview.token, sessionEpoch, () => false));
+        assert.deepEqual(await tracker.previewLegacyCleanup(), preview);
+        const result = await tracker.cleanupLegacyCopies(preview.token, sessionEpoch, () => true, update => {
+            updates.push(update);
+            if (update.completed === 1) { throw new Error('closed panel'); }
+        });
+        assert.deepEqual(result.removed.sort(), preview.files.map(item => item.name).sort());
+        assert.deepEqual(updates.filter(event => event.phase === 'cleanup').map(event => [event.completed, event.total]),
+            [[1, 3], [2, 3], [3, 3]]);
+        assert.deepEqual(tracker.getReviewStorageStatus(), { backend: 'sqlite', cleanup: 'none' });
+        assert.equal(tracker.getOriginalContent(target), 'original\n');
+    });
 
     test('SESSION-SQLITE cleanup waits for restart, rejects stale consent, reports partial failure and preserves live recovery', async () => {
         const { storage, target, primary, backup } = await legacyFixture();

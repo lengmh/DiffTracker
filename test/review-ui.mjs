@@ -42,7 +42,7 @@ function harness(change = { filePath, fileName: 'empty.m', originalContent: '', 
                     webview: {
                         postMessage: value => messages.push(value),
                         asWebviewUri: uri => uri, cspSource: 'test-source',
-                        onDidReceiveMessage: () => ({ dispose() {} })
+                        onDidReceiveMessage: listener => { panel.receive = listener; return { dispose() {} }; }
                     }
                 };
                 state.createdPanels.push(panel);
@@ -203,6 +203,103 @@ async function test(name, fn) {
     count++;
     console.log(`PASS ${name}`);
 }
+
+function reviewStorageHarness() {
+    const h = harness();
+    const notices = [];
+    let status = { backend: 'json', cleanup: 'none' };
+    let busy = false;
+    const changed = new h.vscode.EventEmitter();
+    h.tracker.getReviewStorageStatus = () => status;
+    h.tracker.isSqliteUnavailable = () => false;
+    const scope = { onDidChangeStatus: changed.event, hasActiveScopeAction: () => busy };
+    h.vscode.window.showInformationMessage = async message => { notices.push(message); };
+    h.vscode.workspace.getConfiguration = () => ({
+        get: (key, fallback) => h.state.configuration[key] ?? fallback,
+        update: async (key, value, target) => {
+            h.state.updates.push([key, value, target]);
+            h.state.configuration[key] = value;
+        }
+    });
+    const { ReviewStorage } = h.load('reviewStorage.ts');
+    const storage = new ReviewStorage(h.tracker, scope);
+    return { ...h, storage, notices, change(next, pending = false) { status = next; busy = pending; changed.fire(); } };
+}
+
+await test('ISSUE-130 the SQLite preference writes only the device setting and never claims the workspace switched', async () => {
+    const { storage, state, change, notices, commands } = reviewStorageHarness();
+    assert.equal(storage.snapshot().enabled, false);
+    await Promise.all([storage.setEnabled(true), storage.setEnabled(true)]);
+    assert.deepEqual(state.updates, [['useSQLiteStorage', true, 1]]);
+    assert.match(notices[0], /reload/i);
+    assert.equal(storage.snapshot().backend, 'JSON');
+    assert.match(storage.snapshot().detail, /reload/i);
+    change({ backend: 'sqlite', cleanup: 'restart' });
+    assert.equal(storage.snapshot().canClean, false);
+    assert.match(storage.snapshot().detail, /restart/i);
+    await storage.setEnabled(false);
+    change({ backend: 'sqlite', cleanup: 'preview' });
+    assert.equal(storage.snapshot().backend, 'SQLite');
+    assert.equal(storage.snapshot().canClean, true);
+    change({ backend: 'sqlite', cleanup: 'preview' }, true);
+    assert.equal(storage.snapshot().canClean, false);
+    change({ backend: 'blocked', cleanup: 'none' });
+    assert.equal(storage.snapshot().canClean, false);
+    assert.deepEqual(commands, [], 'changing preferences does not reload a window or start cleanup');
+    storage.dispose();
+});
+
+await test('ISSUE-130 startup migration is visible before any view opens and stays busy until restoration settles', async () => {
+    const { storage, vscode, change } = reviewStorageHarness();
+    const messages = [];
+    let closed = 0;
+    vscode.ProgressLocation = { Notification: 15 };
+    vscode.window.withProgress = async (options, task) => {
+        assert.equal(options.location, 15);
+        assert.equal(options.cancellable, false);
+        await task({ report: update => messages.push(update.message) });
+        closed++;
+    };
+    await storage.trackRestore(async report => {
+        report({ phase: 'inventory' });
+        assert.equal(storage.snapshot().canToggle, false);
+        assert.match(messages.at(-1), /JSON/);
+        report({ phase: 'handoff', completed: 2, total: 3 });
+        assert.match(messages.at(-1), /2\s*\/\s*3/);
+        assert.equal(storage.snapshot().progress.completed, 2);
+        report({ phase: 'activate' });
+        assert.equal(closed, 0);
+        assert.equal(storage.snapshot().progress.total, undefined);
+        change({ backend: 'sqlite', cleanup: 'restart' });
+        return 'restored';
+    });
+    assert.equal(closed, 1);
+    assert.equal(storage.snapshot().progress, undefined);
+    assert.match(storage.snapshot().result, /SQLite/);
+    await storage.trackRestore(async () => 'restored');
+    assert.equal(closed, 1, 'regular recovery has no migration notification');
+    storage.dispose();
+});
+
+await test('ISSUE-130 an unavailable notification cannot interrupt cleanup or lock the storage views', async () => {
+    const { storage, vscode, change } = reviewStorageHarness();
+    change({ backend: 'sqlite', cleanup: 'preview' });
+    vscode.ProgressLocation = { Notification: 15 };
+    try {
+        for (const notify of [
+            () => { throw new Error('notification unavailable'); },
+            (_options, task) => task({ report() { throw new Error('closed notification'); } })
+        ]) {
+            vscode.window.withProgress = notify;
+            assert.equal(storage.beginCleanup(), true);
+            storage.awaitConfirmation();
+            assert.match(storage.snapshot().progress.message, /confirmation/i);
+            storage.finishCleanup('Canceled');
+            assert.equal(storage.snapshot().canClean, true);
+            assert.match(storage.snapshot().result, /Canceled/);
+        }
+    } finally { storage.dispose(); }
+});
 
 await test('ISSUE-101 renderer receives real final newlines on open, refresh and draft preview', () => {
     const change = { filePath, fileName: 'empty.m', originalContent: 'base\r\n', currentContent: 'edited\n', reviewKind: 'text' };
@@ -1445,6 +1542,7 @@ function scopeEditorScriptHarness(onPost = () => undefined, savedState) {
     let persisted = savedState;
     const createElement = () => ({value:'',textContent:'',disabled:false,checked:false,children:[],listeners:{},
         replaceChildren(){this.children=[];},append(child){this.children.push(child);},
+        removeAttribute(name){delete this[name];},
         addEventListener(event,handler){this.listeners[event]=handler;}});
     const element = id => {
         if (!elements.has(id)) { elements.set(id,createElement()); }
@@ -1589,6 +1687,46 @@ await test('scope editor primary action freezes one version and only its matchin
 
 // Run the production activation statements for scope commands unchanged. The
 // controller and panel are real; only the VS Code host and tracker are stubs.
+function storageControls(h) {
+    const changed = new h.vscode.EventEmitter();
+    let state = {version: 1, enabled: false, canToggle: true, canClean: false,
+        backend: 'SQLite', detail: 'Restart to verify the migrated session.'};
+    const publish = update => {
+        state = {...state, ...update, version: state.version + 1};
+        changed.fire();
+    };
+    return {snapshot: () => state, onDidChange: changed.event, publish,
+        setEnabled: async enabled => publish({enabled})};
+}
+
+await test('ISSUE-130 sidebar separates the device SQLite preference from workspace storage and cleanup availability', async () => {
+    const h = harness(), storage = storageControls(h);
+    const tree = new (h.load('settingsTreeView.ts').SettingsTreeDataProvider)(h.tracker, storage);
+    const group = tree.getChildren().find(item => item.label === 'Storage');
+    assert.ok(group, 'Storage group must be visible in Settings');
+    const items = () => tree.getChildren(group);
+    const toggle = () => items().find(item => item.settingKey === 'useSQLiteStorage');
+    const cleanup = () => items().find(item => item.label.includes('JSON'));
+    assert.equal(toggle().description, 'Off');
+    assert.match(toggle().label, /SQLite.*device/i);
+    assert.equal(toggle().command.command, 'diffTracker.toggleSetting');
+    assert.ok(items().some(item => /workspace/i.test(item.label) && item.description === 'SQLite'));
+    assert.equal(cleanup().command, undefined);
+    assert.match(cleanup().tooltip, /Restart/);
+    let refreshed = false;
+    tree.onDidChangeTreeData(() => { refreshed = true; });
+    await tree.toggleSetting(...toggle().command.arguments);
+    assert.equal(refreshed, true);
+    assert.equal(toggle().description, 'On');
+    assert.deepEqual(h.state.updates, []);
+    storage.publish({canToggle: false, canClean: true, detail: ''});
+    assert.equal(cleanup().command.command, 'diffTracker.cleanupLegacyReviewData');
+    assert.equal(toggle().command, undefined);
+    await tree.toggleSetting('useSQLiteStorage');
+    assert.equal(toggle().description, 'On');
+    tree.dispose();
+});
+
 function monitoringScopeCommandHarness() {
     const h = coverageExclusionHarness();
     const callbacks = new Map();
@@ -1632,6 +1770,7 @@ function monitoringScopeCommandHarness() {
         compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
     }).outputText, {
         ...englishL10n, fs, vscode: h.vscode, WatchExcludePanel, diffTracker: h.tracker,
+        reviewStorage: storageControls(h),
         monitoringScopeController: h.controller,
         context: { extensionUri: { fsPath: '/extension' }, subscriptions: [] },
         settingsTreeDataProvider: { refresh() {} }
@@ -1640,22 +1779,145 @@ function monitoringScopeCommandHarness() {
 }
 
 function connectScopeEditor(h) {
-    const panel=h.WatchExcludePanel.currentPanel;
+    const view = h.state.createdPanels.at(-1);
     const waiting=[];
     let ui,lastAction;
-    h.state.createdPanels.at(-1).webview.postMessage=message=>{
+    view.webview.postMessage=message=>{
         h.messages.push(message);
         if(ui)ui.receive(message);else waiting.push(message);
         return true;
     };
     ui=scopeEditorScriptHarness(message=>{
-        const action=panel.handleMessage(message);
+        const action=view.receive(message);
+        if (['setStorageEnabled', 'cleanupLegacyReviewData'].includes(message.command)) lastAction=action;
         if(['saveAndApply','saveRequest','restoreEffective','discardDraft','reviewConflict','apply','completeLegacyMigration'].includes(message.command))lastAction=action;
         return action;
     });
     waiting.forEach(message=>ui.receive(message));
     return {...ui,action:()=>lastAction};
 }
+
+function openStorageEditor() {
+    const h = monitoringScopeCommandHarness(), storage = storageControls(h);
+    const panel = h.WatchExcludePanel.createOrShow({fsPath: '/extension'}, h.tracker, h.controller, storage);
+    const view = h.state.createdPanels.at(-1), ui = connectScopeEditor(h);
+    return {h, storage, panel, view, ui};
+}
+
+await test('ISSUE-130 scope editor shows independent storage status on load and on returning to the tab', () => {
+    const {storage, panel, view, ui} = openStorageEditor();
+    assert.match(view.webview.html, /<legend>Storage<\/legend>/);
+    assert.match(view.webview.html, /Use SQLite \(device\)/);
+    assert.match(view.webview.html, /Clean Up Legacy JSON…/);
+    const toggle = ui.elements.get('storage-enabled'), clean = ui.elements.get('storage-cleanup');
+    assert.equal(toggle.checked, false);
+    assert.equal(toggle.disabled, false);
+    assert.equal(clean.disabled, true);
+    assert.equal(ui.elements.get('storage-backend').textContent, 'SQLite');
+    assert.match(ui.elements.get('storage-detail').textContent, /Restart/);
+    ui.input('includes', '[unfinished draft');
+    const draft = ui.state();
+    view.webview.postMessage = () => false;
+    storage.publish({enabled: true, canClean: true, detail: 'Recovery verified.'});
+    view.webview.postMessage = message => { ui.receive(message); return true; };
+    view.visible = true;
+    view.viewStateListener({webviewPanel: view});
+    assert.equal(toggle.checked, true);
+    assert.equal(clean.disabled, false);
+    assert.equal(ui.elements.get('storage-detail').textContent, 'Recovery verified.');
+    assert.deepEqual(ui.state(), draft);
+    panel.dispose();
+});
+
+await test('ISSUE-130 storage toggle respects cancellation and permission changes without saving the draft', async () => {
+    const {h, storage, panel, view, ui} = openStorageEditor();
+    ui.input('excludes', '[draft');
+    const draft = ui.state(), toggle = ui.elements.get('storage-enabled');
+    const confirmation = deferred(), setEnabled = storage.setEnabled;
+    storage.setEnabled = async () => confirmation.promise;
+    ui.toggle('storage-enabled', true);
+    assert.equal(toggle.disabled, true, 'wait for a confirmed preference');
+    const action = ui.action();
+    confirmation.resolve();
+    await action;
+    assert.equal(toggle.disabled, false);
+    assert.equal(toggle.checked, false);
+    storage.setEnabled = setEnabled;
+    ui.toggle('storage-enabled', true);
+    await ui.action();
+    assert.equal(toggle.checked, true);
+    assert.equal(storage.snapshot().enabled, true);
+    assert.equal(ui.elements.get('storage-backend').textContent, 'SQLite');
+    storage.publish({canToggle: false, detail: 'Access denied.'});
+    assert.equal(toggle.disabled, true);
+    await view.receive({command: 'setStorageEnabled', enabled: false, version: storage.snapshot().version});
+    assert.equal(storage.snapshot().enabled, true);
+    assert.deepEqual(h.state.updates, []);
+    assert.deepEqual(ui.state(), draft);
+    panel.dispose();
+});
+
+await test('ISSUE-130 JSON cleanup opens only the existing preview, once, while the user decides', async () => {
+    const {h, storage, panel, view, ui} = openStorageEditor();
+    const clean = ui.elements.get('storage-cleanup');
+    ui.input('includes', '[unfinished');
+    const draft = ui.state(), migration = ui.elements.get('migration-status').textContent;
+    const request = () => ({command: 'cleanupLegacyReviewData', version: storage.snapshot().version});
+    const old = request();
+    await view.receive(old);
+    assert.deepEqual(h.commands, [], 'disabled action cannot be forced');
+    storage.publish({canClean: true, detail: ''});
+    await view.receive(old);
+    assert.deepEqual(h.commands, [], 'stale action cannot start cleanup');
+    const confirmation = deferred();
+    h.state.gate = confirmation.promise;
+    ui.click('storage-cleanup');
+    const action = ui.action();
+    assert.equal(clean.disabled, true);
+    assert.equal(ui.elements.get('storage-enabled').disabled, true);
+    await view.receive({...request(), commandId: 'diffTracker.clearDiffs'});
+    assert.deepEqual(h.commands, [['diffTracker.cleanupLegacyReviewData']]);
+    confirmation.resolve();
+    await action;
+    assert.equal(clean.disabled, false);
+    assert.deepEqual(ui.state(), draft);
+    assert.equal(ui.elements.get('migration-status').textContent, migration);
+    assert.deepEqual(h.state.updates, []);
+    panel.dispose();
+});
+
+await test('ISSUE-130 storage progress and results cannot replace scope drafts, legacy migration or newer storage status', () => {
+    const {storage, panel, view, ui} = openStorageEditor();
+    ui.receive({command: 'scopeStatus', requestVersion: 'base', migration: {reason: 'Review legacy watch rules.'}});
+    ui.input('excludes', '[invalid draft');
+    const draft = ui.state(), scope = ui.elements.get('status').textContent;
+    storage.publish({canToggle: false, canClean: false,
+        progress: {message: 'Verifying <copies>', elapsedMs: 62000, completed: 2, total: 5}});
+    const progress = ui.elements.get('storage-progress');
+    assert.ok(progress, 'storage has its own progress indicator');
+    assert.match(view.webview.html, /id="storage-progress"/);
+    assert.match(progress.textContent, /Verifying <copies>.*2\s*\/\s*5.*1:02/);
+    const bar = ui.elements.get('storage-progress-bar');
+    assert.ok(bar && !bar.hidden, 'show a progress bar for the active storage operation');
+    assert.equal(bar.value, 2);
+    assert.equal(bar.max, 5);
+    assert.equal(ui.elements.get('storage-enabled').disabled, true);
+    const stale = storage.snapshot();
+    storage.publish({progress: {message: 'Finishing', elapsedMs: 63000}});
+    assert.match(progress.textContent, /Finishing.*1:03/);
+    assert.doesNotMatch(progress.textContent, /%|2\s*\/\s*5/);
+    assert.equal(bar.value, undefined, 'unknown totals return to indeterminate progress');
+    storage.publish({progress: undefined, result: 'Cancelled. Kept <all> copies.', canToggle: true});
+    ui.receive({command: 'storageStatus', state: stale});
+    assert.equal(progress.textContent, '');
+    assert.equal(bar.hidden, true);
+    assert.equal(ui.elements.get('storage-result').textContent, 'Cancelled. Kept <all> copies.');
+    assert.equal(ui.elements.get('storage-enabled').disabled, false);
+    assert.equal(ui.elements.get('migration-status').textContent, 'Review legacy watch rules.');
+    assert.equal(ui.elements.get('status').textContent, scope);
+    assert.deepEqual(ui.state(), draft);
+    panel.dispose();
+});
 
 await test('ISSUE-71 visible cache preferences are separate from an unsaved monitoring draft', async () => {
     const h = monitoringScopeCommandHarness();
@@ -2899,9 +3161,6 @@ function commandHarness(options={}) {
         if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'reportBatch') {
             helpers.push(`const ${node.getText(source)};`);
         }
-        if (ts.isVariableDeclaration(node) && node.name.getText(source)==='cleanupInProgress') {
-            helpers.push(`let ${node.getText(source)};`);
-        }
         if (ts.isFunctionDeclaration(node) && node.name?.text==='offerLegacyReviewCleanup') { helpers.push(node.getText(source)); }
         if(ts.isVariableDeclaration(node)&&['startRecordingAfterPrechecks','reviewSavedSessionRecovery','startRecordingFlow','stopRecordingFlow'].includes(node.name.getText(source)))helpers.push(`const ${node.getText(source)};`);
         if(ts.isFunctionDeclaration(node)&&['extractFilePath','extractIsDeleted','getDefaultOpenMode','isDeletedReview'].includes(node.name?.text))helpers.push(node.getText(source));
@@ -2955,9 +3214,14 @@ function commandHarness(options={}) {
         offerLegacyCleanup:async()=>state.offerCleanup,
         previewLegacyCleanup:async()=>state.cleanupPreview,
         undoLastRevert:async()=>state.undoResult,
-        cleanupLegacyCopies:async(token,epoch)=>{
+        cleanupLegacyCopies:async(token,epoch,current,report)=>{
             state.cleanupCalls??=[];state.cleanupCalls.push({token,epoch});
             if (state.stalePreview) { throw new Error('changed preview'); }
+            if (current && !current()) { throw new Error('changed scope'); }
+            report?.({phase:'cleanup',completed:1,total:state.cleanupPreview.files.length});
+            await state.cleanupGate;
+            if (state.workerExit) { state.offline = true; throw new Error('worker exited'); }
+            if (state.lostCleanupReceipt) { throw new Error('unconfirmed cleanup'); }
             return state.cleanupResult;
         },
         stopRecording:()=>{state.recording=false;state.sessionEpoch=(state.sessionEpoch??1)+1;},
@@ -2977,6 +3241,18 @@ function commandHarness(options={}) {
         settingsTreeDataProvider:{refresh(){}},refreshChangesTree:()=>{},decorationManager:{clearAllDecorations:()=>{}},
         setRecordingContext:value=>{state.archiveEvents.push('setRecordingContext');state.recordingContexts.push(value);},
         gitContextMonitor,refreshReview:()=>{state.archiveEvents.push('refresh');state.reviewRefreshes++;},console};
+    const ui = harness();
+    const progress = state.storageProgress = [];
+    ui.vscode.ProgressLocation = {Notification: 15};
+    ui.vscode.window.withProgress = async (options, task) => {
+        await task({report: update => progress.push(update.message)});
+        progress.push('closed');
+    };
+    sandbox.monitoringScopeController.onDidChangeStatus = new ui.vscode.EventEmitter().event;
+    tracker.getReviewStorageStatus = () => state.offline
+        ? {backend:'offline',cleanup:'none'} : {backend:'sqlite',cleanup:'preview'};
+    sandbox.reviewStorage = new (ui.load('reviewStorage.ts').ReviewStorage)(tracker, sandbox.monitoringScopeController);
+    state.storageSnapshot = () => sandbox.reviewStorage.snapshot();
     vm.createContext(sandbox);
     vm.runInContext(ts.transpileModule(`${helpers.join('\n')}globalThis.callbacks={${callbacks.join(',')}};`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,sandbox);
     return {state,Uri,offerCleanup:()=>vm.runInContext('offerLegacyReviewCleanup()',sandbox),startFlow:()=>vm.runInContext('startRecordingFlow()',sandbox),stopFlow:()=>vm.runInContext('stopRecordingFlow()',sandbox),startRecording:()=>vm.runInContext('startRecordingAfterPrechecks()',sandbox),registeredCommands:callbacks.map(callback=>JSON.parse(callback.slice(0,callback.indexOf(':')))),run:(name,...args)=>sandbox.callbacks[name](...args)};
@@ -3001,6 +3277,48 @@ await test('Undo command keeps actual file counts and warns once about unconfirm
     assert.match(h.state.warnings[1], /Restored 1 file\(s\); 1 not completed\./);
     assert.ok(h.state.warnings[1].includes(issue));
     assert.ok(h.state.warnings[1].includes('other.txt: File changed'));
+});
+
+await test('ISSUE-130 cleanup progress does not acknowledge the last file before the worker receipt', async () => {
+    const command = 'diffTracker.cleanupLegacyReviewData';
+    let release;
+    const cleanupGate = new Promise(resolve => { release = resolve; });
+    const {run, state} = commandHarness({
+        cleanupPreview:{token:'approved',files:[{name:'old.json',bytes:77}],retained:[]},
+        cleanupAnswer:'Delete Listed Copies', cleanupResult:{removed:['old.json'],retained:[]},
+        cleanupGate, lostCleanupReceipt:true
+    });
+    const operation = run(command);
+    await new Promise(resolve => setImmediate(resolve));
+    try {
+        assert.match(state.storageProgress[0], /checking|verifying/i);
+        assert.match(state.storageProgress.at(-1), /1\s*\/\s*1/);
+        assert.equal(state.storageSnapshot().canClean, false);
+        assert.equal(state.storageSnapshot().result, undefined);
+        assert.equal(await run(command), false);
+    } finally { release(); }
+    assert.equal(await operation, false);
+    assert.equal(state.storageProgress.at(-1), 'closed');
+    assert.match(state.storageSnapshot().result, /not be confirmed/);
+    assert.equal(state.storageSnapshot().canClean, true);
+    state.lostCleanupReceipt = false;
+    assert.equal(await run(command), state.cleanupResult);
+    assert.match(state.storageSnapshot().result, /Deleted 1.*77 bytes/);
+    state.onCleanupConfirmation = () => { state.requestVersion = 'changed'; };
+    assert.equal(await run(command), false);
+    assert.equal(state.cleanupCalls.length, 2, 'a changed request invalidates the previous confirmation');
+});
+
+await test('ISSUE-130 worker loss during cleanup directs users to reload, not to retry a dead worker', async () => {
+    const {run,state}=commandHarness({
+        cleanupPreview:{token:'approved',files:[{name:'old.json',bytes:77}],retained:[]},
+        cleanupAnswer:'Delete Listed Copies',workerExit:true
+    });
+    assert.equal(await run('diffTracker.cleanupLegacyReviewData'),false);
+    assert.equal(state.storageSnapshot().canClean,false);
+    assert.match(state.storageSnapshot().detail,/reload/i);
+    assert.match(state.storageSnapshot().result,/reload/i);
+    assert.match(state.warnings.at(-1),/reload/i);
 });
 
 await test('legacy cleanup uses the same opted-in preview from the notification and command palette',async()=>{

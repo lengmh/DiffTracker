@@ -7,7 +7,7 @@ import { isFileNotFound, type SessionBackup, type WriteOptions } from './jsonSes
 import { WorkspaceSessionStore } from './workspaceSessionStore';
 import type { SessionHeader } from './sessionChanges';
 import type { SessionRows } from './sessionProjection';
-import type { CleanupPreview, CleanupResult, RepairPreview } from './sessionMigration';
+import type { CleanupAvailability, CleanupPreview, CleanupResult, RepairPreview, StorageReporter } from './sessionMigration';
 import {
     CoverageGapEvidence, CoverageGapRecord, LargeFileObservation, LargeFileReminderState, OpaqueBaselineState,
     PersistedCoverageGapRecord, PersistedFileState, PersistedRevertItem, PersistedRevertRecord,
@@ -724,6 +724,11 @@ export class DiffTracker {
                 // A→B→A must not revive a write that already observed B. Only
                 // re-enable future actions after the in-flight action has settled.
                 this.revalidatePausedGitContexts();
+                // A save can notify the UI while Undo still owns the recovery
+                // queue. Publish again only for stores that can offer cleanup.
+                if (this.sessionStore.cleanupAvailability === 'preview' && !this.disposed) {
+                    this._onDidChangeLifecycleState.fire();
+                }
             }
         });
         this.recoveryActionQueue = operation.then(() => undefined, () => undefined);
@@ -1160,7 +1165,7 @@ export class DiffTracker {
             maxPersistedBytes: this.maxPersistedBytes
         }),
         parse: raw => this.parsePersistedState(raw)
-    });
+    }, () => this._onDidChangeLifecycleState.fire());
     // Nested restore discovery may request a durability barrier. During staging
     // those requests belong to the enclosing transaction's final publication.
     private archiveRestoreStaging = false;
@@ -1299,7 +1304,7 @@ export class DiffTracker {
         );
     }
 
-    public async restorePersistedState(): Promise<RestoreOutcome> {
+    public async restorePersistedState(report?: StorageReporter): Promise<RestoreOutcome> {
         if (this.disposed || this.baselineTransaction?.sqlitePublishing || this.sqliteCoveragePause) { return 'blocked'; }
         const epoch = this.advanceEpoch();
         this.storageLoaded = false;
@@ -1307,7 +1312,7 @@ export class DiffTracker {
         this.restoringEpoch = epoch;
         try {
             if (this.storageMode !== 'json') {
-                await this.sessionStore.initialize(this.storageMode === 'sqlite');
+                await this.sessionStore.initialize(this.storageMode === 'sqlite', report);
                 if (!this.isCurrentEpoch(epoch)) { return 'blocked'; }
             }
             const keepInterrupted = await this.sessionStore.readIntent('keep');
@@ -1355,7 +1360,7 @@ export class DiffTracker {
                 if (this.storageMode === 'sqlite') {
                     // Only the original recovery procedure may consume a
                     // legacy rollback intent. Inventory its resolved result.
-                    await this.sessionStore.initialize(true);
+                    await this.sessionStore.initialize(true, report);
                     if (this.sessionStore.incremental) {
                         const resumed = await this.sessionStore.load();
                         if (resumed.kind === 'blocked' || resumed.kind === 'absent') {
@@ -7857,8 +7862,24 @@ export class DiffTracker {
 
     public isSqliteUnavailable(): boolean { return this.sessionStore.driverUnavailable; }
 
+    public getReviewStorageStatus(): {
+        backend: 'json' | 'sqlite' | 'unavailable' | 'blocked' | 'offline';
+        cleanup: CleanupAvailability | 'busy';
+    } {
+        if (this.storageUri?.scheme !== 'file') { return { backend: 'unavailable', cleanup: 'none' }; }
+        if (this.sessionStore.workerLost) { return { backend: 'offline', cleanup: 'none' }; }
+        if (this.recoveryBlocked || this.sessionStore.blocked || !this.storageLoaded) {
+            return { backend: 'blocked', cleanup: 'none' };
+        }
+        if (!this.sessionStore.incremental) { return { backend: 'json', cleanup: 'none' }; }
+        const cleanup = this.sessionStore.cleanupAvailability;
+        if (cleanup !== 'preview') { return { backend: 'sqlite', cleanup }; }
+        if (!this.cleanupRestored) { return { backend: 'sqlite', cleanup: 'restart' }; }
+        return { backend: 'sqlite', cleanup: this.cleanupAllowed() && !this.recoveryActionRunning ? 'preview' : 'busy' };
+    }
+
     private cleanupAllowed(): boolean {
-        return this.cleanupRestored && !this.disposed && !this.recoveryBlocked && !this.persistenceFailed &&
+        return this.cleanupRestored && !this.sessionStore.workerLost && !this.disposed && !this.recoveryBlocked && !this.persistenceFailed &&
             !this.savedSessionRetryActive && !this.archiveRestoreTask && !this.baselineTransaction &&
             !this.baselineBuilding && this.activeScopeApplications === 0 && this.restoringEpoch === undefined;
     }
@@ -7874,12 +7895,14 @@ export class DiffTracker {
         return this.cleanupAllowed() && this.isCurrentEpoch(epoch) ? preview : undefined;
     }
 
-    public cleanupLegacyCopies(token: string, epoch: number): Promise<CleanupResult> {
-        const current = () => this.isCurrentEpoch(epoch) && this.cleanupAllowed();
+    public cleanupLegacyCopies(
+        token: string, epoch: number, scopeCurrent: () => boolean = () => true, report?: StorageReporter
+    ): Promise<CleanupResult> {
+        const current = () => this.isCurrentEpoch(epoch) && this.cleanupAllowed() && scopeCurrent();
         return this.queueRecoveryAction(async () => {
             await this.persistStateWriteQueue;
             if (!current()) { throw new Error('Saved review changed during confirmation'); }
-            return this.sessionStore.cleanup(token, current);
+            return this.sessionStore.cleanup(token, current, report);
         });
     }
 
@@ -7898,7 +7921,8 @@ export class DiffTracker {
     }
 
     public retrySavedSessionRecovery(
-        repair?: { token: string; epoch: number; current: () => boolean }
+        repair?: { token: string; epoch: number; current: () => boolean },
+        report?: StorageReporter
     ): Promise<SavedSessionRecoveryRetryResult> {
         const status = this.getMonitoringLifecycleStatus();
         if (!status.recoveryBlocked || status.disposed || status.recoveryRequiresReload || status.recoveryRetryActive ||
@@ -7925,7 +7949,7 @@ export class DiffTracker {
                     return {status:'conflict' as const,reason:'Saved review recovery was superseded by a recording lifecycle change.'};
                 }
             }
-            const restoration = this.restorePersistedState();
+            const restoration = this.restorePersistedState(report);
             const restoreEpoch = this.sessionEpoch;
             const outcome = await restoration;
             if (!this.isCurrentEpoch(restoreEpoch)) {

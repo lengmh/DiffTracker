@@ -374,8 +374,11 @@ for(const scenario of ['delayed','immediate','unavailable','recovered','incomple
     const calls=[];let callback,pending=false,releaseStart;const starting=new Promise(resolve=>{releaseStart=resolve;});
     const restored=scenario==='recovered'||scenario==='incomplete'?scenario:'restored';
     const optIn=scenario==='recovered'||scenario==='immediate';
+    const messages=[];
     const sandbox={ ...englishL10n, context:{subscriptions:[],storageUri:undefined,workspaceState:{get:()=>undefined,update:async()=>{}}},runningExtensionTests:true,
-        vscode:{workspace:{getConfiguration(section){
+        vscode:{EventEmitter:Emitter,ProgressLocation:{Notification:15},
+            window:{withProgress:(_options,task)=>task({report:update=>messages.push(update.message)})},
+            workspace:{onDidChangeConfiguration:new Emitter().event,getConfiguration(section){
             assert.equal(section,'diffTracker');
             return {get(key,fallback){
                 assert.equal(key,'useSQLiteStorage');
@@ -384,6 +387,7 @@ for(const scenario of ['delayed','immediate','unavailable','recovered','incomple
             }};
         }}},
         MonitoringScopeController:class {
+            onDidChangeStatus=new Emitter().event;
             constructor(){}
             reconcileRequestedScope(){}
         },
@@ -397,7 +401,12 @@ for(const scenario of ['delayed','immediate','unavailable','recovered','incomple
             setMonitoringNoticeHandler(handler){assert.equal(typeof handler,'function');}
             setGitContextProvider(provider){assert.equal(provider(),undefined);this.provider=provider;}
             setGitContextPending(value){pending=value;calls.push(value?'pause':'release');}
-            async restorePersistedState(){assert.equal(pending,true);return restored;}
+            getReviewStorageStatus(){return {backend:optIn?'sqlite':'json',cleanup:'none'};}
+            async restorePersistedState(report){
+                assert.equal(pending,true);
+                if(optIn)report?.({phase:'inventory'});
+                return restored;
+            }
             getIsRecording(){return scenario!=='stopped';}
             reconcileRestoredGitContexts(){assert.equal(pending,true);calls.push('reconcile');}
         },
@@ -408,11 +417,18 @@ for(const scenario of ['delayed','immediate','unavailable','recovered','incomple
             isReady(){return scenario==='immediate';}
             getSnapshots(){return [];}
         }};
+    const storageModule={exports:{}};
+    vm.runInNewContext(fs.readFileSync(new URL('../out/reviewStorage.js',import.meta.url),'utf8'),{
+        module:storageModule,exports:storageModule.exports,setTimeout,clearTimeout,
+        require:name=>name==='vscode'?sandbox.vscode:name==='./l10n'?englishL10n:require(name)
+    });
+    sandbox.ReviewStorage=storageModule.exports.ReviewStorage;
     const code=`(async()=>{let diffTracker,gitContextMonitor;${statements.slice(servicesStart,restoreEnd+1).map(n=>n.getText(source)).join('\n')}
 ${handler.join('\n')}
 ${statements.slice(monitorStart,monitorEnd).map(n=>n.getText(source)).join('\n')}})()`;
     vm.createContext(sandbox);const running=vm.runInContext(ts.transpileModule(code,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,sandbox);
     await Promise.resolve();await Promise.resolve();assert.equal(pending,true);releaseStart();await running;
+    assert.equal(messages.some(value=>value.includes('JSON')),optIn,'migration progress during activation');
     if(scenario==='immediate'){assert.deepEqual(calls,['pause','reconcile','release']);}
     else if(scenario==='unavailable'){assert.deepEqual(calls,['pause','release']);}
     else {assert.equal(pending,true);callback({kind:'ready',contexts:[]});assert.deepEqual(calls,['pause','reconcile','release']);}

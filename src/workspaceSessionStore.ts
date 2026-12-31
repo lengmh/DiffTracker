@@ -6,7 +6,8 @@ import { Worker } from 'node:worker_threads';
 import { JsonSessionStore, type SessionStoreContext, type WriteOptions } from './jsonSessionStore';
 import type { SessionHeader } from './sessionChanges';
 import { fencePrefix, hasSwitchTrace, names, storeDirectory } from './sessionFiles';
-import type { CleanupPreview, CleanupResult, CoverageOwner, LegacyImport, RepairPreview } from './sessionMigration';
+import type { CleanupAvailability, CleanupPreview, CleanupResult, CoverageOwner, LegacyImport, RepairPreview,
+    StorageProgress, StorageReporter } from './sessionMigration';
 import { SessionProjection, type SessionRows } from './sessionProjection';
 import { monotonicMs } from './sessionRecovery';
 import type { StorageRequest } from './sessionWorker';
@@ -17,6 +18,7 @@ interface PendingRequest {
     resolve(value: unknown): void;
     reject(error: Error): void;
     authorize?: () => boolean;
+    report?: StorageReporter;
     error?: Error;
 }
 
@@ -28,12 +30,17 @@ class StorageWorker {
     private readonly exited: Promise<void>;
     private grantedHead?: string;
 
-    public constructor(private readonly root: string, private readonly context: SessionStoreContext) {
+    public get stopped(): boolean { return !!this.failure; }
+
+    public constructor(
+        private readonly root: string, private readonly context: SessionStoreContext, onStopped?: () => void
+    ) {
         this.worker = new Worker(path.join(__dirname, 'sessionWorker.js'), {
             workerData: { root, limits: context.limits() }, execArgv: []
         });
-        this.worker.on('message', ({ id, ready, expiresAt, operation, value, error }: {
-            id: number; ready?: Int32Array; expiresAt?: number; operation?: string; value?: unknown; error?: string
+        this.worker.on('message', ({ id, ready, expiresAt, operation, value, error, progress }: {
+            id: number; ready?: Int32Array; expiresAt?: number; operation?: string; value?: unknown; error?: string;
+            progress?: StorageProgress
         }) => {
             const pending = this.requests.get(id);
             if (ready) {
@@ -53,14 +60,20 @@ class StorageWorker {
                 return;
             }
             if (!pending) { return; }
+            if (progress) {
+                try { pending.report?.(progress); } catch { /* a closed view must not interrupt storage */ }
+                return;
+            }
             this.requests.delete(id);
             if (error || pending.error) { pending.reject(pending.error ?? new Error(error)); }
             else { pending.resolve(value); }
         });
         const fail = (error: Error) => {
-            this.failure ??= error;
+            if (this.failure) { return; }
+            this.failure = error;
             for (const request of this.requests.values()) { request.reject(error); }
             this.requests.clear();
+            onStopped?.();
         };
         this.worker.on('error', fail);
         this.exited = new Promise(resolve => this.worker.once('exit', () => {
@@ -69,7 +82,7 @@ class StorageWorker {
         }));
     }
 
-    public request<T>(request: StorageRequest, authorize?: () => boolean): Promise<T> {
+    public request<T>(request: StorageRequest, authorize?: () => boolean, report?: StorageReporter): Promise<T> {
         if (this.failure) { return Promise.reject(this.failure); }
         if (request.type === 'save' || request.type === 'archive' || request.type === 'discard') {
             // Archive uses an ownership check rather than a host decision gate.
@@ -77,7 +90,7 @@ class StorageWorker {
         }
         const id = ++this.sequence;
         return new Promise<T>((resolve, reject) => {
-            this.requests.set(id, { resolve: value => resolve(value as T), reject, authorize });
+            this.requests.set(id, { resolve: value => resolve(value as T), reject, authorize, report });
             try { this.worker.postMessage({ request, id }); }
             catch (error) { this.requests.delete(id); reject(error); }
         });
@@ -111,11 +124,18 @@ export class WorkspaceSessionStore extends JsonSessionStore {
     private coverageOwner?: CoverageOwner;
     private unavailable = false;
     private unsupported = false;
+    private legacyCopies: CleanupAvailability = 'none';
+    public constructor(context: SessionStoreContext, private readonly onStorageStopped?: () => void) {
+        super(context);
+    }
+
+    public get workerLost(): boolean { return this.incremental && !!this.worker?.stopped; }
+    public get cleanupAvailability(): CleanupAvailability { return this.legacyCopies; }
     public get incremental(): boolean { return !!this.projection; }
     public get blocked(): boolean { return this.unavailable; }
     public get driverUnavailable(): boolean { return this.unsupported; }
 
-    public async initialize(migrate: boolean): Promise<void> {
+    public async initialize(migrate: boolean, report?: StorageReporter): Promise<void> {
         const uri = this.context.storageUri();
         if (uri?.scheme !== 'file') { return; }
         await this.close();
@@ -136,8 +156,11 @@ export class WorkspaceSessionStore extends JsonSessionStore {
             }
             if (!migrate) { this.unavailable = false; return; }
         }
-        const worker = this.worker = new StorageWorker(uri.fsPath, this.context);
-        const mode = await worker.request<'legacy' | 'import' | 'active' | 'unsupported'>({ type: 'open' });
+        const worker = new StorageWorker(uri.fsPath, this.context, () => {
+            if (worker === this.worker && this.incremental) { this.onStorageStopped?.(); }
+        });
+        this.worker = worker;
+        const mode = await worker.request<'legacy' | 'import' | 'active' | 'unsupported'>({ type: 'open' }, undefined, report);
         if (selected && mode !== 'active') { throw new Error('Missing SQLite activation record'); }
         if (mode === 'legacy' || mode === 'unsupported' || (mode === 'import' && !migrate)) {
             // Existing interrupted operations must run through the old
@@ -160,7 +183,7 @@ export class WorkspaceSessionStore extends JsonSessionStore {
                 },
                 archive: archive.kind === 'valid' ? { state: archive.state, digest: archive.digest } : undefined
             };
-            await worker.request({ type: 'migrate', input });
+            await worker.request({ type: 'migrate', input }, undefined, report);
         }
         this.projection = new SessionProjection();
         this.unavailable = false;
@@ -171,6 +194,7 @@ export class WorkspaceSessionStore extends JsonSessionStore {
         this.unavailable = true;
         this.worker = undefined;
         this.projection = undefined;
+        this.legacyCopies = 'none';
         this.head = undefined;
         this.coverageOwner = undefined;
         await worker?.close();
@@ -180,8 +204,10 @@ export class WorkspaceSessionStore extends JsonSessionStore {
         if (this.unavailable) { throw new Error('Review storage is unavailable'); }
         if (!this.incremental) { return super.load(); }
         const result = await this.worker!.request<{
-            saved?: SavedSession; head: string; incomplete: boolean; recovered: boolean; owner: CoverageOwner
+            saved?: SavedSession; head: string; incomplete: boolean; recovered: boolean; owner: CoverageOwner;
+            cleanup: CleanupAvailability
         }>({ type: 'load' });
+        this.legacyCopies = result.cleanup;
         const { saved, recovered, incomplete, head } = result;
         this.coverageOwner = result.owner;
         this.head = head;
@@ -324,10 +350,14 @@ export class WorkspaceSessionStore extends JsonSessionStore {
     }
     public async previewCleanup(): Promise<CleanupPreview | undefined> {
         if (!this.incremental || this.unavailable) { return undefined; }
-        return this.worker!.request({ type: 'preview' });
+        const preview = await this.worker!.request<CleanupPreview | undefined>({ type: 'preview' });
+        if (preview && !preview.files.length && !preview.retained.length) { this.legacyCopies = 'none'; }
+        return preview;
     }
-    public async cleanup(token: string, current: () => boolean): Promise<CleanupResult> {
+    public async cleanup(token: string, current: () => boolean, report?: StorageReporter): Promise<CleanupResult> {
         if (!this.incremental || this.unavailable) { throw new Error('Review storage is unavailable'); }
-        return this.worker!.request({ type: 'cleanup', token }, current);
+        const result = await this.worker!.request<CleanupResult>({ type: 'cleanup', token }, current, report);
+        if (!result.retained.length) { this.legacyCopies = 'none'; }
+        return result;
     }
 }

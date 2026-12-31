@@ -14,6 +14,54 @@
   const status = document.getElementById('status');
   const testInput = document.getElementById('test-path');
   const testResult = document.getElementById('test-result');
+  const storageEnabled = document.getElementById('storage-enabled');
+  const storageCleanup = document.getElementById('storage-cleanup');
+  const storageBar = document.getElementById('storage-progress-bar');
+  let storageState;
+  let storageReceivedAt;
+  const renderStorageProgress = () => {
+    const progress = storageState?.progress;
+    storageBar.hidden = !progress;
+    if (progress && Number.isFinite(progress.completed) && progress.total > 0) {
+      storageBar.max = progress.total;
+      storageBar.value = progress.completed;
+    } else {
+      storageBar.removeAttribute('value');
+    }
+    const parts = [];
+    if (progress) {
+      if (progress.message) parts.push(progress.message);
+      if (Number.isFinite(progress.completed)) {
+        parts.push(Number.isFinite(progress.total) ? `${progress.completed} / ${progress.total}` : progress.completed);
+      }
+      const elapsed = progress.elapsedMs + Math.max(0, Date.now() - storageReceivedAt);
+      parts.push(t('Elapsed') + ' ' + elapsedText(elapsed));
+    }
+    document.getElementById('storage-progress').textContent = parts.join(' · ');
+  };
+  const renderStorage = (state, pending) => {
+    if (!Number.isSafeInteger(state?.version) || state.version < storageState?.version) return;
+    storageState = state;
+    storageReceivedAt = Date.now();
+    storageEnabled.checked = state.enabled;
+    storageEnabled.disabled = pending || !state.canToggle;
+    storageCleanup.disabled = pending || !state.canClean;
+    document.getElementById('storage-backend').textContent = state.backend;
+    document.getElementById('storage-detail').textContent = state.detail;
+    renderStorageProgress();
+    document.getElementById('storage-result').textContent = state.result || '';
+  };
+  storageEnabled.addEventListener('change', () => {
+    if (!storageState || storageEnabled.disabled) return;
+    const enabled = storageEnabled.checked;
+    renderStorage(storageState, true);
+    vscode.postMessage({command: 'setStorageEnabled', enabled, version: storageState.version});
+  });
+  storageCleanup.addEventListener('click', () => {
+    if (!storageState || storageCleanup.disabled) return;
+    renderStorage(storageState, true);
+    vscode.postMessage({command: 'cleanupLegacyReviewData', version: storageState.version});
+  });
   const saved = vscode.getState?.();
   let dirty = saved?.dirty === true;
   let initialized = dirty;
@@ -87,7 +135,10 @@
   };
   // The elapsed clock is local to the Webview and never polls the filesystem
   // or extension host. Display the real last phase even while the host waits.
-  if(typeof setInterval==='function')setInterval(()=>{if(operationProgress?.active)renderProgress();},1000);
+  if (typeof setInterval === 'function') setInterval(() => {
+    if (operationProgress?.active) renderProgress();
+    if (storageState?.progress) renderStorageProgress();
+  }, 1000);
 
   const updateLifecycleControls = () => {
     const blocked=!!(lifecycle?.blocker || lifecycle?.settingsWritePending || lifecycle?.scopeActionPending || lifecycle?.controllerDisposed);
@@ -255,6 +306,10 @@
 
   window.addEventListener('message', event => {
     const message = event.data;
+    if (message.command === 'storageStatus') {
+      renderStorage(message.state, message.busy);
+      return;
+    }
     if (message.command === 'lockDraft') {
       const ready = !busy && initialized;
       if (ready) {leaseId=message.leaseId;setBusy(true);}
