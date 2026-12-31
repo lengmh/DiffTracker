@@ -17,7 +17,7 @@ const anchor = captureAnchor(text, text.indexOf('研究'), text.indexOf('\r\n下
 
 async function fixture(t) {
     const root = await mkdtemp(path.join(tmpdir(), 'review-comments-'));
-    t.after(() => rm(root, { recursive: true, force: true }));
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: process.platform === 'win32' ? 5 : 0, retryDelay: 250 }));
     const directory = path.join(root, 'comments');
     const store = new ReviewCommentStore(directory);
     const create = (body = '请具体说明') => store.create(root, '章节/一.tex', anchor, body);
