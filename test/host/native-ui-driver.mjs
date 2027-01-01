@@ -306,39 +306,26 @@ function inspectWorkbench(request) {
         const workbenches=all('.monaco-workbench').filter(visible);
         result.hoverWorkbenchThemes=workbenches.map(element=>[...element.classList].filter(name=>
             ['vs','vs-dark','hc-black','hc-light'].includes(name)));
-        // VS Code's syntax renderer emits real spans separated by BR nodes.
-        // Read the rendered source, not the provider's Markdown string.
-        const blocks=all('.monaco-hover .monaco-tokenized-source, .workbench-hover-container .monaco-tokenized-source')
-            .filter(visible);
-        result.hoverCodeBlocks=blocks.map(block=>{
-            const rows=[{text:'',tokens:[]}];
-            for(const node of block.childNodes){
-                if(node.nodeName==='BR'){rows.push({text:'',tokens:[]});continue;}
-                const row=rows.at(-1), value=node.textContent||'';
-                row.text+=value;
-                if(node.nodeType===1&&visible(node)){
-                    row.tokens.push({text:value,color:getComputedStyle(node).color,
-                        tokenClass:String(node.className)});
-                }
-            }
-            while(rows.length>1&&!rows.at(-1).text){rows.pop();}
-            return rows;
-        });
-        const matches=result.hoverCodeBlocks.filter(rows=>rows.length===2&&rows[0].text==='- alpha=old'&&rows[1].text==='+ alpha=NEW');
+        // Both emphasized values must be inside the displayed rows, not in a
+        // separate summary, another provider's tooltip or a hidden element.
+        const matches=all('.monaco-hover span, .workbench-hover-container span').filter(element=>
+            visible(element)&&element.innerText.startsWith('- alpha=old')&&element.parentElement.innerText.includes('\n+ alpha=NEW'));
         result.hoverMatches=matches.length;
         if(matches.length===1){
-            const rows=matches[0];
-            const removed=rows[0].tokens.find(token=>token.text.includes('alpha=old'));
-            const added=rows[1].tokens.find(token=>token.text.includes('alpha=NEW'));
-            // Read emphasized inline code from the same visible native hover,
-            // never from the syntax tokens or another provider's tooltip.
-            const block=blocks[result.hoverCodeBlocks.indexOf(rows)];
-            const hover=block.closest('.monaco-hover, .workbench-hover-container');
-            const changedFragments=[...hover.querySelectorAll('strong code')]
-                .filter(element=>visible(element)&&!block.contains(element))
-                .map(element=>element.textContent);
-            result.renderedDiff={rows:rows.map(row=>row.text),removedColor:removed?.color,addedColor:added?.color,
-                removedToken:removed?.tokenClass,addedToken:added?.tokenClass,changedFragments};
+            const block=matches[0].parentElement;
+            const rows=[...block.querySelectorAll(':scope > span')].filter(visible);
+            const words=rows.map(row=>row.querySelector(':scope > span > strong'));
+            if(rows.length===2&&words.every(word=>word&&visible(word))){
+                result.renderedDiff={
+                    rows:rows.map(row=>row.innerText),
+                    embeddedElements:block.querySelectorAll('a,img,em,code').length,
+                    horizontalOverflow:block.scrollWidth>block.clientWidth+1,
+                    rowBackgrounds:rows.map(row=>getComputedStyle(row).backgroundColor),
+                    wordBackgrounds:words.map(word=>getComputedStyle(word.parentElement).backgroundColor),
+                    changedFragments:words.map(word=>word.innerText),
+                    emphasized:words.every((word,i)=>Number(getComputedStyle(word).fontWeight)>Number(getComputedStyle(rows[i]).fontWeight))
+                };
+            }
         }
     }
     if (request.kind === 'monitoring-notice') {
@@ -579,12 +566,11 @@ export async function runNativeUiDriver(portText, operation, argument) {
             return {operation,locale,mode,title:before.nativeHeading,toolbar:before.nativeToolbar,tooltip,menu};
         }
         if (operation === 'rendered-diff-hover') {
-            const state=await until('visible colored diff rows and emphasized old and new hover fragments',async()=>{
+            const state=await until('visible diff rows with in-place old and new highlights',async()=>{
                 const value=await inspect('rendered-diff-hover');
                 const diff=value.renderedDiff;
                 return value.hoverWorkbenchThemes.some(themes=>themes.includes(argument))&&value.hoverMatches===1&&
-                    diff?.removedColor&&diff.addedColor&&diff.removedColor!==diff.addedColor&&
-                    diff.changedFragments.length===2&&diff.changedFragments[0]==='old'&&diff.changedFragments[1]==='NEW'
+                    diff?.emphasized&&diff.changedFragments[0]==='old'&&diff.changedFragments[1]==='NEW'
                     ?value:undefined;
             });
             return {operation,theme:argument,...state.renderedDiff};
