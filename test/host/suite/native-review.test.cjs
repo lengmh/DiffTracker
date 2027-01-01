@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { promisify } = require('node:util');
 const vscode = require('vscode');
+const { observeScopePublication, workspaceFixtureSettings } = require('../scope-publication-probe.cjs');
 
 const A = 'native-a.txt', B = 'native-b.txt';
 const KEYS = 'native-webview-keys.txt';
@@ -36,10 +37,6 @@ module.exports = async function nativeReviewCheckpoint() {
     const state = () => vscode.commands.executeCommand('diffTracker._testState');
     const original = name => vscode.commands.executeCommand('diffTracker._testOriginalContent', uri(name).fsPath);
     const run = (command, ...args) => vscode.commands.executeCommand(`diffTracker.nativeReview.${command}`, ...args);
-    const config = vscode.workspace.getConfiguration('diffTracker');
-    const previousOpenMode = config.inspect('defaultOpenMode')?.workspaceValue;
-    const previousQuickDiff = config.inspect('nativeQuickDiff')?.workspaceValue;
-    const previousReveal = config.inspect('autoRevealNextChange')?.workspaceValue;
     const until = async (description, predicate, timeout = 10_000) => {
         const end = Math.min(deadline, Date.now() + timeout);
         while (Date.now() < end) {
@@ -138,11 +135,21 @@ module.exports = async function nativeReviewCheckpoint() {
     }
     console.log('Native Review menu fixture:', JSON.stringify({ version: vscode.version,
         titleBarStyle: windowConfig.get('titleBarStyle'), menuStyle: windowConfig.get('menuStyle') }));
-    assert.equal(config.get('defaultOpenMode'), 'webview', 'factory open mode remains Webview');
-    assert.equal(config.get('nativeQuickDiff'), false, 'native Quick Diff is opt-in');
+    const defaults = vscode.workspace.getConfiguration('diffTracker');
+    assert.equal(defaults.get('defaultOpenMode'), 'webview', 'factory open mode remains Webview');
+    assert.equal(defaults.get('nativeQuickDiff'), false, 'native Quick Diff is opt-in');
     assert.equal(await original(A), BASE_A);
     assert.equal(await original(B), BASE_B);
 
+    // Hover, CodeLens and Native Review all write the same .code-workspace
+    // file. Sequence fixture writes as in the scope suite and fail on any
+    // folder change, even if the original roots are subsequently restored.
+    const publication = observeScopePublication(vscode);
+    const fixtureSettings = workspaceFixtureSettings(vscode, publication);
+    const config = fixtureSettings.configuration('diffTracker');
+    const previousOpenMode = config.inspect('defaultOpenMode')?.workspaceValue;
+    const previousQuickDiff = config.inspect('nativeQuickDiff')?.workspaceValue;
+    const previousReveal = config.inspect('autoRevealNextChange')?.workspaceValue;
     let scenarioFailure;
     try {
         // Actual Webview keyboard acceptance runs before the Native snapshot
@@ -258,8 +265,8 @@ module.exports = async function nativeReviewCheckpoint() {
         // separately, while edits, save, focus and Ctrl+Z run in this Host.
         const { WebviewDiffPanel } = require('../../../out/webviewDiffPanel.js');
         const panel = WebviewDiffPanel.currentPanel;
-        const files = () => vscode.workspace.getConfiguration('files', uri(A));
-        const trim = files().inspect('trimTrailingWhitespace')?.workspaceValue;
+        const files = fixtureSettings.configuration('files');
+        const trim = files.inspect('trimTrailingWhitespace')?.workspaceValue;
         const sourceA = await vscode.workspace.openTextDocument(uri(A));
         const trailing = CURRENT_A.replace('beta value=NEW', 'beta value=NEW   ');
         const replaceA = async text => {
@@ -271,8 +278,8 @@ module.exports = async function nativeReviewCheckpoint() {
         };
         const spaced = await replaceA(trailing);
         try {
-            await files().update('trimTrailingWhitespace', true, vscode.ConfigurationTarget.Workspace);
-            assert.equal(files().get('trimTrailingWhitespace'), true);
+            await files.update('trimTrailingWhitespace', true, vscode.ConfigurationTarget.Workspace);
+            assert.equal(vscode.workspace.getConfiguration('files', uri(A)).get('trimTrailingWhitespace'), true);
             const blocks = panel.diffTracker.getChangeBlocks(uri(A).fsPath);
             assert.equal(blocks.length, 2);
             const refused = await panel.diffTracker.revertBlock(uri(A).fsPath, blocks[0].blockId, spaced.token);
@@ -283,7 +290,7 @@ module.exports = async function nativeReviewCheckpoint() {
             assert.deepEqual((await review(A, trailing)).token, spaced.token);
             assert.equal(read(B), CURRENT_B);
         } finally {
-            await files().update('trimTrailingWhitespace', trim, vscode.ConfigurationTarget.Workspace);
+            await files.update('trimTrailingWhitespace', trim, vscode.ConfigurationTarget.Workspace);
         }
         assert.deepEqual((await replaceA(CURRENT_A)).token, firstA.token);
         console.log('PASS HOST-NATIVE block Revert refuses save settings that would trim another block');
@@ -723,6 +730,7 @@ module.exports = async function nativeReviewCheckpoint() {
             await config.update('defaultOpenMode', previousOpenMode, vscode.ConfigurationTarget.Workspace);
             await config.update('autoRevealNextChange', previousReveal, vscode.ConfigurationTarget.Workspace);
             await config.update('nativeQuickDiff', previousQuickDiff, vscode.ConfigurationTarget.Workspace);
+            await fixtureSettings.assertSettled();
             await vscode.commands.executeCommand('workbench.action.closeAllEditors');
             await vscode.commands.executeCommand('notifications.clearAll');
             assert.equal((await state()).isRecording, false, 'isolated Native phase must exit while stopped');
@@ -756,6 +764,9 @@ module.exports = async function nativeReviewCheckpoint() {
                 console.error('Native Review cleanup diagnostics failed:', diagnosticError.stack || diagnosticError);
             }
             if (!scenarioFailure) { throw cleanupError; }
+        } finally {
+            fixtureSettings.dispose();
+            publication.finish();
         }
     }
 };
