@@ -66,7 +66,9 @@ try{
         const profile=path.join(root,locale);
         const workspace=path.join(profile,'workspace'), userData=path.join(profile,'user-data'), extensions=path.join(profile,'extensions');
         mkdirSync(workspace,{recursive:true});mkdirSync(path.join(userData,'User'),{recursive:true});mkdirSync(extensions);
-        writeFileSync(path.join(workspace,'observed.txt'),'header\nalpha=old\nseparator one\nbeta=old\nseparator two\ngamma=old\nfooter\n');
+        const literal='`literal` <em>source</em> [note](command:demo) ![image](fixture.png)';
+        const first=`alpha=old; ${literal} ${'A paragraph that must fit the Hover. '.repeat(4).trim()}`;
+        writeFileSync(path.join(workspace,'observed.txt'),`header\n${first}\nseparator one\nbeta=old\nseparator two\ngamma=old\nfooter\n`);
         writeFileSync(path.join(userData,'User','settings.json'),JSON.stringify({
             'extensions.autoUpdate':'off','extensions.autoCheckUpdates':false,'update.mode':'none',
             'window.restoreWindows':'none','workbench.startupEditor':'none','workbench.enableExperiments':false

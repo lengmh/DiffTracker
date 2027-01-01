@@ -90,16 +90,15 @@ exports.run = async()=>{
         assert.equal(document.getText(),after);
         assert.equal(fs.readFileSync(uri.fsPath,'utf8'),after);
         const hover=await vscode.commands.executeCommand('vscode.executeHoverProvider',uri,new vscode.Position(1,0));
-        const markdown=hover.flatMap(item=>item.contents).find(item=>item.value?.includes('\x60\x60\x60diff'));
+        const markdown=hover.flatMap(item=>item.contents).find(item=>item.value?.includes('diffEditor-removedLineBackground'));
         assert.ok(markdown);
-        assert.match(markdown.value,/- alpha=old\n\+ alpha=NEW/);
+        const expectedRows=['- '+before.split('\n')[1],'+ '+after.split('\n')[1]];
+        const text=markdown.value.replace(/<br>/g,'\n').replace(/<[^>]*>/g,'').replace(/&lt;/g,'<').replace(/&gt;/g,'>');
+        assert.equal(text,expectedRows.join('\n'));
         assert.notEqual(markdown.isTrusted,true);
-        assert.ok(markdown.value.includes('**`old`** → **`NEW`**'),markdown.value);
-        assert.notEqual(markdown.supportHtml,true);
+        assert.match(markdown.value,/removedTextBackground.*<strong>old<\/strong>.*insertedTextBackground.*<strong>NEW<\/strong>/);
         results.push({sourceNavigation:lenses.map(lens=>lens.command.title),hover:true});
-        // The provider assertion above cannot prove that the workbench
-        // actually tokenizes and displays the Markdown diff. Drive the
-        // existing editor Hover command in the real installed profile.
+        // Read the native Hover's computed backgrounds and emphasis, not just its Markdown.
         if(!zh){
             const themes=[
                 {id:'Light+',kind:vscode.ColorThemeKind.Light,css:'vs'},
@@ -125,9 +124,18 @@ exports.run = async()=>{
                         process.env.DT_NATIVE_UI_DRIVER,process.env.DT_NATIVE_CDP_PORT,'rendered-diff-hover',theme.css
                     ],{timeout:25_000,maxBuffer:1024*1024});
                     const evidence=JSON.parse(stdout);
-                    assert.deepEqual(evidence.rows,['- alpha=old','+ alpha=NEW']);
-                    assert.ok(evidence.removedColor&&evidence.addedColor&&evidence.removedColor!==evidence.addedColor);
+                    assert.deepEqual(evidence.rows,expectedRows);
+                    assert.equal(evidence.embeddedElements,0,'source markup must stay literal');
+                    assert.equal(evidence.horizontalOverflow,false,'long prose must fit the native Hover');
                     assert.deepEqual(evidence.changedFragments,['old','NEW']);
+                    assert.equal(evidence.emphasized,true);
+                    // High contrast themes may intentionally leave diff fills transparent.
+                    if(theme.kind!==vscode.ColorThemeKind.HighContrast){
+                        for(const [removed,added] of [evidence.rowBackgrounds,evidence.wordBackgrounds]){
+                            assert.ok(removed&&added&&removed!==added);
+                            assert.ok(![removed,added].includes('rgba(0, 0, 0, 0)'));
+                        }
+                    }
                     assert.equal(evidence.theme,theme.css);
                     rendered.push({id:theme.id,...evidence});
                     await vscode.commands.executeCommand('editor.action.hideHover');
@@ -139,8 +147,7 @@ exports.run = async()=>{
             assert.equal(document.getText(),after);
             assert.equal(fs.readFileSync(uri.fsPath,'utf8'),after);
             results.push({renderedDiffHover:rendered});
-            console.log('PASS HOST ISSUE-107 visible syntax-highlighted diff Hover in light/dark/high contrast themes',JSON.stringify(rendered));
-            console.log('PASS HOST ISSUE-129 visible emphasized old and new fragments in all three Hover themes');
+            console.log('PASS HOST ISSUE-132 visible in-place diff Hover in light/dark/high contrast themes',JSON.stringify(rendered));
         }
     }finally{await vscode.commands.executeCommand('diffTracker.stopRecording');}
     // The localized Manage button is exercised in the actual production

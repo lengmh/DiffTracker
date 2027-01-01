@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.2
+
+- **Hover previews** now highlight edits directly in the removed and added lines using your theme's diff backgrounds. Long paragraphs wrap, and bold text marks edits even when the theme uses transparent backgrounds. Turn off **Highlight → Word changes** for a plain diff. (#132)
+
+### 中文
+
+- **悬停预览**直接在新旧行中用主题的差异背景色突出改动，不再另列摘要。长段落会自动换行；主题背景透明时，仍可通过粗体辨认改动。关闭 **Highlight → 词级变化** 可恢复普通差异预览。 (#132)
+
 ## 1.0.1
 
 - **Hover previews** now highlight the changed words alongside the theme-colored `-` and `+` lines. Long lines focus on the edit. Turn off **Highlight → Word changes** to keep the plain diff preview. (#129)

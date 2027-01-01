@@ -231,17 +231,27 @@ module.exports = async function nativeReviewCheckpoint() {
         assert.equal(await vscode.workspace.applyEdit(edits),true);
         await saveRealDocument(A,CURRENT_A);await saveRealDocument(B,CURRENT_B);
         const firstA = await review(A, CURRENT_A), firstB = await review(B, CURRENT_B);
-        // The real VS Code hover provider on the ordinary working document
-        // must return a single untrusted diff block. No custom DOM or proposed
-        // editor API participates in the preview.
-        const hovered = await vscode.commands.executeCommand('vscode.executeHoverProvider', uri(A), new vscode.Position(1, 0));
-        const hoverContents = hovered.flatMap(hover => hover.contents).filter(item => typeof item?.value === 'string');
-        const diffHover = hoverContents.find(item => item.value.includes('\x60\x60\x60diff'));
-        assert.ok(diffHover, JSON.stringify(hoverContents.map(item => item.value)));
-        assert.match(diffHover.value, /- alpha value=old\n\+ alpha value=NEW/);
-        assert.notEqual(diffHover.isTrusted, true);
-        assert.notEqual(diffHover.supportHtml, true);
-        console.log('PASS HOST ISSUE-107 ordinary source hover returns one safe diff-language preview');
+        // Exercise both modes on the same live source without reactivating the extension.
+        const hoverContent = async marker => {
+            const hovered = await vscode.commands.executeCommand('vscode.executeHoverProvider', uri(A), new vscode.Position(1, 0));
+            const matches = hovered.flatMap(hover => hover.contents).filter(item => item.value?.includes(marker));
+            assert.equal(matches.length, 1, `expected one ${marker} preview`);
+            assert.notEqual(matches[0].isTrusted, true);
+            return matches[0];
+        };
+        const diffHover = await hoverContent('diffEditor-removedLineBackground');
+        assert.equal(diffHover.value.replace(/<br>/g, '\n').replace(/<[^>]*>/g, ''), '- alpha value=old\n+ alpha value=NEW');
+        assert.match(diffHover.value, /<strong>old<\/strong>.*<strong>NEW<\/strong>/);
+        const previousWords = config.inspect('highlightWordChanges')?.workspaceValue;
+        try {
+            await config.update('highlightWordChanges', false, vscode.ConfigurationTarget.Workspace);
+            const plain = await hoverContent('```diff');
+            assert.equal(plain.value, '```diff\n- alpha value=old\n+ alpha value=NEW\n```');
+            assert.notEqual(plain.supportHtml, true);
+        } finally {
+            await config.update('highlightWordChanges', previousWords, vscode.ConfigurationTarget.Workspace);
+        }
+        console.log('PASS HOST ISSUE-132 ordinary source Hover switches between inline highlights and one plain diff');
         await vscode.commands.executeCommand('diffTracker.openDiffDefault', uri(A));
         await until('default Webview tab', () => vscode.window.tabGroups.activeTabGroup.activeTab?.input instanceof vscode.TabInputWebview);
         // Drive the real panel's message boundary. The DOM contract is checked
